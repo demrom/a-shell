@@ -81,20 +81,8 @@ static int broker_spawn(BOOL host, const char *command, const char *cwd, unsigne
         child.token = token;
         child.output = output;
         child.errors = errors;
-        if (!token || !output || (options->separate_stderr && !errors)) { error = EPROTO; return; }
-        *fd_out = dup(output.fileDescriptor);
-        if (*fd_out < 0) { error = errno; return; }
-        if (fcntl(*fd_out, F_SETFD, FD_CLOEXEC)) { error = errno; close(*fd_out); *fd_out = -1; return; }
-        if (errors) {
-            options->stderr_fd = dup(errors.fileDescriptor);
-            if (options->stderr_fd < 0) error = errno;
-            else if (fcntl(options->stderr_fd, F_SETFD, FD_CLOEXEC)) {
-                error = errno;
-                close(options->stderr_fd);
-                options->stderr_fd = -1;
-            }
-            if (error) { close(*fd_out); *fd_out = -1; }
-        }
+        if (!token) { error = EPROTO; return; }
+        error = herdr_copy_pane_channels(output, errors, options->separate_stderr, fd_out, &options->stderr_fd);
     };
     if (host) [child.broker spawnHostChild:@(command) cwd:@(cwd) env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:options->separate_stderr != 0 reply:reply];
     else [child.broker spawnChild:@(command) cwd:@(cwd) env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:options->separate_stderr != 0 reply:reply];
