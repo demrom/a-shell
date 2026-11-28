@@ -363,6 +363,25 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 }
 @end
 
+// Lose the first-hop reply only after the real broker has committed.
+@interface DropBrokerCommitReply : NSObject
+@property(nonatomic, strong) NSObject<HerdrSpawnBrokerWire> *broker;
+@property(atomic) BOOL dropped;
+@end
+@implementation DropBrokerCommitReply
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return [self.broker respondsToSelector:selector] ? self.broker : [super forwardingTargetForSelector:selector];
+}
+- (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply {
+    NSXPCConnection *incoming = NSXPCConnection.currentConnection;
+    [self.broker commitChildV1:request reply:^(int code) {
+        if (code || self.dropped) { reply(code); return; }
+        self.dropped = YES;
+        [incoming invalidate];
+    }];
+}
+@end
+
 static void deadline(int signal) { (void)signal; _Exit(124); }
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -379,7 +398,8 @@ int main(int argc, char **argv) {
         bool preopenExec = preopenExecEmpty || (argc == 3 && strcmp(argv[2], "typed-exec-preopen") == 0);
         bool reexec = preopenExec || reexecLive || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
-        bool exactFDs = argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0;
+        bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
+        bool exactFDs = dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
         bool typed = preopen || reexec || exactFDs || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
         assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
         signal(SIGALRM, deadline);
@@ -408,7 +428,16 @@ int main(int argc, char **argv) {
         workerEndpoint = workerListener.endpoint;
         EndpointDelegate *owned __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
         EndpointDelegate *foreign __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
-        NSXPCListener *listener = listen(owned, herdr_spawn_broker(unused_terminal), @protocol(HerdrSpawnBrokerWire));
+        NSObject<HerdrSpawnBrokerWire> *broker = herdr_spawn_broker(unused_terminal);
+        NSXPCListener *listener = listen(owned, broker, @protocol(HerdrSpawnBrokerWire));
+        EndpointDelegate *clientDelegate __attribute__((objc_precise_lifetime)) = nil;
+        NSXPCListener *clientListener __attribute__((objc_precise_lifetime)) = nil;
+        if (dropClientCommit) {
+            DropBrokerCommitReply *drop = [DropBrokerCommitReply new];
+            drop.broker = broker;
+            clientDelegate = [EndpointDelegate new];
+            clientListener = listen(clientDelegate, drop, @protocol(HerdrSpawnBrokerWire));
+        }
         NSXPCListener *other = listen(foreign, herdr_spawn_broker(unused_terminal), @protocol(HerdrSpawnBrokerWire));
         NSUUID *request = NSUUID.UUID;
         NSXPCConnection *first = connect_broker(listener);
@@ -553,29 +582,74 @@ int main(int argc, char **argv) {
                 slots = annotated;
                 environment = [environment arrayByAddingObject:@"TYPED_EXACT_FDS=1"];
             }
-            [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
-                                         reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
-                code = result; output = stream; errors = stderrStream;
-            }];
-            assert(code == 0 && output && errors);
             int fd = -1, err = -1;
-            assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
+            HerdrRegisteredChild *client = nil;
+            if (exactFDs) {
+                const char *args[] = {arguments[0].UTF8String, arguments[1].UTF8String, arguments[2].UTF8String, NULL};
+                const char *envp[] = {environment[0].UTF8String, environment[1].UTF8String, NULL};
+                const herdr_process_descriptor descriptors[] = {
+                    {inherited, 1, HERDR_PROCESS_WRITE}, {alias, 50, FD_CLOEXEC | HERDR_PROCESS_READ}
+                };
+                const herdr_process_directory_slot exact = {-1, HERDR_PROCESS_EXACT_FDS};
+                int prepareError = -1;
+                __block NSXPCConnection *clientConnection;
+                NSXPCListenerEndpoint *clientEndpoint = clientListener.endpoint;
+                __block atomic_bool lostFirstHop = false;
+                client = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> {
+                    if (!clientEndpoint) return initial;
+                    if (atomic_exchange(&lostFirstHop, false)) {
+                        clientConnection = nil;
+                        return nil; // No receipt yet. The caller must keep the same request.
+                    }
+                    if (!clientConnection) clientConnection = connect_endpoint(clientEndpoint);
+                    return [clientConnection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
+                        atomic_store(&lostFirstHop, true);
+                    }];
+                }, "broker-admission-fixture", args, cwdFD, envp, descriptors, 2, &exact, sizeof(exact), &prepareError);
+                assert(client && prepareError == 0);
+                assert(fcntl(inherited, F_GETFD) >= 0 && fcntl(cwdFD, F_GETFD) >= 0);
+            } else {
+                [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
+                                             reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                    code = result; output = stream; errors = stderrStream;
+                }];
+                assert(code == 0 && output && errors);
+                assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
+            }
             assert(access(movedMarker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
-            [initial commitChildV1:request reply:^(int result) { code = result; }];
-            assert(code == 0);
-            [initial childAdmissionV1:request reply:^(int result, int state, pid_t pid) {
-                code = result; assert(state == HerdrChildCommitted); logicalPID = pid;
-            }];
-            assert(code == 0 && logicalPID > 0);
+            if (client) {
+                pid_t admitted = 0, repeated = 0;
+                if (dropClientCommit) assert([client commit:&admitted] == EINPROGRESS && admitted == 0);
+                assert([client commit:&admitted] == 0 && admitted >= 128);
+                assert([client commit:&repeated] == 0 && repeated == admitted);
+                logicalPID = admitted;
+            } else {
+                [initial commitChildV1:request reply:^(int result) { code = result; }];
+                assert(code == 0);
+                [initial childAdmissionV1:request reply:^(int result, int state, pid_t pid) {
+                    code = result; assert(state == HerdrChildCommitted); logicalPID = pid;
+                }];
+                assert(code == 0 && logicalPID > 0);
+            }
             code = 0;
             for (unsigned i = 0; i < 100 && code == 0; i++) {
-                [initial reapPidV1:logicalPID reply:^(int result, int status) {
-                    code = result; if (result == 1) assert(status == W_EXITCODE(127, 0));
-                }];
+                if (client) {
+                    int status = -1;
+                    code = [client reap:&status];
+                    if (code == 1) assert(status == W_EXITCODE(127, 0));
+                } else {
+                    [initial reapPidV1:logicalPID reply:^(int result, int status) {
+                        code = result; if (result == 1) assert(status == W_EXITCODE(127, 0));
+                    }];
+                }
                 if (code == 0) usleep(10000);
             }
             assert(code == 1);
-            [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
+            if (client) {
+                int status = -1;
+                code = [client reap:&status];
+                assert(status == -1);
+            } else [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
             assert(lseek(inherited, 0, SEEK_CUR) == (reexec && !reexecLive ? 2 : 3));
             assert(atomic_load(&workerObservations) == 1);
@@ -599,7 +673,8 @@ int main(int argc, char **argv) {
                 preopenExec ? "process-broker-typed-exec-preopen-ok\n" :
                 preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
-                reexec ? "process-broker-typed-exec-ok\n" : exactFDs ? "process-broker-typed-exact-fds-ok\n" : "process-broker-typed-root-ok\n";
+                reexec ? "process-broker-typed-exec-ok\n" : dropClientCommit ? "process-broker-typed-client-reconnect-ok\n" :
+                exactFDs ? "process-broker-typed-exact-fds-ok\n" : "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
         }
