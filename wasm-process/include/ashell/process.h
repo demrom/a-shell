@@ -56,6 +56,15 @@ int32_t ashell_process_spawn(
     const ashell_process_action *actions, uint32_t action_count,
     uint32_t flags, int32_t *child);
 
+/* Start a WASI image opened relative to a directory capability. The broker
+ * adopts the live table after ordered file actions and CLOEXEC filtering. */
+ASHELL_PROCESS_IMPORT("process_spawn_at")
+int32_t ashell_process_spawn_at(
+    uint32_t directory, const char *path, uint32_t path_length,
+    const ashell_process_slice *argv, uint32_t argc,
+    const ashell_process_slice *env, uint32_t envc,
+    const ashell_process_action *actions, uint32_t action_count, int32_t *child);
+
 /* Return the reaped child, or 0 with NOHANG if it is still running.
  * On a positive return, status contains the POSIX wait status. Alternatively,
  * PEEK is a non-consuming readiness check: it returns a waitable child or 0
