@@ -6,6 +6,10 @@
 
 int main(void) {
     __wasi_prestat_t preopen;
+#ifdef EXPECT_NO_PREOPEN
+    if (__wasi_fd_prestat_get(3, &preopen) != __WASI_ERRNO_BADF) return 85;
+    return puts("process-wasmkit-empty-preopens-ok") < 0;
+#else
     char path[3];
     __wasi_fd_t input;
     if (__wasi_fd_prestat_get(3, &preopen) || preopen.tag != __WASI_PREOPENTYPE_DIR ||
@@ -16,4 +20,5 @@ int main(void) {
     if (read(input, &received, 1) != 1 || received != 'R') return 83;
     if (close(input)) return 84;
     return puts("process-wasmkit-rename-preopen-ok") < 0;
+#endif
 }

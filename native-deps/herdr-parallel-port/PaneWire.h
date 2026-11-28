@@ -5,7 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../herdr-host-bridge/native-pane/herdr_pane.h"
+#include "../herdr-host-bridge/native-pane/ProcessCapabilities.h"
 
 static inline int herdr_copy_pane_channels(NSFileHandle *output, NSFileHandle *errors,
                                            BOOL separate, int *fd, int *err_fd) {
@@ -49,9 +49,11 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
                                                    herdr_process_descriptor *descriptors) {
     if (!handles || !slots) return EINVAL;
     if (handles.count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
-    NSUInteger offset = handles.count * sizeof(herdr_process_slot);
-    if (slots.length < offset) return EINVAL;
-    if (slots.length - offset > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
+    NSUInteger base = handles.count * sizeof(herdr_process_slot);
+    if (slots.length < base) return EINVAL;
+    if (slots.length - base > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
+    herdr_process_descriptor local[HERDR_PROCESS_DESCRIPTOR_LIMIT];
+    herdr_process_descriptor *result = descriptors ?: local;
     int previous = -1;
     for (NSUInteger i = 0; i < handles.count; i++) {
         herdr_process_slot entry;
@@ -60,41 +62,12 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
         NSFileHandle *handle = handles[i];
         if (![handle isKindOfClass:NSFileHandle.class]) return EPROTO;
         if (fcntl(handle.fileDescriptor, F_GETFD) < 0) return errno;
-        if (descriptors) descriptors[i] = (herdr_process_descriptor){handle.fileDescriptor, entry.slot, entry.flags};
+        result[i] = (herdr_process_descriptor){handle.fileDescriptor, entry.slot, entry.flags};
         previous = entry.slot;
     }
-    previous = 2; // stdio is not a directory capability
-    NSUInteger index = 0;
-    const uint8_t *bytes = slots.bytes;
-    while (offset < slots.length) {
-        herdr_process_directory_slot directory;
-        if (slots.length - offset < sizeof(directory)) return EINVAL;
-        memcpy(&directory, bytes + offset, sizeof(directory));
-        offset += sizeof(directory);
-        if (directory.slot <= previous) return EINVAL;
-        // Both record lists are sorted. Match labels to the corresponding handle,
-        // not to a path supplied by the guest or the broker.
-        herdr_process_slot entry;
-        do {
-            if (index == handles.count) return EINVAL;
-            memcpy(&entry, bytes + index * sizeof(entry), sizeof(entry));
-            if (entry.slot < directory.slot) index++;
-        } while (entry.slot < directory.slot);
-        if (entry.slot != directory.slot) return EINVAL;
-        struct stat attributes;
-        int error = herdr_directory_identity(handles[index++], &attributes);
-        if (error) return error;
-        if (directory.name_size != -1) {
-            if (directory.name_size < 1 || (NSUInteger)directory.name_size > slots.length - offset) return EINVAL;
-            const char *label = (const char *)bytes + offset;
-            NSUInteger length = (NSUInteger)directory.name_size - 1;
-            if (label[length] || memchr(label, 0, length)) return EINVAL;
-            if (![[NSString alloc] initWithBytes:label length:length encoding:NSUTF8StringEncoding]) return EILSEQ;
-            offset += (NSUInteger)directory.name_size;
-        }
-        previous = directory.slot;
-    }
-    return 0;
+    if (slots.length == base) return 0;
+    return herdr_validate_directory_metadata(result, handles.count, (const uint8_t *)slots.bytes + base,
+                                             slots.length - base, true, NULL, NULL);
 }
 
 // One connection owns one real process and one existing native pane handle.
