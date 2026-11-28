@@ -19,7 +19,7 @@ extern "C" {
 // success. The guest slot and close-on-exec bit are not host descriptor state.
 typedef struct { int fd, slot, flags; } herdr_process_descriptor;
 
-enum { HERDR_PROCESS_DESCRIPTOR_LIMIT = 256 };
+enum { HERDR_PROCESS_DESCRIPTOR_LIMIT = 256, HERDR_PROCESS_DIRECTORY_METADATA_LIMIT = 256 * 1024 };
 
 static inline int herdr_copy_process_descriptors(const herdr_process_descriptor *source, size_t count,
                                                   herdr_process_descriptor *destination) {
@@ -49,6 +49,10 @@ static inline int herdr_copy_process_descriptors(const herdr_process_descriptor 
 
 // Serialized guest metadata, never a raw descriptor from a different process.
 typedef struct { int32_t slot, flags; } herdr_process_slot;
+// Optional trailer after the fixed slot vector: ordered directory records,
+// each followed by name_size bytes (UTF-8 including NUL). -1 is an open
+// directory with no guest preopen name; the label is never a host pathname.
+typedef struct { int32_t slot, name_size; } herdr_process_directory_slot;
 
 // command/cwd must be nonempty UTF-8; cwd must be an absolute accessible directory.
 // envp is NULL or a NULL-terminated list of UTF-8 key=value overrides, copied before return.
@@ -91,10 +95,20 @@ int herdr_worker_pane_prepare_registered(const char *image, pid_t logical_pid, c
                                         int directory_fd, const char *const *envp,
                                         const herdr_process_descriptor *descriptors, size_t count,
                                         int *output, int *error_output, void **job);
+// Same parked launch after the XPC adapter validates the optional directory trailer.
+int herdr_worker_pane_prepare_registered_with_capabilities(const char *image, pid_t logical_pid, const char *const *argv,
+                                        const char *cwd, int directory_fd, const char *const *envp,
+                                        const herdr_process_descriptor *descriptors, size_t count,
+                                        const void *directory_metadata, size_t metadata_size,
+                                        int *output, int *error_output, void **job);
 // The running typed image transfers its initial FD table to its runtime once.
 // Descriptors are owned by the consumer on success; ERANGE reports capacity
 // without consuming anything. No native host descriptor numbers are replaced.
 int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size_t capacity, size_t *count);
+// Atomically transfers the descriptors and optional malloc-owned directory trailer.
+// The legacy descriptor-only API refuses annotated tables without consuming them.
+int herdr_worker_take_process_capabilities(herdr_process_descriptor *output, size_t capacity, size_t *count,
+                                            void **metadata, size_t *metadata_size);
 // Access the authenticated broker identity from the active typed worker root.
 // The worker's Darwin PID and private ios_system wait slot are not exposed here.
 pid_t herdr_worker_logical_pid(void);
