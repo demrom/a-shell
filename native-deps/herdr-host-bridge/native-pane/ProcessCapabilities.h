@@ -49,6 +49,7 @@ static inline int herdr_validate_directory_metadata(const herdr_process_descript
         }
         if (next == count || descriptors[next].slot != directory.slot) return EINVAL;
         const herdr_process_descriptor entry = descriptors[next++];
+        if (entry.flags & HERDR_PROCESS_ACCESS) return EINVAL;
         struct stat attributes;
         if (fstat(entry.fd, &attributes)) return errno;
         if (!S_ISDIR(attributes.st_mode)) return ENOTDIR;

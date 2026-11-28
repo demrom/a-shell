@@ -58,11 +58,13 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
     for (NSUInteger i = 0; i < handles.count; i++) {
         herdr_process_slot entry;
         [slots getBytes:&entry range:NSMakeRange(i * sizeof(entry), sizeof(entry))];
-        if (entry.slot <= previous || (entry.flags & ~FD_CLOEXEC)) return EINVAL;
+        if (entry.slot <= previous) return EINVAL;
         NSFileHandle *handle = handles[i];
         if (![handle isKindOfClass:NSFileHandle.class]) return EPROTO;
-        if (fcntl(handle.fileDescriptor, F_GETFD) < 0) return errno;
-        result[i] = (herdr_process_descriptor){handle.fileDescriptor, entry.slot, entry.flags};
+        herdr_process_descriptor received = {handle.fileDescriptor, entry.slot, entry.flags};
+        int error = herdr_check_process_descriptor(received);
+        if (error) return error;
+        result[i] = received;
         previous = entry.slot;
     }
     if (slots.length == base) return 0;
