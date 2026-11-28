@@ -67,6 +67,9 @@ static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect
 
 static atomic_int writer = -1;
 extern int ios_execve(const char *, char *const [], char *[]);
+extern pid_t ios_reserveWorkerPid(void);
+extern void ios_storeWorkerThread(pid_t, pthread_t);
+extern void ios_dropWorkerPid(pid_t);
 
 __attribute__((used, visibility("default"))) int broker_replacement_fixture(int argc, char **argv) {
     assert(argc == 4 && !strcmp(argv[0], "replacement 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
@@ -97,6 +100,20 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         char *malformed[] = {"not an assignment", NULL};
         assert(ios_execve("missing-replacement", args, env) == -1 && errno == ENOENT);
         assert(ios_execve("broker-replacement-fixture", args, malformed) == -1 && errno == EINVAL);
+        pid_t occupied[128];
+        size_t used = 0;
+        pid_t occupiedPID;
+        while ((occupiedPID = ios_reserveWorkerPid()) > 0) {
+            assert(used < sizeof(occupied) / sizeof(*occupied));
+            occupied[used++] = occupiedPID;
+        }
+        assert(used && errno == EAGAIN);
+        assert(ios_execve("broker-replacement-fixture", args, env) == -1 && errno == EAGAIN);
+        while (used) {
+            pid_t released = occupied[--used];
+            ios_storeWorkerThread(released, NULL);
+            ios_dropWorkerPid(released);
+        }
         assert(herdr_worker_logical_pid() == pid && ios_getenv("TYPED_ARGUMENT") && !ios_getenv("TYPED_REPLACEMENT"));
         assert(write(fileno(thread_stdout), "E", 1) == 1);
         ios_execve("broker-replacement-fixture", args, env);
