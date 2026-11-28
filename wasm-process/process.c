@@ -11,7 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#ifdef ASHELL_WASI_IMAGE_EXEC
+#if defined(ASHELL_WASI_IMAGE_EXEC) || defined(ASHELL_WASI_IMAGE_SPAWN)
 #include <wasi/libc-find-relpath.h>
 #endif
 
@@ -41,9 +41,72 @@ static int pack_vector(char *const vector[], ashell_process_slice **slices, uint
     return 0;
 }
 
+#if defined(ASHELL_WASI_IMAGE_EXEC) || defined(ASHELL_WASI_IMAGE_SPAWN)
+static int resolve_image(const char *path, const char **relative, int *directory) {
+    if (!*path) return ENOENT;
+    *directory = ASHELL_PROCESS_CWD;
+    *relative = path;
+    if (*path == '/') {
+        const char *prefix;
+        *directory = __wasilibc_find_abspath(path, &prefix, relative);
+        if (*directory < 0) return errno;
+    }
+    return 0;
+}
+
+static int search_image(const char *file, int (*run)(const char *, const void *), const void *request) {
+    const char *path = getenv("PATH");
+    if (!path) path = "/bin:/usr/bin";
+    size_t length = strlen(file), pathLength = strlen(path);
+    if (SIZE_MAX - pathLength < length || SIZE_MAX - pathLength - length < 2) return ENAMETOOLONG;
+    char *candidate = malloc(pathLength + 1 + length + 1);
+    if (!candidate) return ENOMEM;
+    int denied = 0, error;
+    for (;;) {
+        size_t prefix = strcspn(path, ":");
+        if (prefix) {
+            memcpy(candidate, path, prefix);
+            candidate[prefix] = '/';
+        }
+        memcpy(candidate + prefix + (prefix != 0), file, length + 1);
+        error = run(candidate, request);
+        if (error == EACCES) denied = 1;
+        else if (error != ENOENT && error != ENOTDIR) break;
+        if (!path[prefix]) {
+            error = denied ? EACCES : ENOENT;
+            break;
+        }
+        path += prefix + 1;
+    }
+    free(candidate);
+    return error;
+}
+#endif
+
+#ifdef ASHELL_WASI_IMAGE_SPAWN
+struct spawn_image_request {
+    const ashell_process_slice *args, *env;
+    uint32_t argc, envc;
+    const posix_spawn_file_actions_t *actions;
+    int32_t *child;
+};
+
+static int spawn_image(const char *path, const void *value) {
+    const struct spawn_image_request *request = value;
+    int directory;
+    const char *relative;
+    int error = resolve_image(path, &relative, &directory);
+    if (error) return error;
+    const posix_spawn_file_actions_t *actions = request->actions;
+    return -ashell_process_spawn_at(directory, relative, strlen(relative), request->args, request->argc,
+                                    request->env, request->envc, actions ? actions->actions : NULL,
+                                    actions ? actions->count : 0, request->child);
+}
+#endif
+
 static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_actions_t *actions,
                        const posix_spawnattr_t *attributes, char *const argv[],
-                       char *const envp[], uint32_t flags) {
+                       char *const envp[], uint32_t flags, int image_spawn) {
     if (!path || !argv || !argv[0]) return EINVAL;
     // USEVFORK is a hint. Broker admission never duplicates the guest.
     if (attributes && (attributes->flags & ~POSIX_SPAWN_USEVFORK)) return ENOTSUP;
@@ -53,9 +116,20 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
     if (!error) error = pack_vector(envp, &env, &envc);
     if (!error) {
         int32_t pid;
-        error = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
-                                      actions ? actions->actions : NULL, actions ? actions->count : 0,
-                                      flags, &pid);
+#ifdef ASHELL_WASI_IMAGE_SPAWN
+        if (image_spawn) {
+            const struct spawn_image_request request = {args, env, argc, envc, actions, &pid};
+            error = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')
+                  ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
+        } else
+#else
+        (void)image_spawn;
+#endif
+        {
+            error = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+                                          actions ? actions->actions : NULL, actions ? actions->count : 0,
+                                          flags, &pid);
+        }
         if (!error && child) *child = pid;
     }
     free(env);
@@ -65,12 +139,12 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
 
 int posix_spawn(pid_t *child, const char *path, const posix_spawn_file_actions_t *actions,
                 const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
-    return spawn_child(child, path, actions, attributes, argv, envp, 0);
+    return spawn_child(child, path, actions, attributes, argv, envp, 0, 1);
 }
 
 int posix_spawnp(pid_t *child, const char *file, const posix_spawn_file_actions_t *actions,
                  const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
-    return spawn_child(child, file, actions, attributes, argv, envp, ASHELL_SPAWN_SEARCH_PATH);
+    return spawn_child(child, file, actions, attributes, argv, envp, ASHELL_SPAWN_SEARCH_PATH, 1);
 }
 
 int posix_spawnattr_init(posix_spawnattr_t *attributes) {
@@ -179,47 +253,20 @@ int system(const char *command) {
 }
 
 #ifdef ASHELL_WASI_IMAGE_EXEC
-static int exec_image(const char *path, const ashell_process_slice *args, uint32_t argc,
-                      const ashell_process_slice *env, uint32_t envc) {
-    if (!*path) return ENOENT;
-    int directory = ASHELL_PROCESS_CWD;
-    const char *relative = path;
-    if (*path == '/') {
-        const char *prefix;
-        directory = __wasilibc_find_abspath(path, &prefix, &relative);
-        if (directory < 0) return errno;
-    }
-    int result = ashell_process_exec_at(directory, relative, strlen(relative), args, argc, env, envc);
-    return result < 0 ? -result : EIO; // Success must not return.
-}
+struct exec_image_request {
+    const ashell_process_slice *args, *env;
+    uint32_t argc, envc;
+};
 
-static int search_image(const char *file, const ashell_process_slice *args, uint32_t argc,
-                        const ashell_process_slice *env, uint32_t envc) {
-    const char *path = getenv("PATH");
-    if (!path) path = "/bin:/usr/bin";
-    size_t length = strlen(file), pathLength = strlen(path);
-    if (SIZE_MAX - pathLength < length || SIZE_MAX - pathLength - length < 2) return ENAMETOOLONG;
-    char *candidate = malloc(pathLength + 1 + length + 1);
-    if (!candidate) return ENOMEM;
-    int denied = 0, error;
-    for (;;) {
-        size_t prefix = strcspn(path, ":");
-        if (prefix) {
-            memcpy(candidate, path, prefix);
-            candidate[prefix] = '/';
-        }
-        memcpy(candidate + prefix + (prefix != 0), file, length + 1);
-        error = exec_image(candidate, args, argc, env, envc);
-        if (error == EACCES) denied = 1;
-        else if (error != ENOENT && error != ENOTDIR) break;
-        if (!path[prefix]) {
-            error = denied ? EACCES : ENOENT;
-            break;
-        }
-        path += prefix + 1;
-    }
-    free(candidate);
-    return error;
+static int exec_image(const char *path, const void *value) {
+    const struct exec_image_request *request = value;
+    int directory;
+    const char *relative;
+    int error = resolve_image(path, &relative, &directory);
+    if (error) return error;
+    int result = ashell_process_exec_at(directory, relative, strlen(relative),
+                                       request->args, request->argc, request->env, request->envc);
+    return result < 0 ? -result : EIO; // Success must not return.
 }
 
 static int exec_worker(const char *path, char *const argv[], char *const envp[], uint32_t flags) {
@@ -229,8 +276,9 @@ static int exec_worker(const char *path, char *const argv[], char *const envp[],
     if (!error && !argc) error = EINVAL;
     if (!error) error = pack_vector(envp, &env, &envc);
     if (!error) {
+        const struct exec_image_request request = {args, env, argc, envc};
         error = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')
-            ? search_image(path, args, argc, env, envc) : exec_image(path, args, argc, env, envc);
+            ? search_image(path, exec_image, &request) : exec_image(path, &request);
     }
     free(env);
     free(args);
@@ -243,7 +291,7 @@ __attribute__((weak)) uint32_t ashell_fork_exec_flags(void);
 static int exec_worker(const char *path, char *const argv[], char *const envp[], uint32_t flags) {
     if (ashell_fork_exec_flags) flags |= ashell_fork_exec_flags();
     pid_t child;
-    int error = spawn_child(&child, path, NULL, NULL, argv, envp, flags);
+    int error = spawn_child(&child, path, NULL, NULL, argv, envp, flags, 0);
     if (error != 0) {
         errno = error;
         return -1;

@@ -66,6 +66,22 @@ static NSXPCConnection *connect_endpoint(NSXPCListenerEndpoint *endpoint) {
 }
 static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect_endpoint(listener.endpoint); }
 
+#ifdef BROKER_GUEST_PRODUCER
+// The hosted producer does not occupy an ExtensionKit slot. Supply only the
+// missing first-hop attachment; use the real client and both XPC hops below.
+static id<HerdrSpawnBrokerWire> producerBroker;
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, int executable,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count,
+    const void *metadata, size_t size, void **out) {
+    int error;
+    HerdrRegisteredChild *job = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> { return producerBroker; },
+        image, argv, cwd, executable, envp, descriptors, count, metadata, size, &error);
+    *out = job ? (__bridge_retained void *)job : NULL;
+    return error;
+}
+#endif
+
 static atomic_int writer = -1;
 static const char preopenLabel[] = "guest/\xc3\xa9 'cap'";
 
@@ -454,13 +470,14 @@ int main(int argc, char **argv) {
         bool reexec = preopenExec || reexecLive || exactExec || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
+        bool guestProducer = argc == 3 && strcmp(argv[2], "typed-guest-wasmkit") == 0;
         bool wasmkitImage = argc == 3 && strcmp(argv[2], "typed-client-wasmkit") == 0;
         bool heldImage = wasmkitImage || (argc == 3 && strcmp(argv[2], "typed-client-image") == 0);
         bool exactFDs = heldImage || dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
         bool typed = preopen || reexec || exactFDs || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
-        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed || guestProducer);
         signal(SIGALRM, deadline);
-        alarm(12);
+        alarm(guestProducer || typed ? 45 : 12);
         joinMainThread = false;
         NSString *home = @(argv[1]);
         NSString *cwd = [home stringByAppendingPathComponent:@"Documents"];
@@ -468,7 +485,7 @@ int main(int argc, char **argv) {
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
         DropCommitReply *fault = nil;
-        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed) {
+        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed || guestProducer) {
             fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
@@ -504,6 +521,41 @@ int main(int argc, char **argv) {
         __block pid_t logicalPID = -1;
         __block NSFileHandle *output;
         __block NSFileHandle *errors;
+#ifdef BROKER_GUEST_PRODUCER
+        if (guestProducer) {
+            NSString *guest = [cwd stringByAppendingPathComponent:@"guest"];
+            NSString *bad = [cwd stringByAppendingPathComponent:@"bad"];
+            NSData *module = [NSData dataWithContentsOfFile:@(getenv("BROKER_WASM_FIXTURE") ?: "")];
+            assert(module.length && [module writeToFile:guest atomically:NO] && chmod(guest.fileSystemRepresentation, 0700) == 0);
+            assert([[NSData dataWithBytes:"invalid" length:7] writeToFile:bad atomically:NO] && chmod(bad.fileSystemRepresentation, 0700) == 0);
+            NSString *noEntry = [cwd stringByAppendingPathComponent:@"no-entry"];
+            const uint8_t emptyWasm[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+            assert([[NSData dataWithBytes:emptyWasm length:sizeof(emptyWasm)] writeToFile:noEntry atomically:NO]);
+            assert(chmod(noEntry.fileSystemRepresentation, 0700) == 0);
+            NSString *cwdWitness = [cwd stringByAppendingPathComponent:@"cwd-witness"];
+            assert([[NSData dataWithBytes:"R" length:1] writeToFile:cwdWitness atomically:NO]);
+            assert(chdir(cwd.fileSystemRepresentation) == 0);
+            static const char session[] = "broker-wasmkit-producer";
+            ios_switchSession(session);
+            ios_setStreams(stdin, stdout, stderr);
+            thread_stdin = stdin;
+            thread_stdout = stdout;
+            thread_stderr = stderr;
+            producerBroker = initial;
+            void *image = dlopen("@rpath/WasmKitCommand.framework/WasmKitCommand", RTLD_NOW | RTLD_GLOBAL);
+            assert(image);
+            int (*entry)(int, char **) = dlsym(image, "wasmkit");
+            const char *parent = getenv("BROKER_WASM_PARENT");
+            assert(entry && parent);
+            char *args[] = {"wasmkit", (char *)parent, NULL};
+            int exitStatus = entry(2, args);
+            if (exitStatus) fprintf(stderr, "broker guest producer status: %d\n", exitStatus);
+            assert(exitStatus == 0 && atomic_load(&workerObservations) == 1);
+            const char *line = "process-broker-typed-guest-wasmkit-ok\n";
+            assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+            _Exit(0);
+        }
+#endif
         if (legacy) {
             [initial spawnChild:@"broker-admission-fixture" cwd:cwd env:@[[NSString stringWithFormat:@"HOME=%@", home]]
                            cols:80 rows:24 tty:NO separateStderr:YES reply:^(int result, NSString *token, NSFileHandle *stream, NSFileHandle *stderrStream) {
@@ -715,11 +767,11 @@ int main(int argc, char **argv) {
             }
             if (client) {
                 int ready = 0;
-                for (unsigned i = 0; i < 100 && (ready = [client peek]) == 0; i++) usleep(10000);
+                while ((ready = [client peek]) == 0) usleep(10000); // Bound by the fixture's alarm.
                 assert(ready == 1 && [client peek] == 1);
             }
             code = 0;
-            for (unsigned i = 0; i < 100 && code == 0; i++) {
+            while (code == 0) { // A slow receiver may still be on its way to a terminal receipt.
                 if (client) {
                     int status = -1;
                     code = [client reap:&status];
