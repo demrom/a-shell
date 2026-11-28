@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,8 +28,13 @@ int main(int argc, char **argv) {
     if (write(51, "X", 1) != -1 || errno != EBADF) return 98;
     if (close(3) != -1 || errno != EBADF) return 108;
     if (close(PROCESS_CWD) != -1 || errno != EBADF) return 109;
+#ifdef EXEC_WITH_LIBC_CWD
+    int input = open("input", O_RDONLY);
+    if (input < 0) return 110;
+#else
     __wasi_fd_t input;
     if (__wasi_path_open(PROCESS_CWD, 0, "input", 0, __WASI_RIGHTS_FD_READ, 0, 0, &input)) return 110;
+#endif
     if (read(input, &byte, 1) != 1 || byte != 'R' || close(input)) return 111;
     if (write(50, "R\n", 2) != 2) return 99;
     return 127;

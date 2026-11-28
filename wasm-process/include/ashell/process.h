@@ -87,6 +87,10 @@ int32_t ashell_process_fd_flags(int32_t fd, int32_t value);
  * duplicated. The runtime retains the directory on successful image switch. */
 #define ASHELL_PROCESS_CWD INT32_MAX
 
+/* Return 1 when the current image has a pinned cwd, 0 before it is set. */
+ASHELL_PROCESS_IMPORT("process_has_cwd")
+int32_t ashell_process_has_cwd(void);
+
 ASHELL_PROCESS_IMPORT("process_chdir_at")
 int32_t ashell_process_chdir_at(uint32_t directory, const char *path, uint32_t length);
 
