@@ -6555,6 +6555,8 @@ extension SceneDelegate: WKUIDelegate {
         let data: String?
         let flags: Int32?
         let follow: Bool?
+        let offset: String?
+        let whence: Int32?
     }
 
     private func webAssemblyProcessError(_ error: Int32) -> String {
@@ -6581,8 +6583,10 @@ extension SceneDelegate: WKUIDelegate {
         case ENOSYS: wasi = 52
         case ENOTDIR: wasi = 54
         case ENOTSUP: wasi = 58
+        case EOVERFLOW: wasi = 61
         case EPERM: wasi = 63
         case EPIPE: wasi = 64
+        case ESPIPE: wasi = 70
         case ESRCH: wasi = 71
         case ETIMEDOUT: wasi = 73
         case ENOTCAPABLE: wasi = 76
@@ -6677,6 +6681,13 @@ extension SceneDelegate: WKUIDelegate {
         return fstatat(base, path, &info, flags) == 0 ? (0, info) : (errno, info)
     }
 
+    private func webAssemblySeek(_ handle: Int32, offset: String, whence: Int32) -> (error: Int32, position: Int64) {
+        guard let fd = webAssemblyProcessDescriptors[handle] else { return (EBADF, 0) }
+        guard let displacement = Int64(offset), (SEEK_SET...SEEK_END).contains(whence) else { return (EINVAL, 0) }
+        let result = lseek(fd, displacement, whence)
+        return result >= 0 ? (0, result) : (errno, 0)
+    }
+
     private func webAssemblyCloseFile(_ input: String) -> Int32 {
         guard let handle = Int32(input) else { return -EBADF }
         if (0...2).contains(handle) {
@@ -6690,6 +6701,13 @@ extension SceneDelegate: WKUIDelegate {
         guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
         guard let handle = request.fd, let source = webAssemblyProcessDescriptors[handle] else {
             return reply(webAssemblyProcessError(EBADF))
+        }
+        let position: Int64?
+        if let value = request.offset {
+            guard let parsed = Int64(value), parsed >= 0 else { return reply(webAssemblyProcessError(EOVERFLOW)) }
+            position = parsed
+        } else {
+            position = nil
         }
         let length: Int
         let bytes: Data?
@@ -6718,10 +6736,16 @@ extension SceneDelegate: WKUIDelegate {
             let result: Int
             var output = Data()
             if let bytes {
-                result = bytes.withUnsafeBytes { write(fd, $0.baseAddress, length) }
+                result = bytes.withUnsafeBytes {
+                    if let position { return pwrite(fd, $0.baseAddress, length, position) }
+                    return write(fd, $0.baseAddress, length)
+                }
             } else {
                 output = Data(count: length)
-                result = output.withUnsafeMutableBytes { read(fd, $0.baseAddress, length) }
+                result = output.withUnsafeMutableBytes {
+                    if let position { return pread(fd, $0.baseAddress, length, position) }
+                    return read(fd, $0.baseAddress, length)
+                }
             }
             let error = errno
             _ = close(fd)
@@ -6808,6 +6832,13 @@ extension SceneDelegate: WKUIDelegate {
             }
             guard close(fd) == 0 else { return reply(webAssemblyProcessError(errno)) }
             return reply("0 0")
+        case "seek":
+            guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
+            guard let handle = request.fd, let offset = request.offset, let whence = request.whence else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            let result = webAssemblySeek(handle, offset: offset, whence: whence)
+            return reply(result.error == 0 ? "0 \(result.position)" : webAssemblyProcessError(result.error))
         case "read", "write":
             return webAssemblyDescriptorIO(request, reply: reply)
         default:
