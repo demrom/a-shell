@@ -36,6 +36,7 @@ typedef struct {
     struct rusage usage;
     int usage_available;
     int peer_control, input_closed, is_pty;
+    int completion_writer;
     unsigned char eof_key;
     FILE *streams[3];
     // Without a tty the session streams differ from the command streams, so stock isatty reports false.
@@ -475,6 +476,7 @@ static void drop_reference(pane_job *job) {
     pthread_mutex_unlock(&job->mutex);
     if (!destroy) return;
     if (job->peer_control >= 0) close(job->peer_control);
+    if (job->completion_writer >= 0) close(job->completion_writer);
     if (job->env) {
         for (size_t i = 0; job->env[i]; i++) free(job->env[i]);
         free(job->env);
@@ -600,6 +602,19 @@ static void *run_pane(void *cookie) {
         job->completion_error = error;
         job->initialized = 1;
         job->usage_available = getrusage(RUSAGE_SELF, &job->usage) == 0;
+        if (job->completion_writer >= 0) {
+            herdr_pane_completion record = {0};
+            record.result = error ? -error : 1;
+            record.status = job->status;
+            record.usage_available = job->usage_available;
+            if (record.usage_available) record.usage = job->usage;
+            // A single nonblocking datagram, independent of both pane streams.
+            // Failure leaves the existing live XPC poll available to the host.
+            ssize_t sent;
+            do { sent = send(job->completion_writer, &record, sizeof(record), MSG_DONTWAIT); } while (sent < 0 && errno == EINTR);
+            close(job->completion_writer);
+            job->completion_writer = -1;
+        }
         job->done = 1;
         NSLog(@"Herdr pane lifecycle: exit key=%s status=%d error=%d", job->key, job->status, error);
         // Close the retained peer before announcing exit so output EOF is observable.
@@ -648,6 +663,7 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         pane_job *job = calloc(1, sizeof(*job));
         if (!job) { atomic_store(&ashell_exec_in_flight, 0); return ENOMEM; }
         job->peer_control = -1;
+        job->completion_writer = -1;
         error = pthread_mutex_init(&job->mutex, NULL);
         if (error) { free(job); atomic_store(&ashell_exec_in_flight, 0); return error; }
         error = pthread_cond_init(&job->ready, NULL);
@@ -786,12 +802,18 @@ int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned col
 }
 
 int herdr_worker_pane_commit(void *handle) {
-    if (!handle) return EINVAL;
+    return herdr_worker_pane_commit_reporting(handle, -1);
+}
+
+int herdr_worker_pane_commit_reporting(void *handle, int writer) {
+    if (!handle) { if (writer >= 0) close(writer); return EINVAL; }
     pane_job *job = handle;
     pthread_mutex_lock(&job->mutex);
     int error = 0;
     switch (job->admission) {
         case PANE_PARKED:
+            job->completion_writer = writer;
+            writer = -1;
             job->admission = PANE_COMMITTED;
             pthread_cond_broadcast(&job->ready);
             break;
@@ -800,6 +822,7 @@ int herdr_worker_pane_commit(void *handle) {
         case PANE_IMMEDIATE: error = EINVAL; break;
     }
     pthread_mutex_unlock(&job->mutex);
+    if (writer >= 0) close(writer);
     return error;
 }
 

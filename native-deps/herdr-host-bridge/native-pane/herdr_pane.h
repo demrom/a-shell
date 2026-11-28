@@ -48,6 +48,14 @@ int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned col
                               int *fd_out, void **job_out);
 int herdr_worker_pane_commit(void *job);
 
+// A tracked worker sends one terminal record on a dedicated connected Unix
+// datagram socket. The runner consumes the writer descriptor on every path.
+typedef struct herdr_pane_completion {
+    int result, status, usage_available;
+    struct rusage usage;
+} herdr_pane_completion;
+int herdr_worker_pane_commit_reporting(void *job, int writer);
+
 // Returns 0 running (or parked), 1 exited (writes final command status), or -errno.
 // Repeated polling after exit preserves status. Drain the returned fd to EOF independently.
 // A cleanup/restore error returns -errno after completion instead of hiding the failure.

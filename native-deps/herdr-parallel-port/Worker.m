@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <signal.h>
+#include <sys/socket.h>
 #undef kill
 #include <poll.h>
 
@@ -275,17 +276,35 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     @synchronized (self) { error = _pane && [_request isEqual:request] ? herdr_worker_pane_commit(_pane) : ESRCH; }
     reply(error);
 }
-- (void)commitTrackedPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
+- (void)commitTrackedPaneV1:(NSUUID *)request completion:(NSFileHandle *)writer reply:(void (^)(int))reply {
     BOOL prepared;
     @synchronized (self) { prepared = _pane && [_request isEqual:request]; }
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
     if (!prepared || !connection) { reply(ESRCH); return; }
+    if (!writer) { reply(EPROTO); return; }
+    int fd = fcntl(writer.fileDescriptor, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) { reply(errno); return; }
+    int kind, noSignal = 1;
+    socklen_t length = sizeof(kind);
+    struct sockaddr_storage peer;
+    socklen_t peerLength = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &length) || kind != SOCK_DGRAM ||
+        getpeername(fd, (struct sockaddr *)&peer, &peerLength) || peer.ss_family != AF_UNIX ||
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, sizeof(noSignal))) {
+        close(fd);
+        reply(EPROTO);
+        return;
+    }
     // Return to the connection's queue before the reverse request completes.
     // Guest effects cannot start until the host owning this lease records the claim.
-    id<HerdrSpawnBrokerWire> broker = [connection remoteObjectProxyWithErrorHandler:^(NSError *failure) { reply(EPIPE); }];
+    id<HerdrSpawnBrokerWire> broker = [connection remoteObjectProxyWithErrorHandler:^(NSError *failure) { close(fd); reply(EPIPE); }];
     [broker claimPaneCommitV1:request reply:^(int error) {
-        if (error) reply(error);
-        else [self commitPaneV1:request reply:reply];
+        if (error) { close(fd); reply(error); return; }
+        @synchronized (self) {
+            // The runner consumes the fd even for an already committed pane.
+            error = herdr_worker_pane_commit_reporting([_request isEqual:request] ? _pane : NULL, fd);
+        }
+        reply(error);
     }];
 }
 - (void)poll:(void (^)(int, int))reply {
