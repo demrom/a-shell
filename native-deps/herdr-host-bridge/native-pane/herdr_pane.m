@@ -60,7 +60,7 @@ typedef struct {
     struct rusage usage;
     int usage_available;
     int peer_control, input_closed, is_pty;
-    int completion_writer, directory_fd;
+    int completion_writer, directory_fd, executable_fd;
     unsigned char eof_key;
     FILE *streams[3];
     // Without a tty the session streams differ from the command streams, so stock isatty reports false.
@@ -157,6 +157,25 @@ int herdr_worker_duplicate_process_cwd(int *directory) {
     if (job) {
         *directory = fcntl(job->directory_fd, F_DUPFD_CLOEXEC, 0);
         error = *directory < 0 ? errno : 0;
+    }
+    pthread_mutex_unlock(&descriptor_owner_lock);
+    return error;
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_take_process_executable(int *executable) {
+    if (!executable) return EINVAL;
+    *executable = -1;
+    pthread_mutex_lock(&descriptor_owner_lock);
+    pane_job *job = current_typed_image();
+    int error = ESRCH;
+    if (job) {
+        if (job->executable_fd < 0) error = ENOENT;
+        else {
+            *executable = job->executable_fd;
+            job->executable_fd = -1;
+            error = 0;
+        }
     }
     pthread_mutex_unlock(&descriptor_owner_lock);
     return error;
@@ -666,6 +685,7 @@ static void drop_reference(pane_job *job) {
     free_launch_vector(job->argv);
     free(job->command);
     if (job->directory_fd >= 0) close(job->directory_fd);
+    if (job->executable_fd >= 0) close(job->executable_fd);
     close_process_descriptors(job->inherited, job->inherited_count);
     free(job->directory_metadata);
     free(job->cwd);
@@ -710,6 +730,10 @@ static int run_registered_images(pane_job *job) {
         prepared_exec next = job->replacement;
         job->replacement = (prepared_exec){0};
         if (next.ticket && !error) {
+            if (job->executable_fd >= 0) {
+                close(job->executable_fd);
+                job->executable_fd = -1;
+            }
             if (next.has_live_table) {
                 close_process_descriptors(job->inherited, job->inherited_count);
                 job->inherited = next.descriptors;
@@ -892,7 +916,7 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols,
 static int create_pane(const char *command, const char *cwd, unsigned cols, unsigned rows,
                        const char *const *envp, herdr_pane_options *options, pane_admission admission,
                        const char *const *argv, int cwd_fd, pid_t logical_pid, const herdr_process_descriptor *descriptors,
-                       size_t descriptor_count, const void *directory_metadata, size_t metadata_size,
+                       size_t descriptor_count, const void *directory_metadata, size_t metadata_size, int executable_fd,
                        int *fd_out, void **job_out) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
@@ -900,6 +924,11 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
     options->stderr_fd = -1;
     if (descriptor_count > HERDR_PROCESS_DESCRIPTOR_LIMIT || metadata_size > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
     if ((descriptor_count && (!argv || !descriptors)) || (metadata_size && (!argv || !directory_metadata))) return EINVAL;
+    if (executable_fd != -1) {
+        if (!argv) return EINVAL;
+        int error = herdr_check_process_executable(executable_fd);
+        if (error) return error;
+    }
     int peer_err = -1, err_child = -1;
     if (!fd_out || !job_out || !command || !*command || !cwd || cwd[0] != '/' ||
         !cols || cols > 9999 || !rows || rows > 9999) return EINVAL;
@@ -935,6 +964,7 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         job->peer_control = -1;
         job->completion_writer = -1;
         job->directory_fd = -1;
+        job->executable_fd = -1;
         error = pthread_mutex_init(&job->mutex, NULL);
         if (error) { free(job); atomic_store(&ashell_exec_in_flight, 0); return error; }
         error = pthread_cond_init(&job->ready, NULL);
@@ -964,6 +994,10 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (argv) {
             job->directory_fd = fcntl(cwd_fd, F_DUPFD_CLOEXEC, 0);
             if (job->directory_fd == -1) { error = errno; goto failed; }
+            if (executable_fd >= 0) {
+                job->executable_fd = fcntl(executable_fd, F_DUPFD_CLOEXEC, 0);
+                if (job->executable_fd == -1) { error = errno; goto failed; }
+            }
             job->registered_root = registered_root;
             job->argv = calloc(arg_count + 1, sizeof(char *));
             if (!job->argv) goto failed;
@@ -1089,13 +1123,13 @@ failed:
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
                         const char *const *envp, herdr_pane_options *options,
                         int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, -1, 0, NULL, 0, NULL, 0, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, -1, 0, NULL, 0, NULL, 0, -1, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows,
                               const char *const *envp, herdr_pane_options *options,
                               int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, -1, 0, NULL, 0, NULL, 0, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, -1, 0, NULL, 0, NULL, 0, -1, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare_registered(const char *image, pid_t logical_pid, const char *const *argv, const char *cwd,
@@ -1103,18 +1137,18 @@ int herdr_worker_pane_prepare_registered(const char *image, pid_t logical_pid, c
                                         const herdr_process_descriptor *descriptors, size_t count,
                                         int *output, int *error_output, void **job) {
     return herdr_worker_pane_prepare_registered_with_capabilities(image, logical_pid, argv, cwd, directory_fd, envp,
-                                                                  descriptors, count, NULL, 0, output, error_output, job);
+                                                                  descriptors, count, NULL, 0, -1, output, error_output, job);
 }
 
 int herdr_worker_pane_prepare_registered_with_capabilities(const char *image, pid_t logical_pid, const char *const *argv,
                                         const char *cwd, int directory_fd, const char *const *envp,
                                         const herdr_process_descriptor *descriptors, size_t count,
-                                        const void *directory_metadata, size_t metadata_size,
+                                        const void *directory_metadata, size_t metadata_size, int executable_fd,
                                         int *output, int *error_output, void **job) {
     if (!argv || directory_fd < 0 || logical_pid <= 0 || !error_output) return EINVAL;
     herdr_pane_options options = { .size = sizeof(options), .separate_stderr = 1 };
     int error = create_pane(image, cwd, 80, 24, envp, &options, PANE_PARKED, argv, directory_fd, logical_pid, descriptors, count,
-                            directory_metadata, metadata_size, output, job);
+                            directory_metadata, metadata_size, executable_fd, output, job);
     *error_output = options.stderr_fd;
     return error;
 }

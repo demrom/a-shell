@@ -151,6 +151,8 @@ Build `wasmkit-stream-access.c` with WASI SDK 34. Give slots 0 and 1 the same `A
 
 `typed-exact-fds` also drives the registered broker client: an open cwd and descriptors are borrowed at prepare, the guest does not start until commit, and a repeated commit returns the same broker PID. `typed-client-reconnect` drops the first-hop commit reply after dispatch and makes one receipt attempt unavailable. The original handle returns `EINPROGRESS` with PID 0, reconnects to the same scope, and recovers the admitted PID. It reaps status 127 once; a second reap returns `ECHILD`.
 
+`typed-client-image` passes a readable executable separately from its exact FD table and cwd across both XPC hops. The source path is unlinked and replaced with a decoy before prepare; the worker still reads the original image bytes, the cursor stays unchanged, and the executable can be taken only once. Directories and write-only handles are refused before worker observation.
+
 `typed-exec-exact-fds` uses the whole-table receipt for same-PID replacement. A preopen-only downgrade and a missing image are refused without consuming the live table. The old image writes `X` to explicit stdout, the new image writes `Y` to the same open description, the CLOEXEC alias is gone, and a second take returns `EALREADY` instead of an empty legacy table. The parent sees `AXYD`, one `ER` diagnostic, and one reap of status 127.
 
 ## WebView opened preopen diagnostic

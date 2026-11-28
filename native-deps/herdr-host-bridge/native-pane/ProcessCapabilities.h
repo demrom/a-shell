@@ -8,6 +8,17 @@
 
 #include "herdr_pane.h"
 
+// This capability identifies a readable image, not a command name or a
+// guest slot. Format validation belongs to the selected engine.
+static inline int herdr_check_process_executable(int fd) {
+    struct stat attributes;
+    if (fstat(fd, &attributes)) return errno;
+    if (!S_ISREG(attributes.st_mode)) return EINVAL;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return errno;
+    return (flags & O_ACCMODE) == O_WRONLY || (flags & O_EVTONLY) ? EACCES : 0;
+}
+
 static inline int herdr_check_unannotated_descriptor(int fd) {
     struct stat attributes;
     if (fstat(fd, &attributes)) return errno;
