@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <locale.h>
 #include <signal.h>
@@ -142,6 +143,12 @@ static BrokerAttachment *boundBroker;
     }];
     return result;
 }
+- (int)peek {
+    if (!_pid) return -ECHILD;
+    __block int result = -EPIPE;
+    [_proxy() pollChild:_request.UUIDString reply:^(int value, int status) { result = value; }];
+    return result;
+}
 @end
 
 static NSArray<NSString *> *registered_vector(const char *const *values, BOOL environment, int *error) {
@@ -243,6 +250,9 @@ __attribute__((used, visibility("default"))) int herdr_worker_commit_registered_
 }
 __attribute__((used, visibility("default"))) int herdr_worker_reap_registered_child(void *handle, int *status) {
     @autoreleasepool { return handle ? [(__bridge HerdrRegisteredChild *)handle reap:status] : -EINVAL; }
+}
+__attribute__((used, visibility("default"))) int herdr_worker_peek_registered_child(void *handle) {
+    @autoreleasepool { return handle ? [(__bridge HerdrRegisteredChild *)handle peek] : -EINVAL; }
 }
 __attribute__((used, visibility("default"))) void herdr_worker_release_registered_child(void *handle) {
     @autoreleasepool { (void)(__bridge_transfer HerdrRegisteredChild *)handle; }
@@ -377,6 +387,24 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         }];
     }
 }
+- (int)registerHeldWasmKit {
+    // The normal registry names this embedded framework. The parked lane
+    // only accepts resolved entries, so load the fixed interpreter before
+    // registering its entry; never use a supplied image path with dlopen.
+    static dispatch_once_t once;
+    static int result = ENOTSUP;
+    dispatch_once(&once, ^{
+        void *image = dlopen("@rpath/WasmKitCommand.framework/WasmKitCommand", RTLD_NOW | RTLD_GLOBAL);
+        if (!image || !dlsym(image, "wasmkit")) {
+            NSLog(@"Herdr held WASI launcher unavailable: %s", dlerror() ?: "missing entry");
+            if (image) dlclose(image);
+            return;
+        }
+        replaceCommand(@"wasmkit", @"wasmkit", false);
+        result = 0; // Hold the interpreter for the lifetime of this worker.
+    });
+    return result;
+}
 - (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     int error = request && cwd && image.length && logicalPID > 0 ? herdr_check_process_vector(@[image], NO) : EINVAL;
@@ -418,7 +446,8 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         NSUInteger baseSize = handles.count * sizeof(herdr_process_slot);
         NSUInteger metadataSize = slots.length - baseSize;
         const void *metadata = metadataSize ? (const uint8_t *)slots.bytes + baseSize : NULL;
-        error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
+        if (executable && [image isEqualToString:@"wasmkit"]) error = [self registerHeldWasmKit];
+        if (!error) error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
             handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize,
             executable ? executable.fileDescriptor : -1, &fd, &errfd, &_pane);
     }

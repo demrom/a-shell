@@ -242,7 +242,12 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         assert(close(witness) == 0 && close(directory) == 0);
         int executable = -1;
         if (ios_getenv("TYPED_HELD_IMAGE")) {
-            assert(herdr_worker_take_process_executable(&executable) == 0);
+            const char *const *environment = NULL;
+            assert(herdr_worker_take_process_executable(&executable, &environment) == 0);
+            assert(environment && !strcmp(environment[0], "TYPED_ARGUMENT=value 'with quotes'") &&
+                   !strcmp(environment[1], "TYPED_EXACT_FDS=1") &&
+                   !strcmp(environment[2], "TYPED_HELD_IMAGE=1") &&
+                   !strcmp(environment[3], "REPEATED=one") && !strcmp(environment[4], "REPEATED=two") && !environment[5]);
             struct stat image;
             char bytes[4];
             assert(fstat(executable, &image) == 0 && image.st_nlink == 0);
@@ -250,7 +255,7 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
             assert(pread(executable, bytes, sizeof(bytes), 0) == sizeof(bytes) && !memcmp(bytes, "\0asm", sizeof(bytes)));
             assert(lseek(executable, 0, SEEK_CUR) == 3 && close(executable) == 0);
         }
-        assert(herdr_worker_take_process_executable(&executable) == ENOENT && executable == -1);
+        assert(herdr_worker_take_process_executable(&executable, NULL) == ENOENT && executable == -1);
         herdr_process_descriptor inherited[3];
         size_t count = 0;
         if (ios_getenv("TYPED_EXACT_FDS")) {
@@ -449,7 +454,8 @@ int main(int argc, char **argv) {
         bool reexec = preopenExec || reexecLive || exactExec || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
-        bool heldImage = argc == 3 && strcmp(argv[2], "typed-client-image") == 0;
+        bool wasmkitImage = argc == 3 && strcmp(argv[2], "typed-client-wasmkit") == 0;
+        bool heldImage = wasmkitImage || (argc == 3 && strcmp(argv[2], "typed-client-image") == 0);
         bool exactFDs = heldImage || dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
         bool typed = preopen || reexec || exactFDs || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
         assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
@@ -639,11 +645,13 @@ int main(int argc, char **argv) {
             if (exactFDs) {
                 const char *args[] = {arguments[0].UTF8String, arguments[1].UTF8String, arguments[2].UTF8String, NULL};
                 const char *envp[] = {environment[0].UTF8String, environment[1].UTF8String,
-                                      heldImage ? "TYPED_HELD_IMAGE=1" : NULL, NULL};
+                                      heldImage ? "TYPED_HELD_IMAGE=1" : NULL, "REPEATED=one", "REPEATED=two", NULL};
                 int imageFD = -1;
                 if (heldImage) {
                     NSString *image = [home stringByAppendingPathComponent:@"guest.wasm"];
-                    assert([[NSData dataWithBytes:"\0asm" length:4] writeToFile:image atomically:NO]);
+                    NSData *original = wasmkitImage ? [NSData dataWithContentsOfFile:@(getenv("BROKER_WASM_FIXTURE") ?: "")] :
+                        [NSData dataWithBytes:"\0asm" length:4];
+                    assert(original.length > 0 && [original writeToFile:image atomically:NO]);
                     imageFD = open(image.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
                     assert(imageFD >= 0 && lseek(imageFD, 3, SEEK_SET) == 3);
                     assert(unlink(image.fileSystemRepresentation) == 0);
@@ -677,7 +685,8 @@ int main(int argc, char **argv) {
                     return [clientConnection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
                         atomic_store(&lostFirstHop, true);
                     }];
-                }, "broker-admission-fixture", args, cwdFD, imageFD, envp, descriptors, 2, &exact, sizeof(exact), &prepareError);
+                }, wasmkitImage ? "wasmkit" : "broker-admission-fixture", args, cwdFD, imageFD, envp,
+                   descriptors, 2, &exact, sizeof(exact), &prepareError);
                 assert(client && prepareError == 0);
                 assert(fcntl(inherited, F_GETFD) >= 0 && fcntl(cwdFD, F_GETFD) >= 0);
                 if (heldImage) assert(lseek(imageFD, 0, SEEK_CUR) == 3 && close(imageFD) == 0);
@@ -703,6 +712,11 @@ int main(int argc, char **argv) {
                     code = result; assert(state == HerdrChildCommitted); logicalPID = pid;
                 }];
                 assert(code == 0 && logicalPID > 0);
+            }
+            if (client) {
+                int ready = 0;
+                for (unsigned i = 0; i < 100 && (ready = [client peek]) == 0; i++) usleep(10000);
+                assert(ready == 1 && [client peek] == 1);
             }
             code = 0;
             for (unsigned i = 0; i < 100 && code == 0; i++) {
@@ -751,6 +765,7 @@ int main(int argc, char **argv) {
                 preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
                 exactExec ? "process-broker-typed-exec-exact-fds-ok\n" : reexec ? "process-broker-typed-exec-ok\n" :
+                wasmkitImage ? "process-broker-typed-client-wasmkit-ok\n" :
                 heldImage ? "process-broker-typed-client-image-ok\n" :
                 dropClientCommit ? "process-broker-typed-client-reconnect-ok\n" :
                 exactFDs ? "process-broker-typed-exact-fds-ok\n" : "process-broker-typed-root-ok\n";
