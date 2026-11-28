@@ -13,7 +13,7 @@
 @end
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
-    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, int *error);
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, NSFileHandle *continuation, int *error);
 
 // Host lane: call off the UI actor. The job retains its broker scope; each
 // handle must have a single serialized owner until release.
@@ -23,6 +23,10 @@ void *herdr_host_registered_scope(void);
 void herdr_host_retire_registered_scope(void *scope);
 void herdr_host_release_registered_scope(void *scope);
 int herdr_host_prepare_registered_child(void *scope, const char *image, const char *const *argv, int cwd, int executable,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
+// Host-owned checkpoint only. Guest producers must use an authenticated
+// parent lease rather than this entry point.
+int herdr_host_prepare_indexed_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
 int herdr_host_commit_registered_child(void *handle, pid_t *pid);
 int herdr_host_reap_registered_child(void *handle, int *status);
@@ -102,7 +106,7 @@ static NSArray<NSString *> *registered_vector(const char *const *values, BOOL en
 
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
-    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, int *error) {
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, NSFileHandle *continuation, int *error) {
     if (!error) return nil;
     *error = EINVAL;
     if (!proxy || !image || !*image || (count && !descriptors) || (size && !metadata)) return nil;
@@ -146,8 +150,8 @@ HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^
     child.proxy = proxy;
     child.request = NSUUID.UUID;
     __block int result = EPIPE;
-    [proxy() prepareRegisteredChildV1:child.request image:name argv:arguments cwd:directory env:environment handles:handles
-                                slots:slots executable:openedImage reply:^(int code, NSFileHandle *stream, NSFileHandle *stderrStream) {
+    [proxy() prepareRegisteredChildV2:child.request image:name argv:arguments cwd:directory env:environment handles:handles
+                                slots:slots executable:openedImage continuation:continuation reply:^(int code, NSFileHandle *stream, NSFileHandle *stderrStream) {
         result = code;
         child.output = stream;
         child.errors = stderrStream;

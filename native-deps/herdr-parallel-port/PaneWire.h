@@ -77,7 +77,7 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
 // The reply transfers the pane streams but does not start guest code. A commit
 // is scoped to this connection and request; invalidation releases the pane.
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
+- (void)prepareRegisteredPaneV2:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Tracked dispatch requires the broker to record permission before guest code.
@@ -104,7 +104,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 // Only the host may bind a replacement connection to an existing scope. It
 // retains the receipt until releaseChild or destruction of the scope.
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
-- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
+- (void)prepareRegisteredChildV2:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Only the worker connection associated with the parked pane may claim.
 - (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply;
@@ -128,7 +128,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 static inline NSXPCInterface * _Nonnull herdr_pane_wire_interface(void) {
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
     [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
-               forSelector:@selector(prepareRegisteredPaneV1:image:pid:argv:cwd:directory:env:handles:slots:executable:reply:)
+               forSelector:@selector(prepareRegisteredPaneV2:image:pid:argv:cwd:directory:env:handles:slots:executable:continuation:reply:)
              argumentIndex:7 ofReply:NO];
     return interface;
 }
@@ -136,7 +136,7 @@ static inline NSXPCInterface * _Nonnull herdr_pane_wire_interface(void) {
 static inline NSXPCInterface * _Nonnull herdr_spawn_broker_wire_interface(void) {
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
     [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
-               forSelector:@selector(prepareRegisteredChildV1:image:argv:cwd:env:handles:slots:executable:reply:)
+               forSelector:@selector(prepareRegisteredChildV2:image:argv:cwd:env:handles:slots:executable:continuation:reply:)
              argumentIndex:5 ofReply:NO];
     return interface;
 }
