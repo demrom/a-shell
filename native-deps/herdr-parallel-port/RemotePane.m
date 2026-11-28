@@ -220,7 +220,8 @@ static pid_t reserve_broker_pid(void) {
     // External callers cannot submit a checkpoint until its source lease is authenticated.
     if (continuation && NSXPCConnection.currentConnection) { reply(ENOTSUP, nil, nil); return; }
     int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
-    if (!error && continuation && (!executable || ![image isEqualToString:@"wasmkit"])) error = EINVAL;
+    if (!error && continuation && (!executable ||
+        (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"]))) error = EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
     if (!error) error = herdr_decode_process_descriptors(handles, slots, NULL);
@@ -787,8 +788,7 @@ __attribute__((used, visibility("default"))) int herdr_host_prepare_registered_c
         return error;
     }
 }
-__attribute__((used, visibility("default")))
-int herdr_host_prepare_indexed_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
+static int prepare_host_indexed_fork(void *scope, const char *engine, const char *const *argv, int cwd, int executable, int continuation,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
     if (!out) return EINVAL;
     *out = NULL;
@@ -803,11 +803,23 @@ int herdr_host_prepare_indexed_fork(void *scope, const char *const *argv, int cw
         NSFileHandle *snapshot = [[NSFileHandle alloc] initWithFileDescriptor:copy closeOnDealloc:YES];
         SpawnBroker *broker = (__bridge SpawnBroker *)scope;
         HerdrHostRegisteredChild *child = herdr_prepare_host_registered_child(^id<HerdrSpawnBrokerWire> { return broker; },
-            "wasmkit", argv, cwd, executable, envp, descriptors, count, metadata, size, snapshot, &error);
+            engine, argv, cwd, executable, envp, descriptors, count, metadata, size, snapshot, &error);
         if (!child) return error;
         *out = (__bridge_retained void *)child;
         return 0;
     }
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_prepare_indexed_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+    return prepare_host_indexed_fork(scope, "wasmkit", argv, cwd, executable, continuation, envp, descriptors, count, metadata, size, out);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_prepare_indexed_jsc_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+    return prepare_host_indexed_fork(scope, "wasm-jsc", argv, cwd, executable, continuation, envp, descriptors, count, metadata, size, out);
 }
 
 __attribute__((used, visibility("default"))) int herdr_host_commit_registered_child(void *handle, pid_t *pid) {

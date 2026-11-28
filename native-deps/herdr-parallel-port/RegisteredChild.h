@@ -28,6 +28,8 @@ int herdr_host_prepare_registered_child(void *scope, const char *image, const ch
 // parent lease rather than this entry point.
 int herdr_host_prepare_indexed_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
+int herdr_host_prepare_indexed_jsc_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
 int herdr_host_commit_registered_child(void *handle, pid_t *pid);
 int herdr_host_reap_registered_child(void *handle, int *status);
 int herdr_host_peek_registered_child(void *handle);
