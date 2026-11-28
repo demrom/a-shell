@@ -27,6 +27,7 @@ static void log_host_library(const char *phase) {
 @interface RemotePane : NSObject
 @property(nonatomic, strong) NSXPCConnection *connection;
 @property(nonatomic, strong) id<HerdrPaneWire> proxy;
+@property(nonatomic, strong) NSUUID *request;
 @property(nonatomic, strong) NSFileHandle *output;
 @property(nonatomic, strong) NSFileHandle *errorOutput;
 @property(atomic) BOOL interrupted;
@@ -49,10 +50,22 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-// A connection owns its descendants; invalidation releases the whole subtree.
+static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **);
+static int remote_pane_commit(RemotePane *, BOOL *);
+static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
+
+// The host owns this scope; a caller-supplied UUID selects a record, not a scope.
+// Legacy children have no admission transition and are already dispatched.
 @interface BrokerChild : NSObject
 @property(nonatomic) void *job;
 @property(nonatomic) BOOL host;
+@property(nonatomic) BOOL parked;
+@property(nonatomic) int decision;
+@property(nonatomic) int admissionError;
+@property(nonatomic) BOOL reaped;
+@property(nonatomic) BOOL exited;
+@property(nonatomic) int status;
+@property(nonatomic, strong) NSData *usage;
 @end
 @implementation BrokerChild
 - (void)dealloc { if (_job) { if (_host) ashell_host_pane_release(_job); else herdr_pane_release(_job); } }
@@ -99,12 +112,126 @@ static void log_host_library(const char *phase) {
     NSFileHandle *errors = options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
     reply(0, token, output, errors);
 }
-- (BrokerChild *)child:(NSString *)token { @synchronized (self) { return self.children[token]; } }
+- (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    if (!request || !command.length || !cwd.isAbsolutePath || !cols || !rows) { reply(EINVAL, nil, nil); return; }
+    NSString *token = request.UUIDString;
+    BrokerChild *child = [BrokerChild new];
+    child.parked = YES;
+    child.admissionError = EINPROGRESS;
+    int reservation = 0;
+    @synchronized (self) {
+        if (self.children[token]) reservation = EALREADY;
+        // Failed or uncertain receipts also occupy a slot until released.
+        else if (self.children.count >= HERDR_BROKER_REQUEST_LIMIT) reservation = EAGAIN;
+        else self.children[token] = child;
+    }
+    if (reservation) { reply(reservation, nil, nil); return; }
+
+    const char **values = calloc(env.count + 1, sizeof(*values));
+    int error = ENOMEM;
+    int fd = -1;
+    void *job = NULL;
+    herdr_pane_options options = { .size = sizeof(options), .tty = tty, .separate_stderr = separate };
+    if (values) {
+        for (NSUInteger i = 0; i < env.count; i++) values[i] = env[i].UTF8String;
+        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job);
+        free(values);
+    }
+    // Pin the result in child before publishing the receipt. A concurrent release
+    // may remove the dictionary entry, but it cannot race resource destruction.
+    NSFileHandle *output = error ? nil : [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    NSFileHandle *errors = !error && options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
+    @synchronized (self) {
+        child.job = job;
+        if (self.children[token] != child) error = ECANCELED;
+        child.admissionError = error;
+        if (!error) child.decision = HerdrChildPrepared;
+    }
+    reply(error, error ? nil : output, error ? nil : errors);
+}
+- (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int))reply {
+    int error = ESRCH, decision = 0;
+    if (request) @synchronized (self) {
+        BrokerChild *child = self.children[request.UUIDString];
+        if (child.parked) { error = child.admissionError; decision = child.decision; }
+    }
+    reply(error, decision);
+}
+- (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply {
+    if (!request) { reply(EINVAL); return; }
+    BrokerChild *child;
+    int error = ESRCH;
+    BOOL dispatch = NO;
+    @synchronized (self) {
+        child = self.children[request.UUIDString];
+        if (child.parked) {
+            error = child.admissionError;
+            dispatch = !error && child.decision == HerdrChildPrepared;
+            if (dispatch) {
+                child.decision = 0;
+                child.admissionError = EINPROGRESS;
+            }
+        }
+    }
+    if (dispatch) {
+        BOOL acknowledged = NO;
+        error = remote_pane_commit((__bridge RemotePane *)child.job, &acknowledged);
+        @synchronized (self) {
+            // A missing final-hop reply does not prove the command did not run.
+            // Keep the record pending rather than reporting a safe-to-retry error.
+            child.admissionError = error = acknowledged ? error : EINPROGRESS;
+            if (!error) child.decision = HerdrChildCommitted;
+        }
+    }
+    reply(error);
+}
+- (BrokerChild *)child:(NSString *)token {
+    @synchronized (self) {
+        BrokerChild *child = self.children[token];
+        return (!child.parked || (child.decision == HerdrChildCommitted && !child.reaped)) ? child : nil;
+    }
+}
+- (void)waitChild:(BrokerChild *)child token:(NSString *)token consume:(BOOL)consume reply:(void (^)(int, int, NSData *))reply {
+    int status = 0, available = 0, result = -ECHILD;
+    struct rusage usage;
+    NSData *usageData = nil;
+    BOOL poll;
+    @synchronized (self) { poll = self.children[token] == child && !child.reaped && !child.exited; }
+    if (poll) {
+        result = remote_pane_poll_usage(child.job, &status, &usage, &available, NO);
+        if (result == 1 && available) usageData = [NSData dataWithBytes:&usage length:sizeof(usage)];
+    }
+    @synchronized (self) {
+        if (self.children[token] != child || child.reaped) result = -ECHILD;
+        else {
+            // Preserve the first observed terminal status past connection loss.
+            if (result == 1 && !child.exited) {
+                child.exited = YES;
+                child.status = status;
+                child.usage = usageData;
+            }
+            if (child.exited) {
+                result = 1;
+                status = child.status;
+                usageData = child.usage;
+                child.reaped = consume;
+            }
+        }
+    }
+    reply(result, result == 1 ? status : 0, result == 1 ? usageData : nil);
+}
+- (void)reapChildV1:(NSUUID *)request reply:(void (^)(int, int))reply {
+    NSString *token = request.UUIDString;
+    BrokerChild *child = token ? [self child:token] : nil;
+    if (!child.parked) { reply(-ECHILD, 0); return; }
+    [self waitChild:child token:token consume:YES reply:^(int result, int status, NSData *usage) { reply(result, status); }];
+}
 - (void)pollChild:(NSString *)token reply:(void (^)(int, int))reply {
     [self pollChildUsage:token reply:^(int result, int status, NSData *usage) { reply(result, status); }];
 }
 - (void)pollChildUsage:(NSString *)token reply:(void (^)(int, int, NSData *))reply {
     BrokerChild *child = [self child:token];
+    if (child.parked) { [self waitChild:child token:token consume:NO reply:reply]; return; }
     int status = 0;
     int available = 0;
     struct rusage usage;
@@ -127,7 +254,15 @@ static void log_host_library(const char *phase) {
     BrokerChild *child = [self child:token];
     reply(child ? (child.host ? ashell_host_pane_interrupt : herdr_pane_interrupt)(child.job) : ESRCH);
 }
-- (void)releaseChild:(NSString *)token { @synchronized (self) { [self.children removeObjectForKey:token]; } }
+- (void)releaseChild:(NSString *)token {
+    // Deallocation may invoke XPC. Pin the child until after leaving the lock.
+    __attribute__((objc_precise_lifetime)) BrokerChild *released;
+    @synchronized (self) {
+        released = self.children[token];
+        [self.children removeObjectForKey:token];
+    }
+    (void)released;
+}
 @end
 
 
@@ -137,6 +272,21 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols, unsign
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
+    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out);
+    if (error) return error;
+    BOOL acknowledged;
+    error = remote_pane_commit((__bridge RemotePane *)*job_out, &acknowledged);
+    if (error) {
+        close(*fd_out);
+        if (options->stderr_fd >= 0) close(options->stderr_fd);
+        herdr_pane_release(*job_out);
+        *job_out = NULL;
+        *fd_out = options->stderr_fd = -1;
+    }
+    return error;
+}
+
+static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -208,14 +358,15 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
         pane.connection.invalidationHandler = ^{ weak.interrupted = YES; };
         pane.connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
         [pane.connection resume];
-        pane.proxy = [pane.connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { error = EPIPE; }];
+        pane.proxy = [pane.connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
         NSMutableArray *env = [NSMutableArray array];
         for (size_t i = 0; envp && envp[i]; i++) [env addObject:@(envp[i])];
         __block int fd = -1, err_fd = -1;
         BOOL separate = options->separate_stderr != 0;
-        NSUUID *request = NSUUID.UUID;
+        pane.request = NSUUID.UUID;
         __block pid_t workerPid = 0;
-        [pane.proxy preparePaneV1:request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
+        error = EPIPE;
+        [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
             workerPid = pid;
             error = code ?: (pid > 0 ? 0 : EPROTO);
             NSFileHandle *retainedErrors = separate ? errorHandle : nil;
@@ -229,13 +380,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
         if (rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;
         if (!error) error = herdr_extension_observe(pane.connection, workerPid);
-        if (!error) {
-            // The streams and exit observation precede dispatch, even for a
-            // command that exits as soon as the worker receives the commit.
-            error = EPIPE;
-            [pane.proxy commitPaneV1:request reply:^(int code) { error = code; }];
-        }
-        NSLog(@"Herdr extension spawn: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
+        NSLog(@"Herdr extension prepare: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
         if (error) {
             int spawnError = error;
             if (fd >= 0) close(fd);
@@ -250,10 +395,21 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
         return 0;
     }
 }
+static int remote_pane_commit(RemotePane *pane, BOOL *acknowledged) {
+    __block int result = EPIPE;
+    __block BOOL replied = NO;
+    [pane.proxy commitPaneV1:pane.request reply:^(int error) { result = error; replied = YES; }];
+    *acknowledged = replied;
+    return result;
+}
+
 int herdr_pane_poll(void *job, int *status_out) {
     return herdr_pane_poll_usage(job, status_out, NULL, NULL);
 }
 int herdr_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available) {
+    return remote_pane_poll_usage(job, status_out, usage_out, usage_available, YES);
+}
+static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available, BOOL waitForHangup) {
     if (usage_available) *usage_available = 0;
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane || !status_out) return -EINVAL;
@@ -262,11 +418,13 @@ int herdr_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, 
     // The worker closes its socket streams before publishing completion. A
     // hangup is observable even with unread output; keep polling local until
     // then instead of waking the worker with an XPC request on every poll.
-    struct pollfd output = {.fd = pane.output.fileDescriptor, .events = POLLIN};
-    int ready = poll(&output, 1, 0);
-    if (ready < 0) return errno == EINTR ? 0 : -errno;
-    if (output.revents & POLLNVAL) return -EBADF;
-    if (!(output.revents & (POLLHUP | POLLERR))) return 0;
+    if (waitForHangup) {
+        struct pollfd output = {.fd = pane.output.fileDescriptor, .events = POLLIN};
+        int ready = poll(&output, 1, 0);
+        if (ready < 0) return errno == EINTR ? 0 : -errno;
+        if (output.revents & POLLNVAL) return -EBADF;
+        if (!(output.revents & (POLLHUP | POLLERR))) return 0;
+    }
     __block int result = -EPIPE;
     [pane.proxy pollUsage:^(int value, int status, NSData *usage) {
         result = value;
