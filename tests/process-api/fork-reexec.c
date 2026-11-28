@@ -10,6 +10,8 @@
 
 #define REPORT_FD 50
 #define CLOEXEC_FD 51
+#define CHILD_DIRECTORY "reexec-child"
+#define CWD_WITNESS "cwd-witness"
 #define IMAGE "./fork-reexec-image"
 #define MISSING "./fork-reexec-missing"
 #define ARGV0 "custom 'argv zero'"
@@ -25,6 +27,9 @@ int main(int argc, char **argv) {
     const char *value = getenv("ASHELL_REEXEC_CHILD");
     if (!value || strcmp(value, "explicit 'environment'") || getenv("ASHELL_REEXEC_PARENT")) return 98;
     if (fcntl(CLOEXEC_FD, F_GETFD) != -1 || errno != EBADF) return 99;
+    char witness;
+    int fd = open(CWD_WITNESS, O_RDONLY);
+    if (fd < 0 || read(fd, &witness, 1) != 1 || witness != 'C' || close(fd)) return 105;
     // An ordinary status 127 is only a success when the new image also writes R.
     return write(REPORT_FD, "R", 1) == 1 ? 127 : 100;
 }
@@ -32,12 +37,14 @@ int main(int argc, char **argv) {
 static int child_exec(int read_fd, int write_fd) {
     if (close(read_fd) || dup2(write_fd, REPORT_FD) != REPORT_FD ||
         dup2(write_fd, CLOEXEC_FD) != CLOEXEC_FD || close(write_fd) ||
-        fcntl(CLOEXEC_FD, F_SETFD, FD_CLOEXEC)) return 91;
+        fcntl(CLOEXEC_FD, F_SETFD, FD_CLOEXEC) || chdir(CHILD_DIRECTORY)) return 91;
     char pid[32];
     if (snprintf(pid, sizeof(pid), "%ld", (long)getpid()) <= 0) return 92;
     char *args[] = {ARGV0, ARG1, "", pid, NULL};
     char *environment[] = {"ASHELL_REEXEC_CHILD=explicit 'environment'", NULL};
     if (execve(MISSING, args, environment) != -1 || errno != ENOENT) return 93;
+    int witness = open(CWD_WITNESS, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (witness < 0 || write(witness, "C", 1) != 1 || close(witness)) return 106;
     if (write(REPORT_FD, "E", 1) != 1) return 94;
     execve(IMAGE, args, environment);
     return 95;
@@ -76,6 +83,8 @@ int main(void) {
         return 103;
     }
     if (waitpid(child, NULL, WNOHANG) != -1 || errno != ECHILD) return 104;
+    if (access(CWD_WITNESS, F_OK) != -1 || errno != ENOENT ||
+        access(CHILD_DIRECTORY "/" CWD_WITNESS, F_OK)) return 107;
     return puts("process-fork-reexec-ok") < 0;
 }
 #endif
