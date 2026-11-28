@@ -1,7 +1,11 @@
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wasi/api.h>
+
+#define PROCESS_CWD INT32_MAX
 
 extern char **environ;
 
@@ -16,6 +20,11 @@ int main(int argc, char **argv) {
     char byte = 0;
     if (read(0, &byte, 1) != -1 || errno != EBADF) return 97;
     if (write(51, "X", 1) != -1 || errno != EBADF) return 98;
+    if (close(3) != -1 || errno != EBADF) return 108;
+    if (close(PROCESS_CWD) != -1 || errno != EBADF) return 109;
+    __wasi_fd_t input;
+    if (__wasi_path_open(PROCESS_CWD, 0, "input", 0, __WASI_RIGHTS_FD_READ, 0, 0, &input)) return 110;
+    if (read(input, &byte, 1) != 1 || byte != 'R' || close(input)) return 111;
     if (write(50, "R\n", 2) != 2) return 99;
     return 127;
 }
