@@ -211,11 +211,11 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
             assert(herdr_worker_take_process_capabilities(inherited, 2, &count, &metadata, &size) == 0);
             assert(count == 2 && size == sizeof(exact) && !memcmp(metadata, &exact, size));
             free(metadata);
-            assert(inherited[0].slot == 1 && inherited[0].flags == 0);
-            assert(inherited[1].slot == 50 && inherited[1].flags == FD_CLOEXEC);
-            char bytes[2];
-            assert(read(inherited[0].fd, bytes, 1) == 1 && close(inherited[0].fd) == 0);
-            assert(read(inherited[1].fd, bytes + 1, 1) == 1 && close(inherited[1].fd) == 0 && !memcmp(bytes, "BC", 2));
+            assert(inherited[0].slot == 1 && inherited[0].flags == HERDR_PROCESS_WRITE);
+            assert(inherited[1].slot == 50 && inherited[1].flags == (FD_CLOEXEC | HERDR_PROCESS_READ));
+            char byte;
+            assert(write(inherited[0].fd, "W", 1) == 1 && close(inherited[0].fd) == 0);
+            assert(read(inherited[1].fd, &byte, 1) == 1 && close(inherited[1].fd) == 0 && byte == 'C');
             int fd = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
             return fd >= 0 && write(fd, "B", 1) == 1 && close(fd) == 0 ? 127 : 92;
         }
@@ -540,10 +540,16 @@ int main(int argc, char **argv) {
                 slots = annotated;
             }
             if (exactFDs) {
-                const herdr_process_slot base[] = {{1, 0}, {50, FD_CLOEXEC}};
-                const herdr_process_directory_slot exact = {-1, -2};
+                const herdr_process_slot base[] = {{1, HERDR_PROCESS_WRITE}, {50, FD_CLOEXEC | HERDR_PROCESS_READ}};
+                const herdr_process_directory_slot exact = {-1, HERDR_PROCESS_EXACT_FDS};
                 NSMutableData *annotated = [NSMutableData dataWithBytes:base length:sizeof(base)];
                 [annotated appendBytes:&exact length:sizeof(exact)];
+                [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory
+                                             env:environment handles:@[file, handles[1]] slots:annotated
+                                             reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                    code = result; assert(!stream && !stderrStream);
+                }];
+                assert(code == EACCES && atomic_load(&workerObservations) == 0);
                 slots = annotated;
                 environment = [environment arrayByAddingObject:@"TYPED_EXACT_FDS=1"];
             }

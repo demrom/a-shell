@@ -16,20 +16,38 @@ extern "C" {
 #pragma GCC visibility push(default)
 
 // These are borrowed descriptors on input and owned transport duplicates on
-// success. The guest slot and close-on-exec bit are not host descriptor state.
+// success. The slot and flags are guest state, not native FD flags. Absent
+// access bits inherit the native mode; explicit bits can only narrow it.
 typedef struct { int fd, slot, flags; } herdr_process_descriptor;
 
 enum { HERDR_PROCESS_DESCRIPTOR_LIMIT = 256, HERDR_PROCESS_DIRECTORY_METADATA_LIMIT = 256 * 1024 };
+enum {
+    HERDR_PROCESS_READ = 0x100, HERDR_PROCESS_WRITE = 0x200,
+    HERDR_PROCESS_ACCESS = HERDR_PROCESS_READ | HERDR_PROCESS_WRITE,
+    HERDR_PROCESS_SLOT_FLAGS = FD_CLOEXEC | HERDR_PROCESS_ACCESS
+};
+
+static inline int herdr_check_process_descriptor(herdr_process_descriptor entry) {
+    if (entry.slot < 0 || (entry.flags & ~HERDR_PROCESS_SLOT_FLAGS)) return EINVAL;
+    if (fcntl(entry.fd, F_GETFD) == -1) return errno;
+    if (!(entry.flags & HERDR_PROCESS_ACCESS)) return 0;
+    int flags = fcntl(entry.fd, F_GETFL);
+    if (flags == -1) return errno;
+    int mode = flags & O_ACCMODE;
+    if (((entry.flags & HERDR_PROCESS_READ) && mode == O_WRONLY) ||
+        ((entry.flags & HERDR_PROCESS_WRITE) && mode == O_RDONLY)) return EACCES;
+    return 0;
+}
 
 static inline int herdr_copy_process_descriptors(const herdr_process_descriptor *source, size_t count,
                                                   herdr_process_descriptor *destination) {
     if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
     for (size_t i = 0; i < count; ++i) {
-        if (source[i].slot < 0 || (i && source[i - 1].slot >= source[i].slot) ||
-            (source[i].flags & ~FD_CLOEXEC)) return EINVAL;
+        if (i && source[i - 1].slot >= source[i].slot) return EINVAL;
         // Check all sources first. A duplicate must not accidentally turn a
         // closed source number in a later entry into a different open file.
-        if (fcntl(source[i].fd, F_GETFD) == -1) return errno;
+        int error = herdr_check_process_descriptor(source[i]);
+        if (error) return error;
     }
     int copies[HERDR_PROCESS_DESCRIPTOR_LIMIT];
     for (size_t i = 0; i < count; ++i) {
