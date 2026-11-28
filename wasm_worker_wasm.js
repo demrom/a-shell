@@ -16,7 +16,8 @@ var process = require('process');
 /* Array of bytes to base64 string decoding */
 // Modules for @wasmer:
 const { WASI, WASIError, WASIExitError } = require('@wasmer/wasi/lib');
-const { WASI_FILETYPE_SOCKET_STREAM, WASI_RIGHT_FD_READ, WASI_RIGHT_FD_WRITE } = require('@wasmer/wasi/lib/constants');
+const { WASI_FILETYPE_SOCKET_STREAM, WASI_RIGHT_FD_READ, WASI_RIGHT_FD_WRITE,
+	WASI_RIGHT_FD_SEEK, WASI_RIGHT_FD_TELL, WASI_WHENCE_CUR } = require('@wasmer/wasi/lib/constants');
 const browserBindings = require('@wasmer/wasi/lib/bindings/browser').default;
 const WasmFs = require('@wasmer/wasmfs').WasmFs;
 // Experiment: don't call lowerI64Imports, see if that works.
@@ -132,7 +133,8 @@ function prompt(string) {
 
 // ashell_v1 process imports use the Preview 1 errno numbering.
 function processImports(wasi, memory, env, generation, prelude, closeOnExec, ownedPreopens) {
-	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33, notSupported: 58 };
+	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33,
+		notSupported: 58, overflow: 61 };
 	const ioLimit = 4096;
 	const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 	const encoder = new TextEncoder();
@@ -181,7 +183,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		try { pair = openPair('preopens'); }
 		catch (error) { throw new WASIError(Number.isInteger(error) ? -error : errno.io); }
 		for (const [index, handle] of pair.entries()) {
-			Object.assign(wasi.FD_MAP.get(index + 3), { real: handle, ownedDirectory: true });
+			Object.assign(wasi.FD_MAP.get(index + 3), { real: handle, descriptorBacked: true });
 		}
 		wasi.pathCapabilities = {
 			openAt(fd, path, flags) {
@@ -258,6 +260,10 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		return entry?.processHandle === undefined ? undefined : entry;
 	}
 
+	function nativeHandle(entry) {
+		return entry?.processHandle ?? (entry?.descriptorBacked ? entry.real : undefined);
+	}
+
 	function childStreams(view, actions, count) {
 		count >>>= 0;
 		actions >>>= 0;
@@ -281,7 +287,8 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		return [0, 1, 2].map(fd => {
 			const entry = fds.get(fd);
 			if (!entry) throw -errno.badFD;
-			if (entry.processHandle !== undefined) return entry.processHandle;
+			const handle = nativeHandle(entry);
+			if (handle !== undefined) return handle;
 			const stream = streams.get(entry);
 			if (stream === undefined) throw -errno.notSupported;
 			return stream;
@@ -296,13 +303,13 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 
 	const originalClose = wasi.wasiImport.fd_close;
 	wasi.wasiImport.fd_close = fd => {
-		const entry = processEntry(fd);
-		if (!entry) {
+		const handle = nativeHandle(wasi.FD_MAP.get(fd >>> 0));
+		if (handle === undefined) {
 			const result = originalClose(fd);
 			if (!wasi.FD_MAP.has(fd >>> 0)) closeOnExec.delete(fd >>> 0);
 			return result;
 		}
-		const [status] = request({ op: 'close', fd: entry.processHandle });
+		const [status] = request({ op: 'close', fd: handle });
 		// The host consumes the owned handle, even if close reports an error.
 		wasi.FD_MAP.delete(fd >>> 0);
 		closeOnExec.delete(fd >>> 0);
@@ -312,7 +319,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 	function closeForReplacement(fd) {
 		// Only legacy path-only preopens have no handle to close.
 		const entry = wasi.FD_MAP.get(fd);
-		if (entry?.fakePath !== undefined && !entry.ownedDirectory) {
+		if (entry?.fakePath !== undefined && !entry.descriptorBacked) {
 			wasi.FD_MAP.delete(fd);
 			closeOnExec.delete(fd);
 			return 0;
@@ -326,7 +333,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		if (!source || !wasi.FD_MAP.has(to >>> 0)) return errno.badFD;
 		if (from === to) return 0;
 		let status;
-		if (!processEntry(from) && !processEntry(to)) {
+		if (nativeHandle(source) === undefined && nativeHandle(wasi.FD_MAP.get(to >>> 0)) === undefined) {
 			status = originalRenumber(from, to);
 		} else {
 			status = closeForReplacement(to >>> 0);
@@ -342,9 +349,15 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		return status;
 	};
 
-	function processIO(entry, write, iovs, count, transferred) {
-		const right = write ? WASI_RIGHT_FD_WRITE : WASI_RIGHT_FD_READ;
-		if ((entry.rights.base & right) === BigInt(0)) return errno.badFD;
+	function processIO(entry, fd, write, iovs, count, transferred, position) {
+		let rights = write ? WASI_RIGHT_FD_WRITE : WASI_RIGHT_FD_READ;
+		let offset;
+		if (position !== undefined) {
+			rights |= WASI_RIGHT_FD_SEEK;
+			if (BigInt.asUintN(64, position) > 0x7fffffffffffffffn) return errno.overflow;
+			offset = String(position);
+		}
+		if ((entry.rights.base & rights) !== rights) return errno.badFD;
 		try {
 			const view = viewAt(transferred);
 			iovs >>>= 0;
@@ -355,13 +368,13 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				if (view.getUint32(offset, true) + view.getUint32(offset + 4, true) > view.byteLength) return errno.fault;
 			}
 			for (let i = 0; i < count; i++) {
-				const offset = iovs + i * 8;
-				const length = Math.min(view.getUint32(offset + 4, true), ioLimit);
+				const iov = iovs + i * 8;
+				const length = Math.min(view.getUint32(iov + 4, true), ioLimit);
 				if (length === 0) continue;
-				const buffer = new Uint8Array(view.buffer, view.getUint32(offset, true), length);
+				const buffer = new Uint8Array(view.buffer, view.getUint32(iov, true), length);
 				const [status, moved, data] = request(write
-					? { op: 'write', fd: entry.processHandle, data: bytesToBase64(buffer) }
-					: { op: 'read', fd: entry.processHandle, length });
+					? { op: 'write', fd, offset, data: bytesToBase64(buffer) }
+					: { op: 'read', fd, offset, length });
 				if (status !== 0) return -status;
 				if (moved > length) return errno.io;
 				if (!write && moved !== 0) {
@@ -380,11 +393,41 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		}
 	}
 
-	for (const [name, write] of [['fd_read', false], ['fd_write', true]]) {
+	for (const [name, write, positioned] of [
+		['fd_read', false, false], ['fd_write', true, false], ['fd_pread', false, true], ['fd_pwrite', true, true],
+	]) {
 		const original = wasi.wasiImport[name];
-		wasi.wasiImport[name] = (fd, iovs, count, transferred) => {
-			const entry = processEntry(fd);
-			return entry ? processIO(entry, write, iovs, count, transferred) : original(fd, iovs, count, transferred);
+		wasi.wasiImport[name] = (fd, iovs, count, ...args) => {
+			const entry = wasi.FD_MAP.get(fd >>> 0);
+			const handle = nativeHandle(entry);
+			if (handle === undefined) return original(fd, iovs, count, ...args);
+			return positioned ? processIO(entry, handle, write, iovs, count, args[1], args[0])
+			                  : processIO(entry, handle, write, iovs, count, args[0]);
+		};
+	}
+
+	for (const [name, tell] of [['fd_seek', false], ['fd_tell', true]]) {
+		const original = wasi.wasiImport[name];
+		wasi.wasiImport[name] = (fd, ...args) => {
+			const entry = wasi.FD_MAP.get(fd >>> 0);
+			const handle = nativeHandle(entry);
+			if (handle === undefined) return original(fd, ...args);
+			const right = tell ? WASI_RIGHT_FD_TELL : WASI_RIGHT_FD_SEEK;
+			if ((entry.rights.base & right) === 0n) return errno.badFD;
+			try {
+				const [offset, whence, output] = tell ? [0n, WASI_WHENCE_CUR, args[0]] : args;
+				const view = viewAt(output, 8);
+				const reply = exchange({ op: 'seek', fd: handle, offset: String(offset), whence });
+				const match = /^(-?\d+) (\d+)$/.exec(reply);
+				if (!match) return errno.io;
+				if (match[1] !== '0') return -Number(match[1]);
+				const position = BigInt(match[2]);
+				if (position > 0x7fffffffffffffffn) return errno.io;
+				view.setBigUint64(output >>> 0, position, true);
+				return 0;
+			} catch (_) {
+				return errno.fault;
+			}
 		};
 	}
 
@@ -424,9 +467,10 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				closeOnExec.delete(target);
 				return 0;
 			}
-			const entry = processEntry(source);
-			if (!entry) return -errno.notSupported;
-			const [status, handle] = request({ op: 'dup', fd: entry.processHandle });
+			const entry = wasi.FD_MAP.get(source);
+			const sourceHandle = nativeHandle(entry);
+			if (sourceHandle === undefined) return -errno.notSupported;
+			const [status, handle] = request({ op: 'dup', fd: sourceHandle });
 			if (status !== 0) return status;
 			if (!handle) return -errno.io;
 			if (wasi.FD_MAP.has(target)) {
@@ -436,7 +480,8 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 					return -error;
 				}
 			}
-			wasi.FD_MAP.set(target, { ...entry, processHandle: handle, rights: { ...entry.rights } });
+			const aliased = entry.descriptorBacked ? { real: handle } : { processHandle: handle };
+			wasi.FD_MAP.set(target, { ...entry, ...aliased, rights: { ...entry.rights } });
 			closeOnExec.delete(target);
 			return 0;
 		},

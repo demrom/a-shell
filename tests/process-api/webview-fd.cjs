@@ -6,14 +6,18 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
+const requests = [];
 let worker, terminal;
 let bytes = Buffer.alloc(0);
 const open = new Set();
 const stdout = [];
+const capabilityTest = mode === 'preopen' || mode === 'offset';
+let fileOffset = 0n;
+const fileContents = Buffer.from('RS ');
 const stat = (mode, size) => `stat(st_mode: ${mode}, st_ino: 42, st_nlink: 1, st_size: ${size}, ` +
     'st_atimespec: timespec(tv_sec: 1, tv_nsec: 0), st_mtimespec: timespec(tv_sec: 1, tv_nsec: 0), ' +
     'st_ctimespec: timespec(tv_sec: 1, tv_nsec: 0))';
@@ -34,21 +38,10 @@ const page = vm.createContext({
                 terminal = { status: Number(value), diagnostic: [payload, length, ...rest].filter(v => v !== undefined).join('\n') };
                 return '';
             }
-            if (mode === 'preopen') {
+            if (capabilityTest && op === 'fstat') {
                 const handle = Number(value);
-                if (op === 'fstat') {
-                    assert.ok(open.has(handle));
-                    return handle === 202 ? stat(33188, 1) : stat(16832, 0);
-                }
-                if (op === 'read') {
-                    assert.equal(handle, 202);
-                    assert.ok(open.has(handle));
-                    return Buffer.from('R').toString('base64');
-                }
-                if (op === 'close') {
-                    assert.ok(open.delete(handle));
-                    return '0';
-                }
+                assert.ok(open.has(handle));
+                return handle >= 202 ? stat(33188, mode === 'offset' ? 3 : 1) : stat(16832, 0);
             }
             if (mode === 'table') {
                 if (op === 'stat') {
@@ -78,18 +71,19 @@ const page = vm.createContext({
         const request = JSON.parse(message.slice(prefix.length));
         assert.equal(request.generation, '19');
         calls.push(request.op);
+        requests.push(request);
         switch (request.op) {
         case 'preopens':
-            assert.equal(mode, 'preopen');
+            assert.ok(capabilityTest);
             assert.equal(open.size, 0);
             open.add(200);
             open.add(201);
             return '0 200 201';
         case 'open-at':
-            assert.equal(mode, 'preopen');
+            assert.ok(capabilityTest);
             assert.equal(request.fd, 200);
             assert.ok(open.has(request.fd));
-            assert.equal(request.flags, 0);
+            assert.equal(request.flags, mode === 'offset' ? 2 : 0);
             if (request.path === '../outside') return '-76 0';
             assert.equal(request.path, 'fixture');
             open.add(202);
@@ -110,6 +104,12 @@ const page = vm.createContext({
             open.add(101);
             return '0 100 101';
         case 'dup': {
+            if (mode === 'offset') {
+                assert.equal(request.fd, 202);
+                assert.ok(open.has(202));
+                open.add(203);
+                return '0 203';
+            }
             const source = mode === 'errors' ? 100 : 101;
             assert.equal(request.fd, source);
             assert.ok(open.has(source));
@@ -117,6 +117,15 @@ const page = vm.createContext({
             return '0 102';
         }
         case 'write':
+            if (mode === 'offset') {
+                assert.ok(request.fd >= 202 && open.has(request.fd));
+                const offset = request.offset === undefined ? fileOffset : BigInt(request.offset);
+                const chunk = Buffer.from(request.data, 'base64');
+                assert.equal(chunk.length, 1);
+                chunk.copy(fileContents, Number(offset));
+                if (request.offset === undefined) fileOffset++;
+                return '0 1';
+            }
             assert.equal(request.fd, 102);
             assert.ok(open.has(102) && !open.has(101));
             bytes = Buffer.from(request.data, 'base64');
@@ -138,7 +147,21 @@ const page = vm.createContext({
             assert.equal(request.child, 23);
             assert.equal(open.size, 0);
             return '23 1792';
+        case 'seek': {
+            assert.equal(mode, 'offset');
+            assert.ok(request.fd >= 202 && open.has(request.fd));
+            assert.equal(typeof request.offset, 'string');
+            fileOffset = (request.whence === 1 ? fileOffset : 0n) + BigInt(request.offset);
+            return `0 ${fileOffset}`;
+        }
         case 'read': {
+            if (capabilityTest) {
+                assert.ok(request.fd >= 202 && open.has(request.fd));
+                const offset = request.offset === undefined ? fileOffset : BigInt(request.offset);
+                const chunk = fileContents.subarray(Number(offset), Number(offset) + request.length);
+                if (request.offset === undefined) fileOffset += BigInt(chunk.length);
+                return chunk.length ? `0 ${chunk.length} ${chunk.toString('base64')}` : '0 0';
+            }
             assert.equal(request.fd, 100);
             assert.ok(open.has(100) && !open.has(102));
             const chunk = bytes.subarray(0, request.length);
@@ -159,7 +182,7 @@ const page = vm.createContext({
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
 page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['pipe'], '/tmp', 0,
-    { PATH: '/bin' }, { ownedPreopens: mode === 'preopen' });
+    { PATH: '/bin' }, { ownedPreopens: capabilityTest });
 const guest = vm.createContext({
     ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, btoa,
     importScripts() {},
@@ -176,7 +199,7 @@ try {
 } finally {
     delete globalThis.prompt;
 }
-assert.deepEqual(terminal, { status: 0, diagnostic: '' });
+assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
 const expected = {
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
     popen: ['process-popen-ok\n', ['pipe', 'spawn', 'close', 'read', 'read', 'close', 'wait']],
@@ -184,7 +207,9 @@ const expected = {
     errors: ['process-fd-errors-ok\n', ['pipe', 'close', 'pipe', 'close', 'dup', 'close', 'close']],
     flags: ['process-fd-flags-ok\n', ['pipe', 'dup', 'close', 'dup', 'close', 'close', 'close']],
     'fork-exec-rejected': ['process-fork-exec-rejected\n', ['spawn']],
-    preopen: ['process-webview-preopen-ok\n', ['preopens', 'stat-at', 'open-at', 'open-at']],
+    preopen: ['process-webview-preopen-ok\n', ['preopens', 'stat-at', 'open-at', 'read', 'close', 'open-at', 'close', 'close']],
+    offset: ['process-webview-native-offset-ok\n', ['preopens', 'open-at', 'dup', 'read', 'read', 'read', 'seek',
+        'write', 'write', 'seek', 'seek', 'seek', 'seek', 'read', 'close', 'close', 'close', 'close']],
 };
 assert.equal(Buffer.from(stdout).toString(), expected[mode][0]);
 assert.deepEqual(calls, expected[mode][1]);
