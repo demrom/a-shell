@@ -7,6 +7,111 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+// Both NSXPC hops carry the same open descriptions. Ascending entries give
+// stable guest slots; security-scope data or paths cannot replace these FDs.
+typedef struct { int slot, flags; } descriptor_slot;
+
+@protocol DescriptorWire
+- (void)inherit:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int))reply;
+@end
+
+@interface DescriptorReceiver : NSObject <DescriptorWire, NSXPCListenerDelegate>
+@property(nonatomic, strong) NSXPCConnection *next;
+@property(nonatomic) herdr_process_descriptor *owned;
+@end
+
+static NSXPCInterface *descriptor_interface(void) {
+    NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(DescriptorWire)];
+    [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
+               forSelector:@selector(inherit:slots:reply:) argumentIndex:0 ofReply:NO];
+    return interface;
+}
+
+@implementation DescriptorReceiver
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
+    (void)listener;
+    connection.exportedInterface = descriptor_interface();
+    connection.exportedObject = self;
+    [connection resume];
+    return YES;
+}
+- (void)inherit:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int))reply {
+    descriptor_slot entries[4];
+    if (handles.count != 4 || slots.length != sizeof(entries)) { reply(EINVAL); return; }
+    herdr_process_descriptor received[4], copies[4];
+    [slots getBytes:entries length:sizeof(entries)];
+    for (size_t i = 0; i < 4; i++)
+        received[i] = (herdr_process_descriptor){handles[i].fileDescriptor, entries[i].slot, entries[i].flags};
+    int error = herdr_copy_process_descriptors(received, 4, copies);
+    // Release every incoming transport duplicate before acknowledging adoption.
+    for (NSFileHandle *handle in handles) [handle closeFile];
+    if (error) { reply(error); return; }
+    if (self.next) {
+        NSMutableArray<NSFileHandle *> *forwarded = [NSMutableArray array];
+        for (size_t i = 0; i < 4; i++)
+            [forwarded addObject:[[NSFileHandle alloc] initWithFileDescriptor:copies[i].fd closeOnDealloc:YES]];
+        __block int result = EPIPE;
+        id<DescriptorWire> peer = [self.next synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
+        [peer inherit:forwarded slots:slots reply:^(int code) { result = code; }];
+        for (NSFileHandle *handle in forwarded) [handle closeFile];
+        reply(result);
+    } else {
+        memcpy(self.owned, copies, sizeof(copies));
+        reply(0);
+    }
+}
+@end
+
+static NSXPCConnection *descriptor_link(NSXPCListener *listener, DescriptorReceiver *receiver) {
+    listener.delegate = receiver;
+    [listener resume];
+    NSXPCConnection *connection = [[NSXPCConnection alloc] initWithListenerEndpoint:listener.endpoint];
+    connection.remoteObjectInterface = descriptor_interface();
+    [connection resume];
+    return connection;
+}
+
+static int check_two_hops(int file, int alias) {
+    int pair[2];
+    if (pipe(pair) || fcntl(pair[0], F_SETFL, O_NONBLOCK) || lseek(file, 1, SEEK_SET) != 1) return 80;
+    int writerAlias = dup(pair[1]);
+    if (writerAlias < 0) return 81;
+    herdr_process_descriptor owned[4];
+    DescriptorReceiver *worker = [DescriptorReceiver new];
+    worker.owned = owned;
+    NSXPCListener *workerListener = NSXPCListener.anonymousListener;
+    DescriptorReceiver *broker = [DescriptorReceiver new];
+    broker.next = descriptor_link(workerListener, worker);
+    NSXPCListener *brokerListener = NSXPCListener.anonymousListener;
+    NSXPCConnection *caller = descriptor_link(brokerListener, broker);
+    descriptor_slot entries[] = {{7, FD_CLOEXEC}, {8, 0}, {50, 0}, {51, FD_CLOEXEC}};
+    NSFileHandle *(^borrow)(int) = ^(int fd) { return [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO]; };
+    __block int result = EPIPE;
+    id<DescriptorWire> peer = [caller synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
+    [peer inherit:@[borrow(file), borrow(alias), borrow(pair[1]), borrow(writerAlias)]
+              slots:[NSData dataWithBytes:entries length:sizeof(entries)] reply:^(int code) { result = code; }];
+    [caller invalidate];
+    [broker.next invalidate];
+    [brokerListener invalidate];
+    [workerListener invalidate];
+    if (result) { fprintf(stderr, "two-hop descriptor receipt: %d\n", result); return 82; }
+    if (close(pair[1]) || close(writerAlias)) return 83;
+    for (size_t i = 0; i < 4; i++)
+        if (owned[i].slot != entries[i].slot || owned[i].flags != entries[i].flags ||
+            fcntl(owned[i].fd, F_GETFD) != FD_CLOEXEC) return 84;
+    char a, b;
+    struct stat identity;
+    if (fstat(owned[0].fd, &identity) || identity.st_nlink != 0 ||
+        !(fcntl(owned[1].fd, F_GETFL) & O_NONBLOCK) ||
+        read(owned[0].fd, &a, 1) != 1 || read(owned[1].fd, &b, 1) != 1 ||
+        a != 'b' || b != 'c' || lseek(file, 0, SEEK_CUR) != 3) return 85;
+    if (close(owned[2].fd) || read(pair[0], &a, 1) != -1 || errno != EAGAIN) return 86;
+    if (write(owned[3].fd, "R", 1) != 1 || close(owned[3].fd) ||
+        read(pair[0], &a, 1) != 1 || a != 'R' || read(pair[0], &a, 1) != 0) return 87;
+    if (close(owned[0].fd) || close(owned[1].fd) || close(pair[0])) return 88;
+    return 0;
+}
+
 int main(int argc, const char **argv) {
     if (argc != 2) return 64;
     char *path = strdup(argv[1]);
@@ -50,6 +155,11 @@ int main(int argc, const char **argv) {
     if (herdr_copy_pane_channels(handle, nil, YES, &channel, &errors) != EPROTO || channel != -1 || errors != -1) return 76;
     if (herdr_copy_pane_channels(handle, nil, NO, &channel, &errors) || errors != -1) return 77;
     if (fcntl(channel, F_GETFD) != FD_CLOEXEC || read(channel, &first, 1) != 1 || first != 'd') return 78;
-    if (close(channel) || close(fd) || close(alias)) return 79;
+    if (close(channel)) return 79;
+    @autoreleasepool {
+        int transferred = check_two_hops(fd, alias);
+        if (transferred) return transferred;
+    }
+    if (close(fd) || close(alias)) return 79;
     return puts("process-worker-descriptors-ok") < 0;
 }

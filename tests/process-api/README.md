@@ -109,7 +109,7 @@ clang -fobjc-arc -Wall -Wextra -Werror -Wno-nullability-completeness -framework 
 ./worker-descriptors "${TMPDIR:-/tmp}/ashell-worker-fd.XXXXXX"
 ```
 
-Expect `process-worker-descriptors-ok`, status 0 and empty stderr. Invalid slot mappings or unavailable descriptors must not publish a partial result. A test-local `RLIMIT_NOFILE` forces the second duplication to fail and checks that the first descriptor is released. The test also checks aliases to an unlinked file, shared offsets, and close-on-exec transport flags independent of guest flags. It does not replace an ExtensionKit transfer test.
+Expect `process-worker-descriptors-ok`, status 0 and empty stderr. Invalid slot mappings or unavailable descriptors must not publish a partial result. A test-local `RLIMIT_NOFILE` forces the second duplication to fail and checks that the first descriptor is released. The test also checks aliases to an unlinked file, shared offsets, and close-on-exec transport flags independent of guest flags. The same fixture also sends four capabilities over two actual Foundation NSXPC connections: aliases to the unlinked file (shared `O_NONBLOCK`, offsets 1→2→3) and aliases to a pipe writer (no EOF until the second receiver-owned writer closes). Only guest slots and per-entry flags are serialized; decoded `NSFileHandle` objects supply the real descriptors. Both interfaces must allow `NSFileHandle` inside the array; a default interface turns this nested capability request into a transport failure. This is a wire-shape test, not adoption by a production runner or signed ExtensionKit qualification.
 
 ## Worker-backed fork acceptance
 
