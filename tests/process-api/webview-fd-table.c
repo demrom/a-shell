@@ -1,8 +1,11 @@
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main(void) {
+    struct stat directory;
+    if (fstat(3, &directory) || !S_ISDIR(directory.st_mode)) return 89;
     int pair[2];
     if (pipe(pair) < 0) return 90;
     if (dup2(pair[1], STDIN_FILENO) < 0) return 91;

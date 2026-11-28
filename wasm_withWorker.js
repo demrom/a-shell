@@ -35,7 +35,8 @@ function executeWebAssembly(bufferString, args, cwd, tty, env) {
 	inputString = '';
 	commandIsRunning = true;
 	// create a webWorker to run webAssembly code:
-	wasmWorker.postMessage([bufferString, args, cwd, tty, env, sab, globalThis.ashellProcessGeneration]);
+	const generation = globalThis.ashellProcessGeneration;
+	wasmWorker.postMessage([bufferString, args, cwd, tty, env, sab, generation]);
 	let result = "";
 	
 	// Dealing with communications with the system:
@@ -55,7 +56,8 @@ function executeWebAssembly(bufferString, args, cwd, tty, env) {
 		} else if (e.data[0] == "prompt") {
 			sharedArray[0] = 0;
 			Atomics.store(sharedArray, 0, 0);
-			result = prompt(e.data[1]);
+			// Old legacy requests may be queued after a new command begins.
+			result = e.data[2] === generation ? (prompt(e.data[1]) ?? "") : "-4"; // Darwin EINTR
 			// Sending the data to the worker by slices of 2047 bytes:
 			// (need to keep one for length of each chunk)
 			// The CPU side has already truncated data at ^D.
@@ -102,6 +104,7 @@ function executeWebAssembly(bufferString, args, cwd, tty, env) {
 			result = result.substring(chunkSize);
 			wakeUpWorker(chunkSize);
 		} else if (e.data[0] == "commandTerminated") {
+			if (e.data[3] !== generation) return;
 			// We need the "command is finished" signal to be in sync with the printing, 
 			// so it uses the same signal transmission system:
 			commandIsRunning = false;

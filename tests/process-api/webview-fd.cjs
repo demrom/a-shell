@@ -32,6 +32,12 @@ const page = vm.createContext({
                 return '';
             }
             if (mode === 'table') {
+                if (op === 'stat') {
+                    assert.equal(value, '/tmp');
+                    return 'stat(st_mode: 16832, st_ino: 42, st_nlink: 1, st_size: 0, ' +
+                        'st_atimespec: timespec(tv_sec: 1, tv_nsec: 0), st_mtimespec: timespec(tv_sec: 1, tv_nsec: 0), ' +
+                        'st_ctimespec: timespec(tv_sec: 1, tv_nsec: 0))';
+                }
                 if (op === 'open') {
                     assert.match(value, /(^|\/)fixture$/);
                     return '91';

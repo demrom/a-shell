@@ -35,7 +35,15 @@ const page = vm.createContext({
     },
 });
 executeScript(page, 'wasm_withWorker.js');
+page.ashellProcessGeneration = '19';
 page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['probe'], '/tmp', 0, { PATH: '/bin' });
+
+worker.onmessage({ data: ['prompt', 'libc\nopen\nlate-file\n0', '18'] });
+const staleReply = new Int32Array(worker.args[5]);
+assert.equal(Atomics.load(staleReply, 0), 3);
+assert.equal(staleReply[1] & 0xffff, '-'.charCodeAt(0) | ('4'.charCodeAt(0) << 8));
+worker.onmessage({ data: ['commandTerminated', 89, 'old guest', '18'] });
+assert.equal(terminal, undefined, 'stale termination cannot finish the new guest');
 
 const guest = vm.createContext({
     WebAssembly,
