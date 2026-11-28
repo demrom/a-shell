@@ -137,6 +137,16 @@ pid_t herdr_worker_logical_pid(void);
 // Duplicate the typed root's admitted cwd, not the executor's ambient cwd.
 // The caller owns the CLOEXEC result; ESRCH means no active typed root.
 int herdr_worker_duplicate_process_cwd(int *directory);
+// Worker-side typed client. Inputs are borrowed; *job is owned after prepare.
+// Commit returns a logical PID only on success. EINPROGRESS permits retry on
+// the same job; never replay a potentially admitted launch as a new request.
+// Reap returns 1 with packed status, 0 when running, or negative errno.
+// Serialize calls on each job. Release abandons a still-owned child.
+int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **job);
+int herdr_worker_commit_registered_child(void *job, pid_t *pid);
+int herdr_worker_reap_registered_child(void *job, int *status);
+void herdr_worker_release_registered_child(void *job);
 // Stage a replacement in the same lease. A zero return tells ios_system to
 // relinquish the old command thread. Failed preflight has no guest effects.
 int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]);

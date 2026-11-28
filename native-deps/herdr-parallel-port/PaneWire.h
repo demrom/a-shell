@@ -125,6 +125,17 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)releaseChild:(NSString *)token;
 @end
 
+// Worker-side client for the registered lane. The proxy provider must stay
+// bound to one broker scope and may reconnect within that scope. Not for use
+// on the UI actor. Calls on a client are serialized by its owner.
+@interface HerdrRegisteredChild : NSObject
+- (int)commit:(pid_t *)pid;
+- (int)reap:(int *)status;
+@end
+HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
+    const char *image, const char *const *argv, int cwd, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, int *error);
+
 static inline NSXPCInterface * _Nonnull herdr_pane_wire_interface(void) {
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
     [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
