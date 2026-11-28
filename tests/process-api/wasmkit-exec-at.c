@@ -16,13 +16,13 @@ extern int flags(int fd, int action);
 
 int main(void) {
     const struct text args[] = {TEXT("literal 'argv[0]'"), TEXT(""), TEXT("space \"quoted\"")};
-    const struct text vars[] = {TEXT("EXEC_AT_PROBE=explicit value")};
+    const struct text vars[] = {TEXT("EXEC_AT_PROBE=explicit value"), TEXT("EXEC_AT_ORDER="), TEXT("EXEC_AT_PROBE=second value")};
     if (duplicate(1, 50) || duplicate(1, 51) || flags(51, 1) || close(0)) return 90;
-    if (exec_at(3, "absent", 6, args, 3, vars, 1) != -__WASI_ERRNO_NOENT) return 91;
-    if (exec_at(3, "junk", 4, args, 3, vars, 1) != -__WASI_ERRNO_NOEXEC) return 92;
-    if (exec_at(3, "no-entry", 8, args, 3, vars, 1) != -__WASI_ERRNO_NOEXEC) return 100;
-    if (exec_at(3, "no-exec-mode", 12, args, 3, vars, 1) != -__WASI_ERRNO_ACCES) return 101;
+    if (exec_at(3, "absent", 6, args, 3, vars, 3) != -__WASI_ERRNO_NOENT) return 91;
+    if (exec_at(3, "junk", 4, args, 3, vars, 3) != -__WASI_ERRNO_NOEXEC) return 92;
+    if (exec_at(3, "no-entry", 8, args, 3, vars, 3) != -__WASI_ERRNO_NOEXEC) return 100;
+    if (exec_at(3, "no-exec-mode", 12, args, 3, vars, 3) != -__WASI_ERRNO_ACCES) return 101;
     if (write(51, "E", 1) != 1) return 93; // Failed exec must not close CLOEXEC slots in the old image.
-    (void)exec_at(3, "replacement", 11, args, 3, vars, 1);
+    (void)exec_at(3, "replacement", 11, args, 3, vars, 3);
     return 94; // Successful replacement must never return here.
 }
