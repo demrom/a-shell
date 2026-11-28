@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
@@ -15,7 +15,7 @@ let worker, terminal;
 let bytes = Buffer.alloc(0);
 const open = new Set();
 const stdout = [];
-const capabilityTest = mode === 'preopen' || mode === 'offset';
+const capabilityTest = mode === 'preopen' || mode === 'offset' || mode === 'registered';
 let fileOffset = 0n;
 const fileContents = Buffer.from('RS ');
 const stat = (mode, size) => `stat(st_mode: ${mode}, st_ino: 42, st_nlink: 1, st_size: ${size}, ` +
@@ -36,6 +36,10 @@ const page = vm.createContext({
             assert.equal(kind, 'libc');
             if (op === 'commandTerminated') {
                 terminal = { status: Number(value), diagnostic: [payload, length, ...rest].filter(v => v !== undefined).join('\n') };
+                if (mode === 'registered' && terminal.status === 0) {
+                    assert.deepEqual([...open], [204]); // Private cwd is cleaned up with the host generation.
+                    open.delete(204);
+                }
                 return '';
             }
             if (capabilityTest && op === 'fstat') {
@@ -79,6 +83,12 @@ const page = vm.createContext({
             open.add(200);
             open.add(201);
             return '0 200 201';
+        case 'open-cwd-at':
+            assert.equal(mode, 'registered');
+            assert.equal(request.fd, 203);
+            assert.equal(request.path, 'nested');
+            open.add(204);
+            return '0 204';
         case 'open-at':
             assert.ok(capabilityTest);
             assert.equal(request.fd, 200);
@@ -104,6 +114,12 @@ const page = vm.createContext({
             open.add(101);
             return '0 100 101';
         case 'dup': {
+            if (mode === 'registered') {
+                assert.equal(request.fd, 200);
+                assert.ok(open.has(200));
+                open.add(203);
+                return '0 203';
+            }
             if (mode === 'offset') {
                 assert.equal(request.fd, 202);
                 assert.ok(open.has(202));
@@ -142,7 +158,28 @@ const page = vm.createContext({
             assert.ok(open.has(100) && open.has(101));
             bytes = Buffer.from('process-popen-ok\n');
             return '0 23';
+        case 'spawn-at':
+            assert.equal(mode, 'registered');
+            assert.equal(request.cwd, 204);
+            assert.equal(request.directory, 204);
+            assert.ok(!open.has(200));
+            assert.deepEqual(request.argv, ["literal 'argv zero'", '']);
+            assert.deepEqual(request.env, ['REPEATED=one', 'REPEATED=two']);
+            assert.deepEqual(request.slots, [
+                { slot: 1, handle: 101, directory: false, access: 512 },
+                { slot: 2, handle: 2, directory: false, access: 512 },
+                { slot: 4, handle: 201, directory: true, access: 0, label: '/' },
+            ]);
+            if (request.path === 'absent') return '-44 0';
+            if (request.path === 'bad') return '-45 0';
+            assert.equal(request.path, 'guest');
+            bytes = Buffer.from('B');
+            return '0 128';
         case 'wait':
+            if (mode === 'registered') {
+                assert.equal(request.child, 128);
+                return requests.filter(request => request.op === 'wait').length === 1 ? '128 32512' : '-12 0';
+            }
             assert.equal(mode, 'popen');
             assert.equal(request.child, 23);
             assert.equal(open.size, 0);
@@ -155,7 +192,7 @@ const page = vm.createContext({
             return `0 ${fileOffset}`;
         }
         case 'read': {
-            if (capabilityTest) {
+            if (capabilityTest && mode !== 'registered') {
                 assert.ok(request.fd >= 202 && open.has(request.fd));
                 const offset = request.offset === undefined ? fileOffset : BigInt(request.offset);
                 const chunk = fileContents.subarray(Number(offset), Number(offset) + request.length);
@@ -179,10 +216,18 @@ const page = vm.createContext({
         }
     },
 });
+if (mode === 'registered') {
+    // The synchronous VM fixture supplies the real reply shape without
+    // scheduling a microtask while Atomics.wait is on the same Node thread.
+    page.webkit = { messageHandlers: { aShellProcess: { postMessage(payload) {
+        assert.equal(JSON.parse(payload).generation, '19');
+        return { then(resolve) { resolve(page.prompt('ashell-process\n' + payload)); } };
+    } } } };
+}
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
 page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['pipe'], '/tmp', 0,
-    { PATH: '/bin' }, { ownedPreopens: capabilityTest });
+    { PATH: '/bin' }, { ownedPreopens: capabilityTest && mode !== 'registered' });
 const guest = vm.createContext({
     ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, btoa,
     importScripts() {},
@@ -208,6 +253,8 @@ const expected = {
     flags: ['process-fd-flags-ok\n', ['pipe', 'dup', 'close', 'dup', 'close', 'close', 'close']],
     'fork-exec-rejected': ['process-fork-exec-rejected\n', ['spawn']],
     preopen: ['process-webview-preopen-ok\n', ['preopens', 'stat-at', 'open-at', 'read', 'close', 'open-at', 'close', 'close']],
+    registered: ['process-webview-held-spawn-ok\n', ['preopens', 'dup', 'open-cwd-at', 'close', 'close', 'pipe', 'spawn-at', 'spawn-at', 'spawn-at',
+        'close', 'close', 'wait', 'wait', 'read', 'read', 'close']],
     offset: ['process-webview-native-offset-ok\n', ['preopens', 'open-at', 'dup', 'read', 'read', 'read', 'seek',
         'write', 'write', 'seek', 'seek', 'seek', 'seek', 'read', 'close', 'close', 'close', 'close']],
 };

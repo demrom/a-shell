@@ -889,7 +889,7 @@ final class PhoneKeyboardToolbar: UIInputView, UIGestureRecognizerDelegate {
         }
 }
 
-class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate, UIPopoverPresentationControllerDelegate, UIFontPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate, UIDocumentInteractionControllerDelegate, UIGestureRecognizerDelegate, TerminalViewDelegate {
+class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, UIDocumentPickerDelegate, UIPopoverPresentationControllerDelegate, UIFontPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate, UIDocumentInteractionControllerDelegate, UIGestureRecognizerDelegate, TerminalViewDelegate {
     var window: UIWindow?
     var screen: UIScreen?
     var windowScene: UIWindowScene?
@@ -903,6 +903,8 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
     private var webAssemblyProcessDirectory: String?
     private var webAssemblyProcessGeneration: UInt64 = 0
     private var webAssemblyProcessDescriptors: [Int32: Int32] = [:]
+    private var webAssemblyRegisteredScope: WebAssemblyRegisteredScope?
+    private var webAssemblyRegisteredChildren: [pid_t: WebAssemblyRegisteredChild] = [:]
     private var webAssemblyPreopensIssued = false
     // Wasmer uses 3 and 4 as placeholders for path-only preopens, not as handles.
     private var webAssemblyNextProcessHandle: Int32 = 1024
@@ -5304,6 +5306,7 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
             // add a contentController that is specific to each webview
             webView?.configuration.userContentController = WKUserContentController()
             webView?.configuration.userContentController.add(self, name: "aShell")
+            webView?.configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "aShellProcess")
             webView?.navigationDelegate = self
             webView?.uiDelegate = self;
             webView?.isAccessibilityElement = true
@@ -6540,6 +6543,68 @@ extension SceneDelegate: WKUIDelegate {
         return webAssemblyProcessDescriptors[fd]
     }
 
+    private final class WebAssemblyRegisteredScope: @unchecked Sendable {
+        typealias Vector = UnsafePointer<UnsafePointer<CChar>?>?
+        typealias Open = @convention(c) () -> UnsafeMutableRawPointer?
+        typealias Prepare = @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>, Vector, CInt, CInt, Vector,
+            UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
+        typealias Wait = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
+        typealias Peek = @convention(c) (UnsafeMutableRawPointer) -> CInt
+        typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
+        let handle: UnsafeMutableRawPointer
+        let prepare: Prepare
+        let commit: Wait
+        let reap: Wait
+        let peek: Peek
+        let release: Release
+        let retire: Release
+        private let releaseScope: Release
+
+        init?() {
+            let image = UnsafeMutableRawPointer(bitPattern: -2)
+            func symbol(_ name: String) -> UnsafeMutableRawPointer? { dlsym(image, "herdr_host_" + name) }
+            guard let open = symbol("registered_scope"), let freeScope = symbol("release_registered_scope"),
+                  let retire = symbol("retire_registered_scope"), let prepare = symbol("prepare_registered_child"), let commit = symbol("commit_registered_child"),
+                  let reap = symbol("reap_registered_child"), let peek = symbol("peek_registered_child"),
+                  let release = symbol("release_registered_child"), let scope = unsafeBitCast(open, to: Open.self)()
+            else { return nil }
+            handle = scope
+            self.prepare = unsafeBitCast(prepare, to: Prepare.self)
+            self.commit = unsafeBitCast(commit, to: Wait.self)
+            self.reap = unsafeBitCast(reap, to: Wait.self)
+            self.peek = unsafeBitCast(peek, to: Peek.self)
+            self.release = unsafeBitCast(release, to: Release.self)
+            self.retire = unsafeBitCast(retire, to: Release.self)
+            releaseScope = unsafeBitCast(freeScope, to: Release.self)
+        }
+
+        deinit { releaseScope(handle) }
+    }
+
+    private final class WebAssemblyRegisteredChild: @unchecked Sendable {
+        let scope: WebAssemblyRegisteredScope
+        let handle: UnsafeMutableRawPointer
+
+        init(scope: WebAssemblyRegisteredScope, handle: UnsafeMutableRawPointer) {
+            self.scope = scope
+            self.handle = handle
+        }
+
+        deinit {
+            let address = UInt(bitPattern: handle)
+            let scope = scope
+            DispatchQueue.global().async { scope.release(UnsafeMutableRawPointer(bitPattern: address)!) }
+        }
+    }
+
+    private struct WebAssemblyProcessSlot: Decodable {
+        let slot: Int32
+        let handle: Int32
+        let directory: Bool
+        let access: Int32
+        let label: String?
+    }
+
     private struct WebAssemblyProcessRequest: Decodable {
         let op: String
         let generation: String
@@ -6557,6 +6622,9 @@ extension SceneDelegate: WKUIDelegate {
         let follow: Bool?
         let offset: String?
         let whence: Int32?
+        let directory: Int32?
+        let cwd: Int32?
+        let slots: [WebAssemblyProcessSlot]?
     }
 
     private func webAssemblyProcessError(_ error: Int32) -> String {
@@ -6590,6 +6658,7 @@ extension SceneDelegate: WKUIDelegate {
         case ESRCH: wasi = 71
         case ETIMEDOUT: wasi = 73
         case ENOTCAPABLE: wasi = 76
+        case ECANCELED: wasi = 11
         default: wasi = 29
         }
         return "-\(wasi) 0"
@@ -6597,6 +6666,7 @@ extension SceneDelegate: WKUIDelegate {
 
     private func discardWebAssemblyChildren() {
         webAssemblyProcessGeneration &+= 1
+        if let scope = webAssemblyRegisteredScope { scope.retire(scope.handle) }
         webAssemblyProcessDirectory = nil
         webAssemblyPreopensIssued = false
         for fd in webAssemblyProcessDescriptors.values { _ = close(fd) }
@@ -6605,8 +6675,10 @@ extension SceneDelegate: WKUIDelegate {
         // legacy message must not resolve to a new open description.
         let reply = webAssemblyDescriptorReply
         webAssemblyDescriptorReply = nil
-        let children = webAssemblyChildren
+        let children = webAssemblyChildren.subtracting(webAssemblyRegisteredChildren.keys)
         webAssemblyChildren.removeAll()
+        webAssemblyRegisteredChildren.removeAll()
+        webAssemblyRegisteredScope = nil
         retireWebAssemblyChildren(children)
         reply?(webAssemblyProcessError(EINTR))
     }
@@ -6759,6 +6831,192 @@ extension SceneDelegate: WKUIDelegate {
         }
     }
 
+    private func webAssemblySpawnRegistered(_ request: WebAssemblyProcessRequest, reply: @escaping @MainActor (String?) -> Void) {
+        guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
+        guard let path = request.path, !path.isEmpty, !path.hasPrefix("/"), !path.utf8.contains(0),
+              let argv = request.argv, !argv.isEmpty, argv.count <= 1024, argv.allSatisfy({ !$0.utf8.contains(0) }),
+              let env = request.env, env.count <= 1024,
+              env.allSatisfy({ !$0.utf8.contains(0) && !$0.hasPrefix("=") && $0.contains("=") }),
+              let slots = request.slots, slots.count <= 256
+        else { return reply(webAssemblyProcessError(EINVAL)) }
+        guard let cwd = request.cwd.flatMap({ webAssemblyProcessDescriptors[$0] }),
+              let directory = request.directory.flatMap({ webAssemblyProcessDescriptors[$0] })
+        else { return reply(webAssemblyProcessError(EBADF)) }
+        guard let scope = webAssemblyRegisteredScope ?? WebAssemblyRegisteredScope() else {
+            return reply(webAssemblyProcessError(ENOTSUP))
+        }
+        webAssemblyRegisteredScope = scope
+        let streams = [thread_stdin_copy, thread_stdout_copy, thread_stderr_copy]
+        var owned: [Int32] = []
+        var handedOff = false
+        defer { if !handedOff { owned.forEach { _ = close($0) } } }
+        func copy(_ fd: Int32) -> Int32 {
+            let result = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+            if result >= 0 { owned.append(result) }
+            return result
+        }
+        let base = copy(directory)
+        guard base >= 0 else { return reply(webAssemblyProcessError(errno)) }
+        let working = copy(cwd)
+        guard working >= 0 else { return reply(webAssemblyProcessError(errno)) }
+        var records: [Int32] = []
+        var metadata = Data()
+        func append(_ value: Int32) {
+            var bits = value.littleEndian
+            withUnsafeBytes(of: &bits) { metadata.append(contentsOf: $0) }
+        }
+        append(-1); append(-2)
+        var previous: Int32 = -1
+        for entry in slots {
+            guard entry.slot > previous, entry.slot < Int32.max else { return reply(webAssemblyProcessError(EINVAL)) }
+            previous = entry.slot
+            let source: Int32
+            if (0..<3).contains(entry.handle), let stream = streams[Int(entry.handle)] {
+                guard !entry.directory, entry.access == (entry.handle == 0 ? 0x100 : 0x200) else {
+                    return reply(webAssemblyProcessError(EACCES))
+                }
+                source = fileno(stream)
+            } else if let fd = webAssemblyProcessDescriptors[entry.handle] {
+                source = fd
+            } else { return reply(webAssemblyProcessError(EBADF)) }
+            if entry.directory {
+                guard entry.slot >= 3, entry.access == 0 else { return reply(webAssemblyProcessError(EINVAL)) }
+                append(entry.slot)
+                if let label = entry.label {
+                    guard !label.utf8.contains(0), label.utf8.count < 256 * 1024 else {
+                        return reply(webAssemblyProcessError(EINVAL))
+                    }
+                    append(Int32(label.utf8.count + 1))
+                    metadata.append(contentsOf: label.utf8)
+                    metadata.append(0)
+                } else { append(-1) }
+            } else {
+                guard entry.label == nil, entry.access != 0, entry.access & ~0x300 == 0 else {
+                    return reply(webAssemblyProcessError(EACCES))
+                }
+            }
+            let fd = copy(source)
+            guard fd >= 0 else { return reply(webAssemblyProcessError(errno)) }
+            records += [fd, entry.slot, entry.access]
+        }
+        let generation = webAssemblyProcessGeneration
+        webAssemblyDescriptorReply = reply
+        handedOff = true
+        DispatchQueue.global(qos: .userInitiated).async { [owned, records, metadata] in
+            defer { owned.forEach { _ = close($0) } }
+            let (error, job) = Self.prepareWebAssemblyRegistered(scope, path: path, base: base, cwd: working,
+                                                                argv: argv, env: env, records: records, metadata: metadata)
+            var status = error
+            var pid: pid_t = 0
+            if let job {
+                // No admission after a stale prepare. Retry only the same
+                // authoritative job if the final worker reply was ambiguous.
+                repeat {
+                    guard DispatchQueue.main.sync(execute: { generation == self.webAssemblyProcessGeneration })
+                    else { status = EINTR; break }
+                    status = scope.commit(job.handle, &pid)
+                    if status == EINPROGRESS { usleep(20_000) }
+                } while status == EINPROGRESS
+            }
+            let result = status, child = pid
+            DispatchQueue.main.async {
+                guard generation == self.webAssemblyProcessGeneration, let reply = self.webAssemblyDescriptorReply else { return }
+                self.webAssemblyDescriptorReply = nil
+                guard result == 0, let job, child >= 128 else { return reply(self.webAssemblyProcessError(result == 0 ? EIO : result)) }
+                self.webAssemblyRegisteredChildren[child] = job
+                self.webAssemblyChildren.insert(child)
+                reply("0 \(child)")
+            }
+        }
+    }
+
+    private nonisolated static func prepareWebAssemblyRegistered(_ scope: WebAssemblyRegisteredScope, path: String,
+        base: Int32, cwd: Int32, argv: [String], env: [String], records: [Int32], metadata: Data
+    ) -> (Int32, WebAssemblyRegisteredChild?) {
+        var directory = stat()
+        guard fstat(base, &directory) == 0 && (directory.st_mode & S_IFMT) == S_IFDIR else { return (ENOTDIR, nil) }
+        let image = openat(base, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+        guard image >= 0 else { return (errno, nil) }
+        defer { _ = close(image) }
+        var attributes = stat()
+        guard fstat(image, &attributes) == 0 else { return (errno, nil) }
+        guard (attributes.st_mode & S_IFMT) == S_IFREG, attributes.st_mode & 0o111 != 0 else { return (EACCES, nil) }
+        let args = argv.map { strdup($0) }, variables = env.map { strdup($0) }
+        defer { args.forEach { free($0) }; variables.forEach { free($0) } }
+        guard !args.contains(nil), !variables.contains(nil) else { return (ENOMEM, nil) }
+        let arguments: [UnsafePointer<CChar>?] = args.map { UnsafePointer($0!) } + [nil]
+        let environment: [UnsafePointer<CChar>?] = variables.map { UnsafePointer($0!) } + [nil]
+        var handle: UnsafeMutableRawPointer?
+        let error = arguments.withUnsafeBufferPointer { args in
+            environment.withUnsafeBufferPointer { env in
+                records.withUnsafeBytes { fds in
+                    metadata.withUnsafeBytes { trailer in
+                        scope.prepare(scope.handle, "wasm-jsc", args.baseAddress, cwd, image, env.baseAddress,
+                                      fds.baseAddress, records.count / 3, trailer.baseAddress, trailer.count, &handle)
+                    }
+                }
+            }
+        }
+        guard error == 0, let handle else { return (error == 0 ? EIO : error, nil) }
+        return (0, WebAssemblyRegisteredChild(scope: scope, handle: handle))
+    }
+
+    private func webAssemblyWait(_ child: pid_t, peek: Bool, reply: @escaping @MainActor (String?) -> Void) {
+        guard child == -1 || webAssemblyChildren.contains(child) else { return reply(webAssemblyProcessError(ECHILD)) }
+        let candidates = child == -1 ? webAssemblyChildren : [child]
+        guard !candidates.isEmpty else { return reply(webAssemblyProcessError(ECHILD)) }
+        let jobs = candidates.compactMap { pid in webAssemblyRegisteredChildren[pid].map { (pid, $0) } }
+        let legacy = candidates.subtracting(jobs.map { $0.0 })
+        guard !jobs.isEmpty else { return webAssemblyWaitLegacy(child, candidates: legacy, peek: peek, reply: reply) }
+        guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
+        webAssemblyDescriptorReply = reply
+        let generation = webAssemblyProcessGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            var results: [(pid_t, Int32, Int32)] = []
+            for (pid, job) in jobs {
+                var status: Int32 = 0
+                let result = peek ? job.scope.peek(job.handle) : job.scope.reap(job.handle, &status)
+                results.append((pid, result, status))
+                if result == 1 || (result < 0 && (child != -1 || (result != -ECHILD && result != -ESRCH))) { break }
+            }
+            DispatchQueue.main.async { [results] in
+                guard generation == self.webAssemblyProcessGeneration, let reply = self.webAssemblyDescriptorReply else { return }
+                self.webAssemblyDescriptorReply = nil
+                for (pid, result, status) in results {
+                    if (!peek && result == 1) || result == -ECHILD || result == -ESRCH {
+                        self.webAssemblyRegisteredChildren.removeValue(forKey: pid)
+                        self.webAssemblyChildren.remove(pid)
+                    }
+                    if result == 1 { return reply("\(pid) \(status)") }
+                    if result < 0 && (child != -1 || (result != -ECHILD && result != -ESRCH)) {
+                        return reply(self.webAssemblyProcessError(-result))
+                    }
+                }
+                self.webAssemblyWaitLegacy(child, candidates: legacy, peek: peek, reply: reply)
+            }
+        }
+    }
+
+    private func webAssemblyWaitLegacy(_ child: pid_t, candidates: Set<pid_t>, peek: Bool, reply: (String?) -> Void) {
+        for candidate in candidates {
+            var status: Int32 = 0
+            let result = peek ? ashellPeekWorker(candidate) : ashellWaitWorker(candidate, &status, WNOHANG)
+            if result < 0 {
+                let error = errno
+                if error == ECHILD || error == ESRCH {
+                    webAssemblyChildren.remove(candidate)
+                    if child == -1 { continue }
+                }
+                return reply(webAssemblyProcessError(error))
+            }
+            if result > 0 {
+                if !peek { webAssemblyChildren.remove(candidate) }
+                return reply("\(result) \(status)")
+            }
+        }
+        reply(webAssemblyChildren.isEmpty ? webAssemblyProcessError(ECHILD) : "0 0")
+    }
+
     private func webAssemblyProcess(_ payload: Substring, reply: @escaping @MainActor (String?) -> Void) {
         guard executeWebAssemblyCommandsRunning, webAssemblyTimer.isValid,
               let directory = webAssemblyProcessDirectory else {
@@ -6772,9 +7030,21 @@ extension SceneDelegate: WKUIDelegate {
             return reply(webAssemblyProcessError(EINTR))
         }
         switch request.op {
+        case "spawn-at":
+            return webAssemblySpawnRegistered(request, reply: reply)
         case "preopens":
             let result = webAssemblyOpenPreopens()
             return reply(result.error == 0 ? "0 \(result.cwd) \(result.root)" : webAssemblyProcessError(result.error))
+        case "open-cwd-at":
+            guard let slot = request.fd, let path = request.path, !path.isEmpty, !path.utf8.contains(0) else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            guard let base = webAssemblyProcessDescriptors[slot] else { return reply(webAssemblyProcessError(EBADF)) }
+            guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
+                  webAssemblyNextProcessHandle < Int32.max else { return reply(webAssemblyProcessError(EMFILE)) }
+            let fd = openat(base, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_RESOLVE_BENEATH)
+            guard fd >= 0 else { return reply(webAssemblyProcessError(errno)) }
+            return reply("0 \(allocateWebAssemblyProcessHandle(fd))")
         case "open-at":
             guard let directory = request.fd, let path = request.path, let flags = request.flags else {
                 return reply(webAssemblyProcessError(EINVAL))
@@ -6795,6 +7065,7 @@ extension SceneDelegate: WKUIDelegate {
             }
             guard child > 0 else { return reply(webAssemblyProcessError(ENOTSUP)) }
             guard webAssemblyChildren.contains(child) else { return reply(webAssemblyProcessError(ESRCH)) }
+            if webAssemblyRegisteredChildren[child] != nil { return reply(signal == 0 ? "0 0" : webAssemblyProcessError(ENOTSUP)) }
             // The allowed wasi-libc signals use the same numbers on Darwin.
             switch signal {
             case 0, 1, 2, 3, 9, 15:
@@ -6846,28 +7117,8 @@ extension SceneDelegate: WKUIDelegate {
         }
         let peek = request.op == "peek"
         if peek || request.op == "wait" {
-            guard let child = request.child, child == -1 || webAssemblyChildren.contains(child) else {
-                return reply(webAssemblyProcessError(ECHILD))
-            }
-            let candidates = child == -1 ? webAssemblyChildren : [child]
-            guard !candidates.isEmpty else { return reply(webAssemblyProcessError(ECHILD)) }
-            for candidate in candidates {
-                var status: Int32 = 0
-                let result = peek ? ashellPeekWorker(candidate) : ashellWaitWorker(candidate, &status, WNOHANG)
-                if result < 0 {
-                    let error = errno
-                    if error == ECHILD || error == ESRCH {
-                        webAssemblyChildren.remove(candidate)
-                        if child == -1 { continue }
-                    }
-                    return reply(webAssemblyProcessError(error))
-                }
-                if result > 0 {
-                    if !peek { webAssemblyChildren.remove(candidate) }
-                    return reply("\(result) \(status)")
-                }
-            }
-            return reply(webAssemblyChildren.isEmpty ? webAssemblyProcessError(ECHILD) : "0 0")
+            guard let child = request.child else { return reply(webAssemblyProcessError(ECHILD)) }
+            return webAssemblyWait(child, peek: peek, reply: reply)
         }
 
         guard request.op == "spawn", let path = request.path, !path.isEmpty,
@@ -6962,6 +7213,16 @@ extension SceneDelegate: WKUIDelegate {
             }
         }
         return (result, child)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        guard message.name == "aShellProcess", let webView, message.webView === webView,
+              message.frameInfo.isMainFrame, message.frameInfo.request.url == LocalServerPorts.wasmURL,
+              let payload = message.body as? String else {
+            return replyHandler(webAssemblyProcessError(EACCES), nil)
+        }
+        webAssemblyProcess(payload[...]) { reply in replyHandler(reply, nil) }
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (String?) -> Void) {

@@ -262,23 +262,24 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         }];
     }
 }
-- (int)registerHeldWasmKit {
-    // The normal registry names this embedded framework. The parked lane
-    // only accepts resolved entries, so load the fixed interpreter before
-    // registering its entry; never use a supplied image path with dlopen.
+- (int)registerHeldWasm:(NSString *)name executable:(int)fd {
+    // Only this fixed embedded framework can register an engine entry. The
+    // separately held executable is input bytes; it never reaches dlopen.
     static dispatch_once_t once;
-    static int result = ENOTSUP;
+    static bool wasmKit;
+    static int (*validateJSC)(int);
     dispatch_once(&once, ^{
-        void *image = dlopen("@rpath/WasmKitCommand.framework/WasmKitCommand", RTLD_NOW | RTLD_GLOBAL);
-        if (!image || !dlsym(image, "wasmkit")) {
-            NSLog(@"Herdr held WASI launcher unavailable: %s", dlerror() ?: "missing entry");
-            if (image) dlclose(image);
+        void *framework = dlopen("@rpath/WasmKitCommand.framework/WasmKitCommand", RTLD_NOW | RTLD_GLOBAL);
+        if (!framework) {
+            NSLog(@"Herdr held WASI launcher unavailable: %s", dlerror() ?: "missing framework");
             return;
         }
-        replaceCommand(@"wasmkit", @"wasmkit", false);
-        result = 0; // Hold the interpreter for the lifetime of this worker.
+        if ((wasmKit = dlsym(framework, "wasmkit") != NULL)) replaceCommand(@"wasmkit", @"wasmkit", false);
+        if (dlsym(framework, "ashell_wasm_jsc")) validateJSC = dlsym(framework, "ashell_wasm_jsc_validate");
+        if (validateJSC) replaceCommand(@"wasm-jsc", @"ashell_wasm_jsc", false);
     });
-    return result;
+    if ([name isEqualToString:@"wasm-jsc"]) return validateJSC ? validateJSC(fd) : ENOTSUP;
+    return wasmKit ? 0 : ENOTSUP;
 }
 - (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
@@ -321,7 +322,11 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         NSUInteger baseSize = handles.count * sizeof(herdr_process_slot);
         NSUInteger metadataSize = slots.length - baseSize;
         const void *metadata = metadataSize ? (const uint8_t *)slots.bytes + baseSize : NULL;
-        if (executable && [image isEqualToString:@"wasmkit"]) error = [self registerHeldWasmKit];
+        BOOL jsc = [image isEqualToString:@"wasm-jsc"];
+        if (jsc && (!executable || !herdr_process_table_is_exact(metadata, metadataSize))) error = EINVAL;
+        if (!error && executable && (jsc || [image isEqualToString:@"wasmkit"])) {
+            error = [self registerHeldWasm:image executable:executable.fileDescriptor];
+        }
         if (!error) error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
             handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize,
             executable ? executable.fileDescriptor : -1, &fd, &errfd, &_pane);

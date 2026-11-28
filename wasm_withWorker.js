@@ -48,11 +48,21 @@ function executeWebAssembly(bufferString, args, cwd, tty, env, { ownedPreopens =
 			const buffer = e.data[2];
 			const status = new Int32Array(buffer, 0, 1);
 			const bytes = new Uint8Array(buffer, 4);
-			const reply = new TextEncoder().encode(prompt(e.data[1]) ?? "");
-			const length = reply.length <= bytes.length ? reply.length : 0;
-			bytes.set(reply.subarray(0, length));
-			Atomics.store(status, 0, length + 1);
-			Atomics.notify(status, 0);
+			const complete = value => {
+				const reply = new TextEncoder().encode(value ?? "");
+				const length = reply.length <= bytes.length ? reply.length : 0;
+				bytes.set(reply.subarray(0, length));
+				Atomics.store(status, 0, length + 1);
+				Atomics.notify(status, 0);
+			};
+			const handler = globalThis.webkit?.messageHandlers?.aShellProcess;
+			if (handler) {
+				const prefix = 'ashell-process\n';
+				try { handler.postMessage(e.data[1].slice(prefix.length)).then(complete, () => complete('-29 0')); }
+				catch (_) { complete('-29 0'); }
+			} else {
+				complete(prompt(e.data[1]));
+			}
 		} else if (e.data[0] == "prompt") {
 			sharedArray[0] = 0;
 			Atomics.store(sharedArray, 0, 0);

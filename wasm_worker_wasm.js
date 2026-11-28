@@ -16,7 +16,7 @@ var process = require('process');
 /* Array of bytes to base64 string decoding */
 // Modules for @wasmer:
 const { WASI, WASIError, WASIExitError } = require('@wasmer/wasi/lib');
-const { WASI_FILETYPE_SOCKET_STREAM, WASI_RIGHT_FD_READ, WASI_RIGHT_FD_WRITE,
+const { WASI_FILETYPE_DIRECTORY, WASI_FILETYPE_SOCKET_STREAM, WASI_RIGHT_FD_READ, WASI_RIGHT_FD_WRITE,
 	WASI_RIGHT_FD_SEEK, WASI_RIGHT_FD_TELL, WASI_WHENCE_CUR } = require('@wasmer/wasi/lib/constants');
 const browserBindings = require('@wasmer/wasi/lib/bindings/browser').default;
 const WasmFs = require('@wasmer/wasmfs').WasmFs;
@@ -132,7 +132,7 @@ function prompt(string) {
 }
 
 // ashell_v1 process imports use the Preview 1 errno numbering.
-function processImports(wasi, memory, env, generation, prelude, closeOnExec, ownedPreopens) {
+function processImports(wasi, memory, env, generation, prelude, closeOnExec, ownedPreopens, registeredSpawn) {
 	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33,
 		notSupported: 58, overflow: 61 };
 	const ioLimit = 4096;
@@ -178,12 +178,33 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		throw -errno.io;
 	}
 
-	if (ownedPreopens && !prelude) {
+	const cwdSelector = 0x7fffffff;
+	let registeredCwd, cwdEntry;
+	if ((ownedPreopens || registeredSpawn) && !prelude) {
 		let pair;
 		try { pair = openPair('preopens'); }
 		catch (error) { throw new WASIError(Number.isInteger(error) ? -error : errno.io); }
+		if (registeredSpawn) {
+			const [status, handle] = request({ op: 'dup', fd: pair[0] });
+			if (status !== 0 || handle < 3 || handle > 0x7fffffff) throw new WASIError(status < 0 ? -status : errno.io);
+			registeredCwd = handle; // Owned by the host generation, not a guest FD slot.
+		}
 		for (const [index, handle] of pair.entries()) {
 			Object.assign(wasi.FD_MAP.get(index + 3), { real: handle, descriptorBacked: true });
+		}
+		if (registeredCwd !== undefined) {
+			cwdEntry = { ...wasi.FD_MAP.get(3), fakePath: undefined };
+			// Only these synchronous path queries can resolve the private cwd.
+			// Do not expose it to the ordinary FD table, close/dup or snapshots.
+			for (const name of ['path_open', 'path_filestat_get', 'fd_fdstat_get']) {
+				const original = wasi.wasiImport[name];
+				wasi.wasiImport[name] = (fd, ...args) => {
+					if (fd !== cwdSelector) return original(fd, ...args);
+					wasi.FD_MAP.set(fd, { ...cwdEntry, real: registeredCwd });
+					try { return original(fd, ...args); }
+					finally { wasi.FD_MAP.delete(fd); }
+				};
+			}
 		}
 		wasi.pathCapabilities = {
 			openAt(fd, path, flags) {
@@ -293,6 +314,46 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 			if (stream === undefined) throw -errno.notSupported;
 			return stream;
 		});
+	}
+
+	function childCapabilities(view, actions, count) {
+		count >>>= 0;
+		actions >>>= 0;
+		if (count > 256) throw -errno.tooBig;
+		if (actions + count * 12 > view.byteLength) throw -errno.fault;
+		const fds = new Map(wasi.FD_MAP);
+		const closedOnExec = new Set(closeOnExec);
+		const noPreopen = new Set();
+		for (let i = 0; i < count; i++, actions += 12) {
+			const op = view.getInt32(actions, true);
+			const source = view.getInt32(actions + 4, true);
+			const target = view.getInt32(actions + 8, true);
+			if (!fds.has(source)) throw -errno.badFD;
+			if (op === 1) {
+				if (target < 0 || target === 0x7fffffff) throw -errno.badFD;
+				fds.set(target, fds.get(source));
+				closedOnExec.delete(target);
+				if (source !== target) noPreopen.add(target);
+			} else if (op === 2) {
+				fds.delete(source);
+			} else {
+				throw -errno.invalid;
+			}
+		}
+		const slots = [];
+		for (const [slot, entry] of fds) {
+			if (closedOnExec.has(slot)) continue;
+			if (slots.length === 256) throw -errno.tooBig;
+			const handle = nativeHandle(entry) ?? streams.get(entry);
+			if (handle === undefined) throw -errno.notSupported;
+			const directory = entry.filetype === WASI_FILETYPE_DIRECTORY;
+			const access = directory ? 0 : (
+				((entry.rights.base & WASI_RIGHT_FD_READ) !== 0n ? 0x100 : 0) |
+				((entry.rights.base & WASI_RIGHT_FD_WRITE) !== 0n ? 0x200 : 0));
+			if (!directory && access === 0) throw -errno.notSupported;
+			slots.push({ slot, handle, directory, access, label: noPreopen.has(slot) ? undefined : entry.fakePath });
+		}
+		return slots.sort((a, b) => a.slot - b.slot);
 	}
 
 	// wasi-libc stops scanning preopens on EBADF. A pipe is never a preopen.
@@ -458,7 +519,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 			return 0;
 		},
 		process_dup2(source, target) {
-			if (source < 0 || target < 0 || !wasi.FD_MAP.has(source)) return -errno.badFD;
+			if (source < 0 || target < 0 || (registeredSpawn && target === cwdSelector) || !wasi.FD_MAP.has(source)) return -errno.badFD;
 			if (source === target) return 0;
 			if (prelude) {
 				// A private fd map borrows the parent's entries. No physical dup or
@@ -484,6 +545,45 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 			wasi.FD_MAP.set(target, { ...entry, ...aliased, rights: { ...entry.rights } });
 			closeOnExec.delete(target);
 			return 0;
+		},
+		process_has_cwd() { return registeredCwd === undefined ? 0 : 1; },
+		process_chdir_at(directory, path, pathLength) {
+			if (prelude || registeredCwd === undefined) return -errno.notSupported;
+			try {
+				const source = directory === cwdSelector ? registeredCwd : nativeHandle(wasi.FD_MAP.get(directory));
+				if (source === undefined) return -errno.badFD;
+				const relative = decode(viewAt(path, pathLength >>> 0), path, pathLength);
+				const [status, handle] = request({ op: 'open-cwd-at', fd: source, path: relative });
+				if (status !== 0) return status;
+				if (handle < 3 || handle > 0x7fffffff) return -errno.io;
+				const old = registeredCwd;
+				registeredCwd = handle;
+				request({ op: 'close', fd: old });
+				return 0;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
+		process_spawn_at(directory, path, pathLength, argv, argc, envp, envc, actions, actionCount, child) {
+			if (prelude || registeredCwd === undefined) return -errno.notSupported;
+			try {
+				if (!child) return -errno.fault;
+				const view = viewAt(child);
+				const source = directory === cwdSelector ? registeredCwd : nativeHandle(wasi.FD_MAP.get(directory));
+				if (source === undefined) return -errno.badFD;
+				const [result, pid] = request({
+					op: 'spawn-at', directory: source, cwd: registeredCwd,
+					path: decode(view, path, pathLength), argv: vector(view, argv, argc), env: vector(view, envp, envc),
+					slots: childCapabilities(view, actions, actionCount),
+				});
+				if (result === 0) {
+					if (pid < 128 || pid > 0x7fffffff) return -errno.io;
+					view.setInt32(child >>> 0, pid, true);
+				}
+				return result;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
 		},
 		process_spawn(path, pathLength, argv, argc, envp, envc, actions, actionCount, flags, child) {
 			try {
@@ -548,6 +648,8 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens) {
 	const unsupported = -58;
 	const maxForkMemory = 32 * 1024 * 1024;
+	const registeredSpawn = WebAssembly.Module.imports(module).some(({ module, name }) =>
+		module === 'ashell_v1' && name === 'process_spawn_at');
 	const readOnly = new Set(['args_get', 'args_sizes_get', 'environ_get', 'environ_sizes_get',
 		'clock_time_get', 'clock_res_get', 'fd_fdstat_get', 'fd_filestat_get', 'proc_exit']);
 
@@ -563,7 +665,8 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 		if (prelude) wasi.FD_MAP = new Map(prelude.fds);
 		const closeOnExec = new Set(prelude?.closeOnExec);
 		let instance, capture, result;
-		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude, closeOnExec, ownedPreopens);
+		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude,
+			closeOnExec, ownedPreopens, registeredSpawn);
 		processes.process_fork = (data, length) => {
 			const exports = instance?.exports;
 			if (!exports) return unsupported;
