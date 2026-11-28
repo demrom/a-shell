@@ -31,7 +31,8 @@ static inline int herdr_validate_directory_metadata(const herdr_process_descript
         if (size - offset < sizeof(directory)) return EINVAL;
         memcpy(&directory, bytes + offset, sizeof(directory));
         offset += sizeof(directory);
-        if (!start && directory.slot == -1 && directory.name_size == -1) {
+        if (!start && directory.slot == -1 &&
+            (directory.name_size == HERDR_PROCESS_EXACT_PREOPENS || directory.name_size == HERDR_PROCESS_EXACT_FDS)) {
             if (retained) {
                 memcpy(retained, bytes, offset);
                 written = offset;

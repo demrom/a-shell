@@ -52,8 +52,11 @@ typedef struct { int32_t slot, flags; } herdr_process_slot;
 // Optional trailer after the fixed slot vector: ordered directory records,
 // each followed by name_size bytes (UTF-8 including NUL). -1 is an open
 // directory with no guest preopen name; the label is never a host pathname.
-// A leading {-1,-1} explicitly describes an exact table even with no directories.
+// A leading {-1,-1} suppresses default preopens but retains default stdio.
+// {-1,-2} describes the whole guest table, including any stdio slots. An
+// omitted slot is closed, and an empty vector must not create any defaults.
 typedef struct { int32_t slot, name_size; } herdr_process_directory_slot;
+enum { HERDR_PROCESS_EXACT_PREOPENS = -1, HERDR_PROCESS_EXACT_FDS = -2 };
 
 // command/cwd must be nonempty UTF-8; cwd must be an absolute accessible directory.
 // envp is NULL or a NULL-terminated list of UTF-8 key=value overrides, copied before return.
