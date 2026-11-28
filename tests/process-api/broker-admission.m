@@ -453,6 +453,10 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 }
 @end
 
+#ifdef BROKER_WEBVIEW_PRODUCER
+extern int fixture_webview_producer(const char *cwd, const char *parent, const char *url, FILE *output, FILE *errors);
+#endif
+
 static void deadline(int signal) { (void)signal; _Exit(124); }
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -472,15 +476,23 @@ int main(int argc, char **argv) {
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
         bool guestProducer = argc == 3 && strcmp(argv[2], "typed-guest-wasmkit") == 0;
+#ifdef BROKER_WEBVIEW_PRODUCER
+        bool webviewProducer = argc == 3 && strcmp(argv[2], "typed-guest-webview") == 0;
+#else
+        bool webviewProducer = false;
+#endif
         bool hostRetired = argc == 3 && strcmp(argv[2], "typed-host-retired") == 0;
-        bool hostClient = hostRetired || (argc == 3 && strcmp(argv[2], "typed-host-wasmkit") == 0);
+        bool hostJSC = argc == 3 && strcmp(argv[2], "typed-host-jsc") == 0;
+        bool hostClient = hostRetired || hostJSC || (argc == 3 && strcmp(argv[2], "typed-host-wasmkit") == 0);
         bool wasmkitImage = hostClient || (argc == 3 && strcmp(argv[2], "typed-client-wasmkit") == 0);
         bool heldImage = wasmkitImage || (argc == 3 && strcmp(argv[2], "typed-client-image") == 0);
         bool exactFDs = heldImage || dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
         bool typed = preopen || reexec || exactFDs || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
-        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed || guestProducer);
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed || guestProducer || webviewProducer);
         signal(SIGALRM, deadline);
-        alarm(guestProducer || typed ? 45 : 12);
+        // WebKit can cold-start a separate WebContent process and load the
+        // browser bundle before either broker hop. Keep a bounded watchdog.
+        alarm(webviewProducer ? 120 : guestProducer || typed ? 45 : 12);
         joinMainThread = false;
         NSString *home = @(argv[1]);
         NSString *cwd = [home stringByAppendingPathComponent:@"Documents"];
@@ -488,7 +500,7 @@ int main(int argc, char **argv) {
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
         DropCommitReply *fault = nil;
-        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed || guestProducer) {
+        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed || guestProducer || webviewProducer) {
             fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
@@ -524,6 +536,29 @@ int main(int argc, char **argv) {
         __block pid_t logicalPID = -1;
         __block NSFileHandle *output;
         __block NSFileHandle *errors;
+#ifdef BROKER_WEBVIEW_PRODUCER
+        if (webviewProducer) {
+            NSString *nested = [cwd stringByAppendingPathComponent:@"nested"];
+            assert(mkdir(nested.fileSystemRepresentation, 0700) == 0);
+            NSString *guest = [nested stringByAppendingPathComponent:@"guest"];
+            NSData *module = [NSData dataWithContentsOfFile:@(getenv("BROKER_WASM_WEBVIEW_CHILD") ?: "")];
+            assert(module.length && [module writeToFile:guest atomically:NO] && chmod(guest.fileSystemRepresentation, 0700) == 0);
+            const char header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+            NSString *bad = [nested stringByAppendingPathComponent:@"bad"];
+            assert([[NSData dataWithBytes:header length:sizeof(header)] writeToFile:bad atomically:NO] && chmod(bad.fileSystemRepresentation, 0700) == 0);
+            assert([[NSData dataWithBytes:"R" length:1] writeToFile:[nested stringByAppendingPathComponent:@"cwd-witness"] atomically:NO]);
+            assert([[NSData dataWithBytes:"X" length:1] writeToFile:[cwd stringByAppendingPathComponent:@"cwd-witness"] atomically:NO]);
+            int browser = fixture_webview_producer(cwd.fileSystemRepresentation, getenv("BROKER_WASM_WEBVIEW_PARENT"),
+                getenv("BROKER_WASM_WEBVIEW_URL"), stdout, stderr);
+            if (browser) fprintf(stderr, "hosted WebView producer status: %d\n", browser);
+            assert(browser == 0);
+            assert(atomic_load(&workerObservations) == 1);
+            assert([[NSData dataWithContentsOfFile:[nested stringByAppendingPathComponent:@"worker-entered"]]
+                isEqualToData:[NSData dataWithBytes:"B" length:1]]);
+            assert(![NSFileManager.defaultManager fileExistsAtPath:marker] && fflush(stdout) == 0);
+            _Exit(0);
+        }
+#endif
 #ifdef BROKER_GUEST_PRODUCER
         if (guestProducer) {
             NSString *guest = [cwd stringByAppendingPathComponent:@"guest"];
@@ -739,8 +774,18 @@ int main(int argc, char **argv) {
                     __block int error = -1;
                     const char *const *arguments = args, *const *environment = envp;
                     const herdr_process_descriptor *slots = descriptors;
+                    const char *image = hostJSC ? "wasm-jsc" : "wasmkit";
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                        error = herdr_host_prepare_registered_child(scope, "wasmkit", arguments, cwdFD, imageFD, environment,
+                        if (hostJSC) {
+                            const uint8_t empty[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+                            int invalid = openat(cwdFD, "no-entry", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                            assert(invalid >= 0 && write(invalid, empty, sizeof(empty)) == sizeof(empty));
+                            void *rejected = NULL;
+                            assert(herdr_host_prepare_registered_child(scope, image, arguments, cwdFD, invalid, environment,
+                                slots, 2, &exact, sizeof(exact), &rejected) == ENOEXEC && !rejected);
+                            assert(atomic_load(&workerObservations) == 0 && close(invalid) == 0);
+                        }
+                        error = herdr_host_prepare_registered_child(scope, image, arguments, cwdFD, imageFD, environment,
                             slots, 2, &exact, sizeof(exact), &lease);
                         if (hostRetired) {
                             assert(error == 0 && lease);
@@ -867,6 +912,7 @@ int main(int argc, char **argv) {
                 preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
                 exactExec ? "process-broker-typed-exec-exact-fds-ok\n" : reexec ? "process-broker-typed-exec-ok\n" :
+                hostJSC ? "process-broker-typed-host-jsc-ok\n" :
                 hostClient ? "process-broker-typed-host-wasmkit-ok\n" :
                 wasmkitImage ? "process-broker-typed-client-wasmkit-ok\n" :
                 heldImage ? "process-broker-typed-client-image-ok\n" :
