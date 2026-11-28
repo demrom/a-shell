@@ -53,15 +53,60 @@ static int check_documents_write(NSURL *documents, NSString *probe) {
     return code;
 }
 
+@interface BrokerAttachment : NSObject
+@property(nonatomic, strong) NSXPCListenerEndpoint *endpoint;
+@property(nonatomic, strong) NSXPCConnection *connection;
+- (id<HerdrSpawnBrokerWire>)proxy;
+- (void)close;
+@end
+@implementation BrokerAttachment
+- (void)discard:(NSXPCConnection *)connection {
+    @synchronized (self) { if (self.connection == connection) self.connection = nil; }
+    [connection invalidate];
+}
+- (id<HerdrSpawnBrokerWire>)proxy {
+    NSXPCConnection *connection;
+    @synchronized (self) {
+        if (!self.endpoint) return nil;
+        if (!self.connection) {
+            NSXPCConnection *created = [[NSXPCConnection alloc] initWithListenerEndpoint:self.endpoint];
+            self.connection = created;
+            created.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+            __weak BrokerAttachment *owner = self;
+            __weak NSXPCConnection *current = created;
+            created.interruptionHandler = ^{ [owner discard:current]; };
+            [created resume];
+        }
+        connection = self.connection;
+    }
+    return [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
+        [self discard:connection];
+    }];
+}
+- (void)close {
+    NSXPCConnection *connection;
+    @synchronized (self) {
+        connection = self.connection;
+        self.connection = nil;
+        self.endpoint = nil;
+    }
+    [connection invalidate];
+}
+@end
+
 static id<HerdrSpawnBrokerWire> spawnBroker;
+static BrokerAttachment *boundBroker;
 @interface BrokerRemoteChild : NSObject
-@property(nonatomic, strong) id<HerdrSpawnBrokerWire> broker;
+@property(nonatomic, strong) id<HerdrSpawnBrokerWire> fallback;
+@property(nonatomic, strong) BrokerAttachment *attachment;
+@property(nonatomic, readonly) id<HerdrSpawnBrokerWire> broker;
 @property(nonatomic, copy) NSString *token;
 @property(nonatomic, strong) NSFileHandle *output;
 @property(nonatomic, strong) NSFileHandle *errors;
 @end
 @implementation BrokerRemoteChild
-- (void)dealloc { if (_token) [_broker releaseChild:_token]; }
+- (id<HerdrSpawnBrokerWire>)broker { return self.attachment ? [self.attachment proxy] : self.fallback; }
+- (void)dealloc { if (_token) [self.broker releaseChild:_token]; }
 @end
 
 static int broker_spawn(BOOL host, const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
@@ -70,11 +115,14 @@ static int broker_spawn(BOOL host, const char *command, const char *cwd, unsigne
     if (!options || options->size < sizeof(*options)) return EINVAL;
     options->stderr_fd = -1;
     if (!command || !*command || !cwd || cwd[0] != '/' || !cols || cols > 9999 || !rows || rows > 9999 || !fd_out || !job_out) return EINVAL;
-    if (!spawnBroker) return ENOTSUP;
+    BrokerRemoteChild *child = [BrokerRemoteChild new];
+    @synchronized (BrokerAttachment.class) {
+        child.fallback = spawnBroker;
+        child.attachment = boundBroker;
+    }
+    if (!child.fallback && !child.attachment) return ENOTSUP;
     NSMutableArray *env = [NSMutableArray new];
     for (size_t i = 0; envp && envp[i]; i++) [env addObject:@(envp[i])];
-    BrokerRemoteChild *child = [BrokerRemoteChild new];
-    child.broker = spawnBroker;
     __block int error = EPIPE;
     void (^reply)(int, NSString *, NSFileHandle *, NSFileHandle *) = ^(int code, NSString *token, NSFileHandle *output, NSFileHandle *errors) {
         error = code;
@@ -166,14 +214,17 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     void *_pane;
     NSUUID *_request;
     NSMutableArray<NSURL *> *_directories;
+    BrokerAttachment *_attachment;
 }
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
     connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
-    spawnBroker = [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
-        NSLog(@"Herdr worker spawn broker disconnected: %@", failure);
-    }];
+    @synchronized (BrokerAttachment.class) {
+        spawnBroker = [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
+            NSLog(@"Herdr worker spawn broker disconnected: %@", failure);
+        }];
+    }
     if (!request || !cwd || !home || !documents || !probe) { reply(EINVAL, nil, nil, getpid()); return; }
     // Resolve the host's ephemeral grants explicitly and retain them for this
     // pane, including HOME for shared command configuration and authentication.
@@ -271,6 +322,20 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     NSFileHandle *errorHandle = !error && options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
     reply(error, handle, errorHandle, getpid());
 }
+- (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
+    int error = 0;
+    @synchronized (self) {
+        if (!_pane || ![_request isEqual:request]) error = ESRCH;
+        else if (!endpoint) error = EINVAL;
+        else if (_attachment) error = EALREADY;
+        else {
+            _attachment = [BrokerAttachment new];
+            _attachment.endpoint = endpoint;
+            @synchronized (BrokerAttachment.class) { boundBroker = _attachment; }
+        }
+    }
+    reply(error);
+}
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
     int error;
     @synchronized (self) { error = _pane && [_request isEqual:request] ? herdr_worker_pane_commit(_pane) : ESRCH; }
@@ -336,13 +401,18 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
 - (void)releasePane {
     void *pane;
     NSArray<NSURL *> *directories;
+    BrokerAttachment *attachment;
     @synchronized (self) {
+        attachment = _attachment;
+        _attachment = nil;
+        @synchronized (BrokerAttachment.class) { if (boundBroker == attachment) boundBroker = nil; }
         pane = _pane;
         _pane = NULL;
         _request = nil;
         directories = _directories;
         _directories = nil;
     }
+    [attachment close];
     if (pane) herdr_pane_release(pane);
     for (NSURL *directory in directories) [directory stopAccessingSecurityScopedResource];
 }
