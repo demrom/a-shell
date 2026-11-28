@@ -25,6 +25,7 @@ extern _Atomic int ashell_exec_in_flight;
 extern int ashell_owned_command_name(FILE *, char *, size_t);
 // Stock explicit-PID setter avoids the libc setenv fallback for the parent PID.
 extern int ios_setenv_pid(const char *, const char *, int, int);
+extern int ios_fchdir(int);
 
 typedef enum { PANE_IMMEDIATE, PANE_PARKED, PANE_COMMITTED, PANE_ABORTED } pane_admission;
 
@@ -39,7 +40,7 @@ typedef struct {
     struct rusage usage;
     int usage_available;
     int peer_control, input_closed, is_pty;
-    int completion_writer;
+    int completion_writer, directory_fd;
     unsigned char eof_key;
     FILE *streams[3];
     // Without a tty the session streams differ from the command streams, so stock isatty reports false.
@@ -490,6 +491,7 @@ static void drop_reference(pane_job *job) {
         free(job->argv);
     }
     free(job->command);
+    if (job->directory_fd >= 0) close(job->directory_fd);
     free(job->cwd);
     free(job->previous_cwd);
     pthread_cond_destroy(&job->ready);
@@ -532,14 +534,19 @@ static void *run_pane(void *cookie) {
         thread_stdout = job->streams[1];
         thread_stderr = job->streams[2];
         thread_context = job->key;
-        ios_setDirectoryURL([NSURL fileURLWithPath:@(job->cwd) isDirectory:YES]);
-        // The stock setter has no error return; confirm its actual process directory.
         char observed[PATH_MAX];
         int error = 0;
         struct stat wanted, actual;
-        if (!getcwd(observed, sizeof(observed))) error = errno;
-        else if (stat(job->cwd, &wanted) || stat(observed, &actual)) error = errno;
-        else if (wanted.st_dev != actual.st_dev || wanted.st_ino != actual.st_ino) error = EACCES;
+        if (job->directory_fd >= 0) {
+            // Match the open directory, not whatever a path now names.
+            if (ios_fchdir(job->directory_fd) || fstat(job->directory_fd, &wanted)) error = errno ?: EIO;
+        } else {
+            ios_setDirectoryURL([NSURL fileURLWithPath:@(job->cwd) isDirectory:YES]);
+            // The legacy setter has no error return; verify its actual cwd.
+            if (stat(job->cwd, &wanted)) error = errno;
+        }
+        if (!error && stat(".", &actual)) error = errno;
+        if (!error && (wanted.st_dev != actual.st_dev || wanted.st_ino != actual.st_ino)) error = EACCES;
         pid_t pid = -1;
         if (!error) {
             ios_setWindowSize((int)job->cols, (int)job->rows, job->key);
@@ -657,7 +664,7 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols,
 
 static int create_pane(const char *command, const char *cwd, unsigned cols, unsigned rows,
                        const char *const *envp, herdr_pane_options *options, pane_admission admission,
-                       const char *const *argv, int *fd_out, void **job_out) {
+                       const char *const *argv, int cwd_fd, int *fd_out, void **job_out) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -669,9 +676,9 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (![@(command) length] || ![@(cwd) length]) return EILSEQ;
         if (strlen(cwd) >= PATH_MAX) return ENAMETOOLONG;
         struct stat directory;
-        if (stat(cwd, &directory)) return errno;
+        if (cwd_fd >= 0 ? fstat(cwd_fd, &directory) : stat(cwd, &directory)) return errno;
         if (!S_ISDIR(directory.st_mode)) return ENOTDIR;
-        if (access(cwd, R_OK | X_OK)) return errno;
+        if (cwd_fd < 0 && access(cwd, R_OK | X_OK)) return errno;
         size_t env_count = 0;
         if (envp) for (; envp[env_count]; env_count++) {
             const char *equals = strchr(envp[env_count], '=');
@@ -696,6 +703,7 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (!job) { atomic_store(&ashell_exec_in_flight, 0); return ENOMEM; }
         job->peer_control = -1;
         job->completion_writer = -1;
+        job->directory_fd = -1;
         error = pthread_mutex_init(&job->mutex, NULL);
         if (error) { free(job); atomic_store(&ashell_exec_in_flight, 0); return error; }
         error = pthread_cond_init(&job->ready, NULL);
@@ -722,6 +730,8 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
             if (!job->env[i]) goto failed;
         }
         if (argv) {
+            job->directory_fd = fcntl(cwd_fd, F_DUPFD_CLOEXEC, 0);
+            if (job->directory_fd == -1) { error = errno; goto failed; }
             job->registered_root = registered_root;
             job->argv = calloc(arg_count + 1, sizeof(char *));
             if (!job->argv) goto failed;
@@ -833,20 +843,21 @@ failed:
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
                         const char *const *envp, herdr_pane_options *options,
                         int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, -1, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows,
                               const char *const *envp, herdr_pane_options *options,
                               int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, -1, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare_registered(const char *image, const char *const *argv, const char *cwd,
-                                        const char *const *envp, int *output, int *error_output, void **job) {
-    if (!argv || !error_output) return EINVAL;
+                                        int directory_fd, const char *const *envp,
+                                        int *output, int *error_output, void **job) {
+    if (!argv || directory_fd < 0 || !error_output) return EINVAL;
     herdr_pane_options options = { .size = sizeof(options), .separate_stderr = 1 };
-    int error = create_pane(image, cwd, 80, 24, envp, &options, PANE_PARKED, argv, output, job);
+    int error = create_pane(image, cwd, 80, 24, envp, &options, PANE_PARKED, argv, directory_fd, output, job);
     *error_output = options.stderr_fd;
     return error;
 }
