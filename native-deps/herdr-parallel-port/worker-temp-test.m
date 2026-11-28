@@ -1,7 +1,8 @@
-// Exercise the actual worker spawn boundary and registered native command on macOS.
+// Exercise the actual worker wire and registered native command over Foundation XPC on macOS.
 #import "PaneWire.h"
 #import "ios_system.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -14,7 +15,11 @@
 void display_alert(NSString *title, NSString *message) { abort(); }
 
 static NSString *expectedTemporaryDirectory;
-int worker_temp_fixture(int argc, char **argv) {
+__attribute__((visibility("default"), used)) int worker_temp_fixture(int argc, char **argv) {
+    (void)argv;
+    if (argc != 1) return 5;
+    int marker = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (marker < 0 || close(marker)) return 6;
     const char *process = getenv("TMPDIR");
     const char *command = ios_getenv("TMPDIR");
     if (!process || !command || strcmp(process, expectedTemporaryDirectory.UTF8String) || strcmp(command, process)) {
@@ -36,7 +41,8 @@ int worker_temp_fixture(int argc, char **argv) {
         return 3;
     }
     char template[PATH_MAX];
-    assert(snprintf(template, sizeof(template), "%s/worker-temp.XXXXXX", temporary) < sizeof(template));
+    int count = snprintf(template, sizeof(template), "%s/worker-temp.XXXXXX", temporary);
+    assert(count >= 0 && (size_t)count < sizeof(template));
     int fd = mkstemp(template);
     if (fd < 0) { fprintf(thread_stdout, "FAIL: Darwin user temp create errno=%d\n", errno); return 4; }
     assert(unlink(template) == 0);
@@ -44,10 +50,34 @@ int worker_temp_fixture(int argc, char **argv) {
     fprintf(thread_stdout, "PASS: worker TMPDIR in libc and command environment, tmpfile roundtrip, Darwin user temp\n");
     return 0;
 }
-static void timeout_handler(int signal) { _Exit(124); }
+@interface WorkerTestListener : NSObject <NSXPCListenerDelegate>
+@property(nonatomic, strong) dispatch_semaphore_t released;
+@end
+@implementation WorkerTestListener
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
+    (void)listener;
+    connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
+    NSObject<HerdrPaneWire> *service = herdr_worker_service();
+    connection.exportedObject = service;
+    dispatch_semaphore_t released = self.released;
+    connection.invalidationHandler = ^{ [service releasePane]; dispatch_semaphore_signal(released); };
+    [connection resume];
+    return YES;
+}
+@end
+
+static int wait_for_output(int fd, int milliseconds) {
+    struct pollfd pending = {.fd = fd, .events = POLLIN};
+    return poll(&pending, 1, milliseconds);
+}
+
+static void timeout_handler(int signal) { (void)signal; _Exit(124); }
 int main(int argc, char **argv) {
     @autoreleasepool {
-        assert(argc == 2);
+        assert(argc == 3);
+        bool drop = strcmp(argv[2], "drop") == 0;
+        assert(drop || strcmp(argv[2], "commit") == 0);
+        joinMainThread = false;
         signal(SIGALRM, timeout_handler);
         alarm(15);
         expectedTemporaryDirectory = NSTemporaryDirectory();
@@ -57,29 +87,66 @@ int main(int argc, char **argv) {
         assert([[NSFileManager defaultManager] createDirectoryAtURL:probe withIntermediateDirectories:YES attributes:nil error:&error]);
         NSData *bookmark = [documents bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark includingResourceValuesForKeys:nil relativeToURL:nil error:&error];
         assert(bookmark);
-        NSObject<HerdrPaneWire> *service = herdr_worker_service();
+        WorkerTestListener *delegate = [WorkerTestListener new];
+        delegate.released = dispatch_semaphore_create(0);
+        NSXPCListener *listener = [NSXPCListener anonymousListener];
+        listener.delegate = delegate;
+        [listener resume];
+        NSXPCConnection *connection = [[NSXPCConnection alloc] initWithListenerEndpoint:listener.endpoint];
+        connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
+        [connection resume];
+        id<HerdrPaneWire> service = [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
+            fprintf(stderr, "Worker XPC failed: %s\n", failure.description.UTF8String);
+        }];
         NSString *inherited = [@"TMPDIR=" stringByAppendingString:[documents.path stringByAppendingPathComponent:@"missing-host-container/tmp"]];
+        NSUUID *request = NSUUID.UUID;
         __block int code = -1;
         __block NSFileHandle *socket = nil;
-        [service spawn:@"worker-temp-fixture" cwd:bookmark home:bookmark documents:bookmark probe:probe.path
-                   env:@[inherited, @"HERDR_IOS_PTY=0"] cols:80 rows:24
-                 reply:^(int result, NSFileHandle *handle, int pid) { code = result; socket = handle; }];
-        if (code) { fprintf(stderr, "Worker spawn failed: %d\n", code); return 1; }
-        assert(socket);
+        __block NSFileHandle *errors = nil;
+        [service preparePaneV1:request command:@"worker-temp-fixture" cwd:bookmark home:bookmark documents:bookmark probe:probe.path
+                           env:@[inherited, @"HERDR_IOS_PTY=0"] cols:80 rows:24 tty:NO separateStderr:YES
+                         reply:^(int result, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
+            code = result;
+            socket = handle;
+            errors = errorHandle;
+        }];
+        if (code || !socket || !errors) { fprintf(stderr, "Worker prepare failed: %d\n", code); return 1; }
+        code = -1;
+        [service commitPaneV1:NSUUID.UUID reply:^(int result) { code = result; }];
+        NSURL *marker = [documents URLByAppendingPathComponent:@"worker-entered"];
+        if (code != ESRCH || wait_for_output(socket.fileDescriptor, 200) != 0 ||
+            access(marker.fileSystemRepresentation, F_OK) == 0 || errno != ENOENT) return 2;
+        if (drop) {
+            [connection invalidate];
+            if (dispatch_semaphore_wait(delegate.released, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return 3;
+            char byte;
+            if (wait_for_output(socket.fileDescriptor, 2000) <= 0 || read(socket.fileDescriptor, &byte, 1) != 0 ||
+                access(marker.fileSystemRepresentation, F_OK) == 0 || errno != ENOENT) return 4;
+            puts("process-worker-wire-drop-ok");
+            return 0;
+        }
+        code = -1;
+        [service commitPaneV1:request reply:^(int result) { code = result; }];
+        if (code) return 5;
         NSMutableData *output = [NSMutableData data];
         __block int status = -1;
-        for (int attempt = 0; attempt < 100; attempt++) {
-            struct pollfd pending = {.fd = socket.fileDescriptor, .events = POLLIN};
-            assert(poll(&pending, 1, 100) >= 0);
-            if (pending.revents & POLLIN) {
-                char bytes[4096];
-                ssize_t count = read(socket.fileDescriptor, bytes, sizeof(bytes));
-                if (count > 0) [output appendBytes:bytes length:(NSUInteger)count];
-            }
-            [service poll:^(int done, int result) { if (done) status = result; }];
-            if (status >= 0) break;
+        for (;;) {
+            if (wait_for_output(socket.fileDescriptor, 2000) <= 0) return 7;
+            char bytes[4096];
+            ssize_t count = read(socket.fileDescriptor, bytes, sizeof(bytes));
+            if (count < 0) return 8;
+            if (!count) break;
+            [output appendBytes:bytes length:(NSUInteger)count];
         }
-        [service releasePane];
+        for (int attempt = 0; attempt < 100 && status < 0; attempt++) {
+            [service poll:^(int done, int result) { if (done == 1) status = result; }];
+            if (status < 0) usleep(10000);
+        }
+        if (access(marker.fileSystemRepresentation, F_OK)) return 9;
+        code = -1;
+        [service commitPaneV1:request reply:^(int result) { code = result; }];
+        if (code) return 6;
+        [connection invalidate];
         fwrite(output.bytes, 1, output.length, stdout);
         NSString *text = [[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
         if (status || ![text containsString:@"PASS: worker TMPDIR"]) return 1;
