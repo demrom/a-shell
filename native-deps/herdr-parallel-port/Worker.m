@@ -271,8 +271,22 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     reply(error, handle, errorHandle, getpid());
 }
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
-    if (!_pane || ![_request isEqual:request]) { reply(ESRCH); return; }
-    reply(herdr_worker_pane_commit(_pane));
+    int error;
+    @synchronized (self) { error = _pane && [_request isEqual:request] ? herdr_worker_pane_commit(_pane) : ESRCH; }
+    reply(error);
+}
+- (void)commitTrackedPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
+    BOOL prepared;
+    @synchronized (self) { prepared = _pane && [_request isEqual:request]; }
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    if (!prepared || !connection) { reply(ESRCH); return; }
+    // Return to the connection's queue before the reverse request completes.
+    // Guest effects cannot start until the host owning this lease records the claim.
+    id<HerdrSpawnBrokerWire> broker = [connection remoteObjectProxyWithErrorHandler:^(NSError *failure) { reply(EPIPE); }];
+    [broker claimPaneCommitV1:request reply:^(int error) {
+        if (error) reply(error);
+        else [self commitPaneV1:request reply:reply];
+    }];
 }
 - (void)poll:(void (^)(int, int))reply {
     [self pollUsage:^(int result, int status, NSData *usage) { reply(result, status); }];
@@ -301,11 +315,17 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     reply(error, error ? @"" : [NSString stringWithUTF8String:command], pid);
 }
 - (void)releasePane {
-    if (_pane) herdr_pane_release(_pane);
-    _pane = NULL;
-    _request = nil;
-    for (NSURL *directory in _directories) [directory stopAccessingSecurityScopedResource];
-    _directories = nil;
+    void *pane;
+    NSArray<NSURL *> *directories;
+    @synchronized (self) {
+        pane = _pane;
+        _pane = NULL;
+        _request = nil;
+        directories = _directories;
+        _directories = nil;
+    }
+    if (pane) herdr_pane_release(pane);
+    for (NSURL *directory in directories) [directory stopAccessingSecurityScopedResource];
 }
 - (void)terminate:(void (^)(void))reply {
     // AppExtensionProcess.invalidate releases the host's assertion but permits
