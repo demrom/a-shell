@@ -11,6 +11,7 @@
 static NSXPCListenerEndpoint *workerEndpoint;
 static NSXPCConnection *workerConnection;
 static atomic_uint workerDisconnects;
+static atomic_uint workerObservations;
 static void (^unused_terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *)) = ^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) { abort(); };
 void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
     workerConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:workerEndpoint];
@@ -19,7 +20,8 @@ void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
     reply(workerConnection, nil);
 }
 int herdr_extension_observe(NSXPCConnection *connection, pid_t pid) {
-    return connection && pid == getpid() ? 0 : ESRCH;
+    atomic_fetch_add(&workerObservations, 1);
+    return connection && pid == getpid() && pid == connection.processIdentifier ? 0 : ESRCH;
 }
 void herdr_extension_disconnect(NSXPCConnection *connection) {
     atomic_fetch_add(&workerDisconnects, 1);
@@ -80,10 +82,16 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(nonatomic, copy) NSString *marker;
 @property(nonatomic) BOOL beforeClaim;
 @property(nonatomic) BOOL invalidCompletion;
+@property(nonatomic) BOOL wrongPeerPID;
 @end
 @implementation DropCommitReply
 - (id)forwardingTargetForSelector:(SEL)selector {
     return [self.worker respondsToSelector:selector] ? self.worker : [super forwardingTargetForSelector:selector];
+}
+- (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    [self.worker preparePaneV1:request command:command cwd:cwd home:home documents:documents probe:probe env:env cols:cols rows:rows tty:tty separateStderr:separate reply:^(int result, NSFileHandle *output, NSFileHandle *errors, int pid) {
+        reply(result, output, errors, self.wrongPeerPID ? pid + 1 : pid);
+    }];
 }
 - (void)terminate:(void (^)(void))reply {
     // Termination is the ExtensionFoundation boundary here: the service and
@@ -128,7 +136,8 @@ int main(int argc, char **argv) {
         bool dropWorkerReply = argc == 3 && strcmp(argv[2], "drop-worker-reply") == 0;
         bool dropBeforeClaim = argc == 3 && strcmp(argv[2], "drop-before-claim") == 0;
         bool invalidCompletion = argc == 3 && strcmp(argv[2], "invalid-completion") == 0;
-        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion);
+        bool wrongPeerPID = argc == 3 && strcmp(argv[2], "wrong-peer-pid") == 0;
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID);
         signal(SIGALRM, deadline);
         alarm(12);
         joinMainThread = false;
@@ -137,12 +146,13 @@ int main(int argc, char **argv) {
         NSString *marker = [cwd stringByAppendingPathComponent:@"worker-entered"];
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
-        if (dropWorkerReply || dropBeforeClaim || invalidCompletion) {
+        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID) {
             DropCommitReply *fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
             fault.beforeClaim = dropBeforeClaim;
             fault.invalidCompletion = invalidCompletion;
+            fault.wrongPeerPID = wrongPeerPID;
             workerService = fault;
         }
         EndpointDelegate *worker __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
@@ -190,6 +200,16 @@ int main(int argc, char **argv) {
                            cols:80 rows:24 tty:NO separateStderr:YES reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
             code = result; output = stream; errors = stderrStream;
         }];
+        if (wrongPeerPID) {
+            assert(code == EPROTO && !output && !errors);
+            assert(atomic_load(&workerObservations) == 0 && atomic_load(&workerDisconnects) == 1);
+            [initial commitChildV1:request reply:^(int result) { code = result; }];
+            assert(code == EPROTO);
+            assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            const char *line = "process-broker-peer-refusal-ok\n";
+            assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+            _Exit(0);
+        }
         assert(code == 0 && output && errors);
         int fd = -1, err = -1;
         assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
