@@ -14,9 +14,14 @@ int main(int argc, char **argv) {
         strcmp(argv[2], "space \"quoted\"")) return 95;
     const char *value = getenv("EXEC_AT_PROBE");
     if (!value || strcmp(value, "explicit value") || getenv("EXEC_AT_OLD")) return 96;
-    if (!environ || !environ[0] || !environ[1] || !environ[2] || environ[3] ||
+    if (!environ || !environ[0] || !environ[1] || !environ[2] ||
         strcmp(environ[0], "EXEC_AT_PROBE=explicit value") || strcmp(environ[1], "EXEC_AT_ORDER=") ||
         strcmp(environ[2], "EXEC_AT_PROBE=second value")) return 102;
+#ifdef EXEC_WITH_PATH
+    if (!environ[3] || strcmp(environ[3], "PATH=absent:junk::/cap") || environ[4]) return 122;
+#else
+    if (environ[3]) return 122;
+#endif
     char byte = 0;
     if (read(0, &byte, 1) != -1 || errno != EBADF) return 97;
     if (write(51, "X", 1) != -1 || errno != EBADF) return 98;

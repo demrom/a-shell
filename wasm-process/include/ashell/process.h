@@ -83,6 +83,20 @@ int32_t ashell_process_dup2(int32_t source, int32_t target);
 ASHELL_PROCESS_IMPORT("process_fd_flags")
 int32_t ashell_process_fd_flags(int32_t fd, int32_t value);
 
+/* For path arguments only. It is not a descriptor and cannot be closed or
+ * duplicated. The runtime retains the directory on successful image switch. */
+#define ASHELL_PROCESS_CWD INT32_MAX
+
+ASHELL_PROCESS_IMPORT("process_chdir_at")
+int32_t ashell_process_chdir_at(uint32_t directory, const char *path, uint32_t length);
+
+/* On success this import replaces the current image without returning.
+ * A negative errno leaves that image, cwd, and descriptor table intact. */
+ASHELL_PROCESS_IMPORT("process_exec_at")
+int32_t ashell_process_exec_at(uint32_t directory, const char *path, uint32_t length,
+    const ashell_process_slice *argv, uint32_t argc,
+    const ashell_process_slice *envp, uint32_t envc);
+
 /* Asyncify continuation boundary. Data contains the 8-byte Binaryen cursor
  * and limit followed by the capture area. Returns 0 to the child prelude,
  * the admitted worker PID to the parent, or a negative errno to the parent. */
