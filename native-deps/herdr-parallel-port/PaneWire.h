@@ -69,7 +69,7 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
 // The reply transfers the pane streams but does not start guest code. A commit
 // is scoped to this connection and request; invalidation releases the pane.
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Tracked dispatch requires the broker to record permission before guest code.
@@ -120,8 +120,8 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 static inline NSXPCInterface * _Nonnull herdr_pane_wire_interface(void) {
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
     [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
-               forSelector:@selector(prepareRegisteredPaneV1:image:argv:cwd:directory:env:handles:slots:reply:)
-             argumentIndex:6 ofReply:NO];
+               forSelector:@selector(prepareRegisteredPaneV1:image:pid:argv:cwd:directory:env:handles:slots:reply:)
+             argumentIndex:7 ofReply:NO];
     return interface;
 }
 

@@ -60,7 +60,7 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, int (^)(void));
+static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, int (^)(void));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
 
@@ -233,7 +233,7 @@ static pid_t reserve_broker_pid(void) {
         __weak SpawnBroker *owner = self;
         __weak BrokerChild *pending = child;
         NSUUID *generation = child.generation;
-        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, generation, argv, directory, handles, slots, ^int {
+        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, child.pid, generation, argv, directory, handles, slots, ^int {
             SpawnBroker *broker = owner;
             BrokerChild *record = pending;
             if (!broker || !record) return ESRCH;
@@ -422,7 +422,7 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols, unsign
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
-    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, nil, nil, nil, nil, nil, nil);
+    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, 0, nil, nil, nil, nil, nil, nil);
     if (error) return error;
     BOOL acknowledged;
     error = remote_pane_commit((__bridge RemotePane *)*job_out, NO, &acknowledged);
@@ -436,7 +436,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
     return error;
 }
 
-static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, NSUUID *generation, NSArray<NSString *> *argv, NSFileHandle *directory, NSArray<NSFileHandle *> *handles, NSData *slots, int (^claim)(void)) {
+static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, pid_t logicalPID, NSUUID *generation, NSArray<NSString *> *argv, NSFileHandle *directory, NSArray<NSFileHandle *> *handles, NSData *slots, int (^claim)(void)) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -547,7 +547,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             }
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
         };
-        if (argv) [pane.proxy prepareRegisteredPaneV1:pane.request image:@(command) argv:argv cwd:cwdBookmark directory:directory env:env handles:handles slots:slots reply:prepared];
+        if (argv) [pane.proxy prepareRegisteredPaneV1:pane.request image:@(command) pid:logicalPID argv:argv cwd:cwdBookmark directory:directory env:env handles:handles slots:slots reply:prepared];
         else [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:prepared];
         if (pane.probeDirectory && rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;

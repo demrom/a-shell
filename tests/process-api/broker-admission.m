@@ -66,7 +66,42 @@ static NSXPCConnection *connect_endpoint(NSXPCListenerEndpoint *endpoint) {
 static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect_endpoint(listener.endpoint); }
 
 static atomic_int writer = -1;
+extern int ios_execve(const char *, char *const [], char *[]);
+
+__attribute__((used, visibility("default"))) int broker_replacement_fixture(int argc, char **argv) {
+    assert(argc == 4 && !strcmp(argv[0], "replacement 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
+    char *end;
+    long before = strtol(argv[3], &end, 10);
+    assert(!*end && before > 0 && herdr_worker_logical_pid() == before);
+    const char *env = ios_getenv("TYPED_REPLACEMENT");
+    assert(env && !strcmp(env, "exact 'env'") && !ios_getenv("TYPED_ARGUMENT"));
+    herdr_process_descriptor fd;
+    size_t count;
+    assert(herdr_worker_take_process_descriptors(&fd, 1, &count) == 0 && count == 1 && fd.slot == 50 && !fd.flags);
+    char byte;
+    assert(read(fd.fd, &byte, 1) == 1 && byte == 'B' && close(fd.fd) == 0);
+    int marker = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    size_t length = strlen(argv[3]);
+    assert(marker >= 0 && write(marker, argv[3], length) == (ssize_t)length && close(marker) == 0);
+    return write(fileno(thread_stdout), "R", 1) == 1 ? 127 : 93;
+}
+
 __attribute__((used, visibility("default"))) int broker_admission_fixture(int argc, char **argv) {
+    if (argc == 4) {
+        pid_t pid = herdr_worker_logical_pid();
+        assert(pid > 0);
+        char originalPID[32];
+        snprintf(originalPID, sizeof(originalPID), "%d", pid);
+        char *args[] = {"replacement 'argv zero'", "", "quoted ; $HOME", originalPID, NULL};
+        char *env[] = {"TYPED_REPLACEMENT=exact 'env'", NULL};
+        char *malformed[] = {"not an assignment", NULL};
+        assert(ios_execve("missing-replacement", args, env) == -1 && errno == ENOENT);
+        assert(ios_execve("broker-replacement-fixture", args, malformed) == -1 && errno == EINVAL);
+        assert(herdr_worker_logical_pid() == pid && ios_getenv("TYPED_ARGUMENT") && !ios_getenv("TYPED_REPLACEMENT"));
+        assert(write(fileno(thread_stdout), "E", 1) == 1);
+        ios_execve("broker-replacement-fixture", args, env);
+        return 95; // An admitted exec cannot return to this image.
+    }
     if (argc == 3) {
         const char *value = ios_getenv("TYPED_ARGUMENT");
         assert(!strcmp(argv[0], "literal 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
@@ -84,6 +119,8 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         assert(read(inherited[0].fd, bytes, 1) == 1 && close(inherited[0].fd) == 0);
         assert(read(inherited[1].fd, bytes + 1, 1) == 1 && close(inherited[1].fd) == 0 && !memcmp(bytes, "BC", 2));
         assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 0);
+        char *args[] = {argv[0], NULL};
+        assert(ios_execve("broker-replacement-fixture", args, NULL) == -1 && errno == ENOTSUP);
         int fd = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
         return fd >= 0 && write(fd, "B", 1) == 1 && close(fd) == 0 ? 127 : 92;
     }
@@ -127,8 +164,8 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
         reply(result, output, errors, self.wrongPeerPID ? pid + 1 : pid);
     }];
 }
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
-    [self.worker prepareRegisteredPaneV1:request image:image argv:argv cwd:cwd directory:self.substituteDirectory ?: directory env:env handles:handles slots:slots reply:reply];
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    [self.worker prepareRegisteredPaneV1:request image:image pid:pid argv:argv cwd:cwd directory:self.substituteDirectory ?: directory env:env handles:handles slots:slots reply:reply];
 }
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
     [self.worker bindBrokerEndpointV1:request endpoint:endpoint reply:^(int error) {
@@ -198,7 +235,8 @@ int main(int argc, char **argv) {
         bool missingDeathStatus = argc == 3 && strcmp(argv[2], "death-unobserved-status") == 0;
         bool simulateExecutorDeath = missingDeathStatus || (argc == 3 && strcmp(argv[2], "executor-death") == 0);
         bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
-        bool typed = argc == 3 && strcmp(argv[2], "typed-root") == 0;
+        bool reexec = argc == 3 && strcmp(argv[2], "typed-exec") == 0;
+        bool typed = reexec || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
         assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
         signal(SIGALRM, deadline);
         alarm(12);
@@ -251,6 +289,7 @@ int main(int argc, char **argv) {
         NSUUID *refused = NSUUID.UUID;
         if (typed) {
             NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
+            if (reexec) arguments = [arguments arrayByAddingObject:@"reexec"];
             NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
             char *template = strdup([home stringByAppendingPathComponent:@"inherit.XXXXXXXX"].fileSystemRepresentation);
             assert(template);
@@ -324,11 +363,25 @@ int main(int argc, char **argv) {
             assert(code == 1);
             [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
-            assert(lseek(inherited, 0, SEEK_CUR) == 3);
+            assert(lseek(inherited, 0, SEEK_CUR) == (reexec ? 2 : 3));
+            assert(atomic_load(&workerObservations) == 1);
+            if (reexec) {
+                char report[3];
+                size_t count = 0;
+                ssize_t readCount;
+                while (count < sizeof(report) && (readCount = read(fd, report + count, sizeof(report) - count)) > 0)
+                    count += (size_t)readCount;
+                assert(count == 2 && readCount == 0 && !memcmp(report, "ER", 2));
+                assert(read(err, report, sizeof(report)) == 0);
+                [initial childAdmissionV1:request reply:^(int result, int state, pid_t pid) {
+                    assert(result == 0 && state == HerdrChildCommitted && pid == logicalPID);
+                }];
+            }
             assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
-            assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
+            NSString *witness = reexec ? [NSString stringWithFormat:@"%d", logicalPID] : @"B";
+            assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[witness dataUsingEncoding:NSUTF8StringEncoding]]);
             close(fd); close(err);
-            const char *line = "process-broker-typed-root-ok\n";
+            const char *line = reexec ? "process-broker-typed-exec-ok\n" : "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
         }
