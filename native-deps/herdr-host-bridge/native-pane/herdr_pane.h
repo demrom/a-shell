@@ -52,6 +52,7 @@ typedef struct { int32_t slot, flags; } herdr_process_slot;
 // Optional trailer after the fixed slot vector: ordered directory records,
 // each followed by name_size bytes (UTF-8 including NUL). -1 is an open
 // directory with no guest preopen name; the label is never a host pathname.
+// A leading {-1,-1} explicitly describes an exact table even with no directories.
 typedef struct { int32_t slot, name_size; } herdr_process_directory_slot;
 
 // command/cwd must be nonempty UTF-8; cwd must be an absolute accessible directory.
@@ -121,6 +122,12 @@ int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const
 // old guest, keeping cancellation disabled through the handoff.
 int herdr_worker_prepare_exec_with_descriptors(const char *image, char *const argv[], char *const envp[],
                                                const herdr_process_descriptor *descriptors, size_t count);
+// The directory trailer and handles are borrowed through the call. Prepare
+// validates and stages a private copy; commit drops both metadata and handles
+// for FD_CLOEXEC slots. The old table is never consumed by prepare.
+int herdr_worker_prepare_exec_with_capabilities(const char *image, char *const argv[], char *const envp[],
+                                               const herdr_process_descriptor *descriptors, size_t count,
+                                               const void *metadata, size_t metadata_size);
 int herdr_worker_pane_commit(void *job);
 
 // A tracked worker sends one terminal record on a dedicated connected Unix

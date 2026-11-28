@@ -18,7 +18,7 @@
 #include <util.h>
 #include <unistd.h>
 #import "ios_system/ios_system.h"
-#include "herdr_pane.h"
+#include "ProcessCapabilities.h"
 
 // Each extension process owns one active native pane.
 extern _Atomic int ashell_exec_in_flight;
@@ -36,6 +36,8 @@ typedef struct {
     void (*decide)(void *, int);
     herdr_process_descriptor *descriptors;
     size_t count;
+    void *directory_metadata;
+    size_t directory_metadata_size;
     int has_live_table;
 } prepared_exec;
 
@@ -143,10 +145,15 @@ pid_t herdr_worker_logical_pid(void) {
     return pid;
 }
 
+typedef enum { EXEC_INHERIT, EXEC_DESCRIPTORS, EXEC_CAPABILITIES } exec_snapshot;
+
 static int prepare_worker_exec(const char *image, char *const argv[], char *const envp[],
-                               const herdr_process_descriptor *descriptors, size_t count, int has_live_table) {
-    if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
+                               const herdr_process_descriptor *descriptors, size_t count,
+                               const void *metadata, size_t metadata_size, exec_snapshot snapshot) {
+    if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT || metadata_size > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
     if (count && (!descriptors || descriptors[0].slot < 3)) return EINVAL;
+    if (metadata_size && !metadata) return EINVAL;
+    int has_live_table = snapshot != EXEC_INHERIT;
     int (*prepare)(pid_t *, void **, const char *, char *const [], char *const []) =
         dlsym(RTLD_DEFAULT, "ios_prepare_registered_worker_exec");
     void (*decide)(void *, int) = dlsym(RTLD_DEFAULT, "ios_decide_registered_worker_exec");
@@ -158,7 +165,7 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
     else if (job->exec_preparing || job->replacement.ticket) error = EBUSY;
     // These exec entry points have no directory metadata argument. Do not
     // let them silently replace a directory-aware table with a lossy one.
-    else if (job->directory_metadata_size || job->inherited_taken != has_live_table) error = ENOTSUP;
+    else if ((job->directory_metadata_size && snapshot != EXEC_CAPABILITIES) || job->inherited_taken != has_live_table) error = ENOTSUP;
     else job->exec_preparing = 1;
     pthread_mutex_unlock(&descriptor_owner_lock);
     if (error) return error;
@@ -168,24 +175,46 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
         error = next.descriptors ? herdr_copy_process_descriptors(descriptors, count, next.descriptors) : ENOMEM;
         if (!error) next.count = count;
     }
+    if (!error && snapshot == EXEC_CAPABILITIES) {
+        const herdr_process_directory_slot exact = {-1, -1};
+        next.directory_metadata = malloc(metadata_size > sizeof(exact) ? metadata_size : sizeof(exact));
+        if (!next.directory_metadata) error = ENOMEM;
+        else error = herdr_validate_directory_metadata(next.descriptors, count, metadata, metadata_size, true,
+                                                       next.directory_metadata, &next.directory_metadata_size);
+        if (!error && !next.directory_metadata_size) {
+            // No directory survived. Still suppress synthesizing default preopens.
+            memcpy(next.directory_metadata, &exact, sizeof(exact));
+            next.directory_metadata_size = sizeof(exact);
+        }
+    }
     if (!error) error = prepare(&next.pid, &next.ticket, image, argv, envp);
     pthread_mutex_lock(&descriptor_owner_lock);
     if (!error) job->replacement = next;
     job->exec_preparing = 0;
     pthread_mutex_unlock(&descriptor_owner_lock);
-    if (error) close_process_descriptors(next.descriptors, next.count);
+    if (error) {
+        close_process_descriptors(next.descriptors, next.count);
+        free(next.directory_metadata);
+    }
     return error;
 }
 
 __attribute__((used, visibility("default")))
 int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]) {
-    return prepare_worker_exec(image, argv, envp, NULL, 0, 0);
+    return prepare_worker_exec(image, argv, envp, NULL, 0, NULL, 0, EXEC_INHERIT);
 }
 
 __attribute__((used, visibility("default")))
 int herdr_worker_prepare_exec_with_descriptors(const char *image, char *const argv[], char *const envp[],
                                                const herdr_process_descriptor *descriptors, size_t count) {
-    return prepare_worker_exec(image, argv, envp, descriptors, count, 1);
+    return prepare_worker_exec(image, argv, envp, descriptors, count, NULL, 0, EXEC_DESCRIPTORS);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_exec_with_capabilities(const char *image, char *const argv[], char *const envp[],
+                                               const herdr_process_descriptor *descriptors, size_t count,
+                                               const void *metadata, size_t metadata_size) {
+    return prepare_worker_exec(image, argv, envp, descriptors, count, metadata, metadata_size, EXEC_CAPABILITIES);
 }
 #endif
 // Dash publishes the synthetic child PID before dispatch and restores its
@@ -666,8 +695,12 @@ static int run_registered_images(pane_job *job) {
                 job->inherited = next.descriptors;
                 job->inherited_count = next.count;
                 job->inherited_taken = 0;
+                free(job->directory_metadata);
+                job->directory_metadata = next.directory_metadata;
+                job->directory_metadata_size = next.directory_metadata_size;
                 next.descriptors = NULL;
                 next.count = 0;
+                next.directory_metadata = NULL;
             }
             size_t keep = 0;
             for (size_t i = 0; i < job->inherited_count; i++) {
@@ -682,6 +715,7 @@ static int run_registered_images(pane_job *job) {
         // stays in its original lease and reports only the last image's exit.
         if (!next.ticket) break;
         close_process_descriptors(next.descriptors, next.count);
+        free(next.directory_metadata);
         next.decide(next.ticket, !error);
         pid = next.pid;
         if (error) {
@@ -844,7 +878,7 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
     if (!options || options->size < sizeof(*options)) return EINVAL;
     options->stderr_fd = -1;
     if (descriptor_count > HERDR_PROCESS_DESCRIPTOR_LIMIT || metadata_size > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
-    if ((descriptor_count && (!argv || !descriptors)) || (metadata_size && (!descriptor_count || !directory_metadata))) return EINVAL;
+    if ((descriptor_count && (!argv || !descriptors)) || (metadata_size && (!argv || !directory_metadata))) return EINVAL;
     int peer_err = -1, err_child = -1;
     if (!fd_out || !job_out || !command || !*command || !cwd || cwd[0] != '/' ||
         !cols || cols > 9999 || !rows || rows > 9999) return EINVAL;

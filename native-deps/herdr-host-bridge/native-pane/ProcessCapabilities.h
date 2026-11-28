@@ -1,0 +1,76 @@
+#ifndef HERDR_PROCESS_CAPABILITIES_H
+#define HERDR_PROCESS_CAPABILITIES_H
+
+#import <Foundation/Foundation.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "herdr_pane.h"
+
+static inline int herdr_check_unannotated_descriptor(int fd) {
+    struct stat attributes;
+    if (fstat(fd, &attributes)) return errno;
+    return S_ISDIR(attributes.st_mode) ? EINVAL : 0;
+}
+
+// Both inputs are ordered by guest slot. The label is metadata, never a grant
+// to reopen a host path. If requested, also stage the records which survive exec.
+static inline int herdr_validate_directory_metadata(const herdr_process_descriptor *descriptors, size_t count,
+                                                    const void *metadata, size_t size, bool complete,
+                                                    void *retained, size_t *retained_size) {
+    if (retained_size) *retained_size = 0;
+    if (size > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
+    if ((size && !metadata) || (count && !descriptors)) return EINVAL;
+    const uint8_t *bytes = metadata;
+    size_t next = 0, offset = 0, written = 0;
+    int previous = 2; // stdio is not a directory capability
+    while (offset < size) {
+        size_t start = offset;
+        herdr_process_directory_slot directory;
+        if (size - offset < sizeof(directory)) return EINVAL;
+        memcpy(&directory, bytes + offset, sizeof(directory));
+        offset += sizeof(directory);
+        if (!start && directory.slot == -1 && directory.name_size == -1) {
+            if (retained) {
+                memcpy(retained, bytes, offset);
+                written = offset;
+            }
+            continue;
+        }
+        if (directory.slot <= previous) return EINVAL;
+        while (next < count && descriptors[next].slot < directory.slot) {
+            if (complete) {
+                int error = herdr_check_unannotated_descriptor(descriptors[next].fd);
+                if (error) return error;
+            }
+            next++;
+        }
+        if (next == count || descriptors[next].slot != directory.slot) return EINVAL;
+        const herdr_process_descriptor entry = descriptors[next++];
+        struct stat attributes;
+        if (fstat(entry.fd, &attributes)) return errno;
+        if (!S_ISDIR(attributes.st_mode)) return ENOTDIR;
+        if (directory.name_size != -1) {
+            if (directory.name_size < 1 || (size_t)directory.name_size > size - offset) return EINVAL;
+            const char *label = (const char *)bytes + offset;
+            size_t length = (size_t)directory.name_size - 1;
+            if (label[length] || memchr(label, 0, length)) return EINVAL;
+            if (![[NSString alloc] initWithBytes:label length:length encoding:NSUTF8StringEncoding]) return EILSEQ;
+            offset += (size_t)directory.name_size;
+        }
+        if (retained && !(entry.flags & FD_CLOEXEC)) {
+            memcpy((uint8_t *)retained + written, bytes + start, offset - start);
+            written += offset - start;
+        }
+        previous = directory.slot;
+    }
+    if (complete) for (; next < count; next++) {
+        int error = herdr_check_unannotated_descriptor(descriptors[next].fd);
+        if (error) return error;
+    }
+    if (retained_size) *retained_size = written;
+    return 0;
+}
+
+#endif

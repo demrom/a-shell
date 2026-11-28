@@ -68,6 +68,13 @@ static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect
 
 static atomic_int writer = -1;
 static const char preopenLabel[] = "guest/\xc3\xa9 'cap'";
+
+static void check_preopen(int directory) {
+    int witness = openat(directory, "cap-witness", O_RDONLY | O_CLOEXEC);
+    char seen = 0;
+    assert(witness >= 0 && read(witness, &seen, 1) == 1 && seen == 'R');
+    assert(close(witness) == 0);
+}
 extern int ios_execve(const char *, char *const [], char *[]);
 extern void ios_exit(int) __dead2;
 extern pid_t ios_reserveWorkerPid(void);
@@ -81,12 +88,34 @@ __attribute__((used, visibility("default"))) int broker_replacement_fixture(int 
     assert(!*end && before > 0 && herdr_worker_logical_pid() == before);
     const char *env = ios_getenv("TYPED_REPLACEMENT");
     assert(env && !strcmp(env, "exact 'env'") && !ios_getenv("TYPED_ARGUMENT"));
-    herdr_process_descriptor fd;
+    herdr_process_descriptor descriptors[4];
     size_t count;
     bool live = ios_getenv("TYPED_LIVE_DESCRIPTORS") != NULL;
-    assert(herdr_worker_take_process_descriptors(&fd, 1, &count) == 0 && count == 1 && fd.slot == (live ? 60 : 50) && !fd.flags);
+    const char *preopens = ios_getenv("TYPED_PREOPEN_REPLACEMENT");
+    if (preopens) {
+        bool empty = !strcmp(preopens, "empty");
+        void *metadata = NULL;
+        size_t size = 0;
+        assert(herdr_worker_take_process_descriptors(descriptors, 4, &count) == ENOTSUP);
+        assert(herdr_worker_take_process_capabilities(descriptors, 4, &count, &metadata, &size) == 0 && count == (empty ? 1 : 2));
+        if (empty) {
+            const herdr_process_directory_slot exact = {-1, -1};
+            assert(metadata && size == sizeof(exact) && !memcmp(metadata, &exact, sizeof(exact)));
+        } else {
+            const herdr_process_directory_slot expected = {52, sizeof(preopenLabel)};
+            assert(descriptors[1].slot == 52 && !descriptors[1].flags && metadata && size == sizeof(expected) + sizeof(preopenLabel));
+            assert(!memcmp(metadata, &expected, sizeof(expected)));
+            assert(!memcmp((char *)metadata + sizeof(expected), preopenLabel, sizeof(preopenLabel)));
+            check_preopen(descriptors[1].fd);
+            assert(close(descriptors[1].fd) == 0);
+        }
+        free(metadata);
+    } else {
+        assert(herdr_worker_take_process_descriptors(descriptors, 4, &count) == 0 && count == 1);
+    }
+    assert(descriptors[0].slot == (live ? 60 : 50) && !descriptors[0].flags);
     char byte;
-    assert(read(fd.fd, &byte, 1) == 1 && byte == (live ? 'C' : 'B') && close(fd.fd) == 0);
+    assert(read(descriptors[0].fd, &byte, 1) == 1 && byte == (live ? 'C' : 'B') && close(descriptors[0].fd) == 0);
     int marker = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
     size_t length = strlen(argv[3]);
     assert(marker >= 0 && write(marker, argv[3], length) == (ssize_t)length && close(marker) == 0);
@@ -101,6 +130,27 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         snprintf(originalPID, sizeof(originalPID), "%d", pid);
         char *args[] = {"replacement 'argv zero'", "", "quoted ; $HOME", originalPID, NULL};
         char *env[] = {"TYPED_REPLACEMENT=exact 'env'", "TYPED_LIVE_DESCRIPTORS=1", NULL};
+        if (!strcmp(argv[3], "reexec-preopen") || !strcmp(argv[3], "reexec-preopen-empty")) {
+            bool empty = !strcmp(argv[3], "reexec-preopen-empty");
+            env[1] = empty ? "TYPED_PREOPEN_REPLACEMENT=empty" : "TYPED_PREOPEN_REPLACEMENT=1";
+            herdr_process_descriptor snapshot[4];
+            size_t count = 0, size = 0;
+            void *metadata = NULL;
+            assert(herdr_worker_take_process_capabilities(snapshot, 4, &count, &metadata, &size) == 0 && count == 4);
+            assert(snapshot[2].slot == 52 && snapshot[2].flags == (empty ? FD_CLOEXEC : 0));
+            assert(snapshot[3].slot == 53 && snapshot[3].flags == FD_CLOEXEC);
+            assert(herdr_worker_prepare_exec_with_capabilities("broker-replacement-fixture", args, env, snapshot, count, NULL, 0) == EINVAL);
+            assert(herdr_worker_prepare_exec_with_capabilities("broker-replacement-fixture", args, env, snapshot, count, metadata, size - 1) == EINVAL);
+            assert(herdr_worker_prepare_exec_with_capabilities("missing-replacement", args, env, snapshot, count, metadata, size) == ENOENT);
+            check_preopen(snapshot[2].fd);
+            check_preopen(snapshot[3].fd);
+            assert(write(fileno(thread_stdout), "E", 1) == 1);
+            assert(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) == 0);
+            assert(herdr_worker_prepare_exec_with_capabilities("broker-replacement-fixture", args, env, snapshot, count, metadata, size) == 0);
+            for (size_t i = 0; i < count; i++) assert(close(snapshot[i].fd) == 0);
+            free(metadata);
+            ios_exit(0);
+        }
         if (!strcmp(argv[3], "reexec-live")) {
             herdr_process_descriptor snapshot[2];
             size_t count;
@@ -160,10 +210,8 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
             assert(!memcmp(metadata, &expected, sizeof(expected)));
             assert(!memcmp((char *)metadata + sizeof(expected), preopenLabel, sizeof(preopenLabel)));
             free(metadata);
-            int witness = openat(inherited[2].fd, "cap-witness", O_RDONLY | O_CLOEXEC);
-            char seen = 0;
-            assert(witness >= 0 && read(witness, &seen, 1) == 1 && seen == 'R');
-            assert(close(witness) == 0 && close(inherited[2].fd) == 0);
+            check_preopen(inherited[2].fd);
+            assert(close(inherited[2].fd) == 0);
             char *args[] = {argv[0], NULL};
             assert(herdr_worker_prepare_exec_with_descriptors("broker-replacement-fixture", args, NULL, inherited, 2) == ENOTSUP);
         } else {
@@ -305,8 +353,10 @@ int main(int argc, char **argv) {
         bool simulateExecutorDeath = missingDeathStatus || (argc == 3 && strcmp(argv[2], "executor-death") == 0);
         bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
         bool reexecLive = argc == 3 && strcmp(argv[2], "typed-exec-live-fds") == 0;
-        bool reexec = reexecLive || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
-        bool preopen = argc == 3 && strcmp(argv[2], "typed-preopen") == 0;
+        bool preopenExecEmpty = argc == 3 && strcmp(argv[2], "typed-exec-preopen-empty") == 0;
+        bool preopenExec = preopenExecEmpty || (argc == 3 && strcmp(argv[2], "typed-exec-preopen") == 0);
+        bool reexec = preopenExec || reexecLive || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
+        bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool typed = preopen || reexec || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
         assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
         signal(SIGALRM, deadline);
@@ -360,7 +410,8 @@ int main(int argc, char **argv) {
         NSUUID *refused = NSUUID.UUID;
         if (typed) {
             NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
-            if (reexec) arguments = [arguments arrayByAddingObject:reexecLive ? @"reexec-live" : @"reexec"];
+            if (reexec) arguments = [arguments arrayByAddingObject:preopenExecEmpty ? @"reexec-preopen-empty" :
+                preopenExec ? @"reexec-preopen" : reexecLive ? @"reexec-live" : @"reexec"];
             NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
             char *template = strdup([home stringByAppendingPathComponent:@"inherit.XXXXXXXX"].fileSystemRepresentation);
             assert(template);
@@ -412,12 +463,17 @@ int main(int argc, char **argv) {
             assert(code == EINVAL && atomic_load(&workerObservations) == 0);
             if (preopen) {
                 const herdr_process_directory_slot label = {52, sizeof(preopenLabel)};
-                const herdr_process_slot base[] = {{50, 0}, {51, FD_CLOEXEC}, {52, FD_CLOEXEC}};
-                NSMutableData *annotated = [NSMutableData dataWithBytes:base length:sizeof(base)];
+                const herdr_process_slot base[] = {{50, 0}, {51, FD_CLOEXEC}, {52, preopenExec && !preopenExecEmpty ? 0 : FD_CLOEXEC}, {53, FD_CLOEXEC}};
+                const herdr_process_directory_slot aliasLabel = {53, -1};
+                const size_t baseSize = (preopenExec ? 4 : 3) * sizeof(base[0]);
+                NSMutableData *annotated = [NSMutableData dataWithBytes:base length:baseSize];
                 [annotated appendBytes:&label length:sizeof(label)];
                 [annotated appendBytes:preopenLabel length:sizeof(preopenLabel)];
+                if (preopenExec) [annotated appendBytes:&aliasLabel length:sizeof(aliasLabel)];
+                NSArray *notDirectories = [handles arrayByAddingObject:file];
+                if (preopenExec) notDirectories = [notDirectories arrayByAddingObject:file];
                 [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory
-                                                 env:environment handles:[handles arrayByAddingObject:file] slots:annotated
+                                                 env:environment handles:notDirectories slots:annotated
                                              reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                     code = result; assert(!stream && !stderrStream);
                 }];
@@ -434,9 +490,11 @@ int main(int argc, char **argv) {
                 int decoy = open([cap stringByAppendingPathComponent:@"cap-witness"].fileSystemRepresentation,
                                  O_CREAT | O_WRONLY | O_EXCL, 0600);
                 assert(decoy >= 0 && write(decoy, "X", 1) == 1 && close(decoy) == 0);
-                handles = [handles arrayByAddingObject:[[NSFileHandle alloc] initWithFileDescriptor:capFD closeOnDealloc:YES]];
+                NSFileHandle *capability = [[NSFileHandle alloc] initWithFileDescriptor:capFD closeOnDealloc:YES];
+                handles = [handles arrayByAddingObject:capability];
+                if (preopenExec) handles = [handles arrayByAddingObject:capability];
                 NSMutableData *invalid = [annotated mutableCopy];
-                ((char *)invalid.mutableBytes)[sizeof(base) + sizeof(label)] = '\0';
+                ((char *)invalid.mutableBytes)[baseSize + sizeof(label)] = '\0';
                 [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory
                                                  env:environment handles:handles slots:invalid
                                              reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
@@ -496,7 +554,9 @@ int main(int argc, char **argv) {
             NSString *witness = reexec ? [NSString stringWithFormat:@"%d", logicalPID] : @"B";
             assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[witness dataUsingEncoding:NSUTF8StringEncoding]]);
             close(fd); close(err);
-            const char *line = preopen ? "process-broker-typed-preopen-ok\n" :
+            const char *line = preopenExecEmpty ? "process-broker-typed-exec-preopen-empty-ok\n" :
+                preopenExec ? "process-broker-typed-exec-preopen-ok\n" :
+                preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
                 reexec ? "process-broker-typed-exec-ok\n" : "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
