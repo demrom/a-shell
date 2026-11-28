@@ -25,10 +25,13 @@ extern int ashell_owned_command_name(FILE *, char *, size_t);
 // Stock explicit-PID setter avoids the libc setenv fallback for the parent PID.
 extern int ios_setenv_pid(const char *, const char *, int, int);
 
+typedef enum { PANE_IMMEDIATE, PANE_PARKED, PANE_COMMITTED, PANE_ABORTED } pane_admission;
+
 typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t ready;
     unsigned refs;
+    pane_admission admission;
     int initialized, startup_error, done, status, completion_error;
     struct rusage usage;
     int usage_available;
@@ -530,6 +533,18 @@ static void *run_pane(void *cookie) {
         pid_t pid = -1;
         if (!error) {
             ios_setWindowSize((int)job->cols, (int)job->rows, job->key);
+            pthread_mutex_lock(&job->mutex);
+            if (job->admission == PANE_PARKED) {
+                job->initialized = 1;
+                pthread_cond_broadcast(&job->ready);
+                // ios_fork holds the runtime PID mutex until command registration.
+                // Park before that allocation, so abort never strands a PID or lock.
+                while (job->admission == PANE_PARKED) pthread_cond_wait(&job->ready, &job->mutex);
+                if (job->admission == PANE_ABORTED) error = ECANCELED;
+            }
+            pthread_mutex_unlock(&job->mutex);
+        }
+        if (!error) {
             pid = ios_fork();
             if (pid < 0) error = errno;
         }
@@ -604,9 +619,9 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols,
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 
-int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
-                         const char *const *envp, herdr_pane_options *options,
-                         int *fd_out, void **job_out) {
+static int create_pane(const char *command, const char *cwd, unsigned cols, unsigned rows,
+                       const char *const *envp, herdr_pane_options *options,
+                       pane_admission admission, int *fd_out, void **job_out) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -643,6 +658,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
             return error;
         }
         job->refs = 1;
+        job->admission = admission;
         job->cols = cols;
         job->rows = rows;
         snprintf(job->key, sizeof(job->key), "herdr-pane-%s", NSUUID.UUID.UUIDString.UTF8String);
@@ -757,6 +773,36 @@ failed:
     }
 }
 
+int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
+                        const char *const *envp, herdr_pane_options *options,
+                        int *fd_out, void **job_out) {
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, fd_out, job_out);
+}
+
+int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows,
+                              const char *const *envp, herdr_pane_options *options,
+                              int *fd_out, void **job_out) {
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, fd_out, job_out);
+}
+
+int herdr_worker_pane_commit(void *handle) {
+    if (!handle) return EINVAL;
+    pane_job *job = handle;
+    pthread_mutex_lock(&job->mutex);
+    int error = 0;
+    switch (job->admission) {
+        case PANE_PARKED:
+            job->admission = PANE_COMMITTED;
+            pthread_cond_broadcast(&job->ready);
+            break;
+        case PANE_COMMITTED: break;
+        case PANE_ABORTED: error = ECANCELED; break;
+        case PANE_IMMEDIATE: error = EINVAL; break;
+    }
+    pthread_mutex_unlock(&job->mutex);
+    return error;
+}
+
 int herdr_pane_poll(void *handle, int *status_out) {
     return herdr_pane_poll_usage(handle, status_out, NULL, NULL);
 }
@@ -869,14 +915,18 @@ int herdr_pane_cancel(void *handle) {
     if (!handle) return EINVAL;
     pane_job *job = handle;
     pthread_mutex_lock(&job->mutex);
-    int error = job->done ? ESRCH : ENOTSUP;
+    int error = 0;
+    if (job->admission == PANE_PARKED) {
+        job->admission = PANE_ABORTED;
+        pthread_cond_broadcast(&job->ready);
+    } else if (job->admission != PANE_ABORTED) error = job->done ? ESRCH : ENOTSUP;
     pthread_mutex_unlock(&job->mutex);
     return error;
 }
 
 void herdr_pane_release(void *handle) {
     if (!handle) return;
-    herdr_pane_close_stdin(handle);
+    if (herdr_pane_cancel(handle)) herdr_pane_close_stdin(handle);
     pane_job *job = handle;
     pthread_mutex_lock(&job->mutex);
     NSLog(@"Herdr pane lifecycle: release key=%s done=%d", job->key, job->done);

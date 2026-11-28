@@ -127,6 +127,12 @@ Build the baseline payloads with the restricted-fork compilation commands above,
 
 Both engines must report exact `process-fork-reexec-ok`, empty stderr and status 0. The child sees `ENOENT` from the first `execve` and writes `E` over FD 50. The replacement image only writes `R` on FD 50 after checking the same child PID, the close-on-exec FD 51, explicit `envp` without the parent's sentinel, the unusual independent `argv[0]`, and the empty argument. The parent requires both bytes and EOF, then reaps this child exactly once with an ordinary exit 127. A broker rejection delivered to the parent, exit 127 without both markers, or an additional logical PID cannot pass. This is the focused F4 retry test; it does not test `chdir`, `umask`, or the separate `execvp` PATH/EACCES/ENOEXEC cases.
 
+## Worker-local admission diagnostic
+
+`worker-parked-start.m` links the real `herdr_pane.m` and a separate macOS-built private `ios_system` dylib (`aa652e283d29faca006b7cb672e9c1ef3eec19ac` or compatible). Use the unused UIKit declaration shim from the existing host-only worker tests. Keep the runtime in a separate image as on iOS: both it and the runner export a Dash foreground callback, so statically combining them causes a duplicate symbol. Add `parked-start-fixture = [MAIN, parked_start_fixture, "", no]` to `commandDictionary.plist` in the probe executable's resource directory.
+
+Run the probe under an external watchdog with a fresh absolute cwd different from the launcher's cwd. It checks no output before commit, a second admission returning `EBUSY`, abort/release without a file marker, cwd restoration after cleanup, repeated commit including after exit, output and EOF, and immediate launch status 3. Require `process-parked-start-ok` and exit 0 (runtime logs are on stderr). This exercises runner ownership, not XPC, inherited FD transfer, typed spawn, or fork.
+
 ## Interrupt a guest with a live worker
 
 Build `cancel-spawn.wasm` with `wasm-tools parse tests/process-api/cancel-spawn.wat -o cancel-spawn.wasm`. Copy it to a fresh Documents subdirectory, `cd` there in the mini terminal, and run `wasmkit ./cancel-spawn.wasm`. Without interruption, confirm the worker writes `ready` to `process-cancel-started` and then `leaked` to `process-cancel-leaked` after 10 seconds. This is the delivery control, not a failure.
