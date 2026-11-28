@@ -30,19 +30,11 @@ extern int ios_fchdir(int);
 typedef enum { PANE_IMMEDIATE, PANE_PARKED, PANE_COMMITTED, PANE_ABORTED } pane_admission;
 
 typedef int (*registered_root_fn)(pid_t *, const char *, char *const *, char *const *);
-typedef struct { char *image, **argv, **env; } exec_image;
+typedef struct { pid_t pid; void *ticket; void (*decide)(void *, int); } prepared_exec;
 
 static void free_launch_vector(char **vector) {
     if (vector) for (size_t i = 0; vector[i]; i++) free(vector[i]);
     free(vector);
-}
-
-static void free_exec_image(exec_image *image) {
-    if (!image) return;
-    free(image->image);
-    free_launch_vector(image->argv);
-    free_launch_vector(image->env);
-    free(image);
 }
 
 typedef struct {
@@ -68,7 +60,8 @@ typedef struct {
     size_t inherited_count;
     int inherited_taken;
     pid_t logical_pid;
-    exec_image *replacement;
+    prepared_exec replacement;
+    int exec_preparing;
     unsigned cols, rows;
     struct pane_input_relay *input_relay;
 } pane_job;
@@ -93,6 +86,7 @@ int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size
     pane_job *job = current_typed_image();
     int error = 0;
     if (!job) error = ESRCH;
+    else if (job->exec_preparing || job->replacement.ticket) error = EBUSY;
     else {
         *count = job->inherited_count;
         if (capacity < *count) error = ERANGE;
@@ -116,52 +110,28 @@ pid_t herdr_worker_logical_pid(void) {
     return pid;
 }
 
-static int copy_exec_vector(char *const input[], char ***output, int environment) {
-    size_t count = 0, length = 0;
-    for (; input && input[count]; count++) {
-        if (count == 1024) return E2BIG;
-        const char *value = input[count];
-        size_t bytes = strnlen(value, 256 * 1024);
-        if (bytes >= 256 * 1024 || (length += bytes + 1) > 256 * 1024) return E2BIG;
-        if (environment && (value[0] == '=' || !strchr(value, '='))) return EINVAL;
-    }
-    char **copy = calloc(count + 1, sizeof(*copy));
-    if (!copy) return ENOMEM;
-    for (size_t i = 0; i < count; i++) {
-        copy[i] = strdup(input[i]);
-        if (!copy[i]) { free_launch_vector(copy); return ENOMEM; }
-    }
-    *output = copy;
-    return 0;
-}
-
 __attribute__((used, visibility("default")))
 int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]) {
-    if (!image || !*image || !argv || !argv[0]) return EINVAL;
+    int (*prepare)(pid_t *, void **, const char *, char *const [], char *const []) =
+        dlsym(RTLD_DEFAULT, "ios_prepare_registered_worker_exec");
+    void (*decide)(void *, int) = dlsym(RTLD_DEFAULT, "ios_decide_registered_worker_exec");
+    if (!prepare || !decide) return ENOTSUP;
     pthread_mutex_lock(&descriptor_owner_lock);
     pane_job *job = current_typed_image();
+    int error = 0;
+    if (!job) error = ESRCH;
+    else if (job->exec_preparing || job->replacement.ticket) error = EBUSY;
+    // A runtime that adopted descriptors must supply its current FD table.
+    else if (job->inherited_taken) error = ENOTSUP;
+    else job->exec_preparing = 1;
     pthread_mutex_unlock(&descriptor_owner_lock);
-    if (!job) return ESRCH;
-    int (*check)(const char *) = dlsym(RTLD_DEFAULT, "ios_check_registered_worker_image");
-    if (!check) return ENOTSUP;
-    int error = check(image);
     if (error) return error;
-    exec_image *next = calloc(1, sizeof(*next));
-    if (!next) return ENOMEM;
-    next->image = strdup(image);
-    error = next->image ? copy_exec_vector(argv, &next->argv, 0) : ENOMEM;
-    if (!error) error = copy_exec_vector(envp, &next->env, 1);
-    if (!error) {
-        pthread_mutex_lock(&descriptor_owner_lock);
-        if (current_typed_image() != job) error = ESRCH;
-        else if (job->replacement) error = EBUSY;
-        // A runtime that already adopted descriptors must submit its current
-        // FD table on exec; do not silently replace it with an empty table.
-        else if (job->inherited_taken) error = ENOTSUP;
-        else { job->replacement = next; next = NULL; }
-        pthread_mutex_unlock(&descriptor_owner_lock);
-    }
-    free_exec_image(next);
+    prepared_exec next = { .decide = decide };
+    error = prepare(&next.pid, &next.ticket, image, argv, envp);
+    pthread_mutex_lock(&descriptor_owner_lock);
+    if (!error) job->replacement = next;
+    job->exec_preparing = 0;
+    pthread_mutex_unlock(&descriptor_owner_lock);
     return error;
 }
 #endif
@@ -592,7 +562,6 @@ static void drop_reference(pane_job *job) {
     if (job->completion_writer >= 0) close(job->completion_writer);
     free_launch_vector(job->env);
     free_launch_vector(job->argv);
-    free_exec_image(job->replacement);
     free(job->command);
     if (job->directory_fd >= 0) close(job->directory_fd);
     for (size_t i = 0; i < job->inherited_count; i++) close(job->inherited[i].fd);
@@ -627,25 +596,18 @@ static int socket_options(int fd) {
 }
 
 static int run_registered_images(pane_job *job) {
-    exec_image *current = NULL;
-    int error;
-    for (;;) {
-        pid_t pid = -1;
-        error = job->registered_root(&pid, current ? current->image : job->command,
-                                     current ? current->argv : job->argv, current ? current->env : job->env);
-        if (!error) {
-            int status;
-            if (ios_full_waitpid(pid, &status, 0) != pid) error = errno ?: ECHILD;
-            else if (!WIFEXITED(status)) error = EPROTO;
-            else job->status = WEXITSTATUS(status);
-            ios_releaseThreadId(pid);
-        }
-        ashell_wait_owned_streams(job->registration);
-        free_exec_image(current);
+    pid_t pid = -1;
+    int error = job->registered_root(&pid, job->command, job->argv, job->env);
+    while (!error) {
+        int status;
+        if (ios_full_waitpid(pid, &status, 0) != pid) error = errno ?: ECHILD;
+        else if (!WIFEXITED(status)) error = EPROTO;
+        else job->status = WEXITSTATUS(status);
+        ios_releaseThreadId(pid);
         pthread_mutex_lock(&descriptor_owner_lock);
-        current = job->replacement;
-        job->replacement = NULL;
-        if (current && !error) {
+        prepared_exec next = job->replacement;
+        job->replacement = (prepared_exec){0};
+        if (next.ticket && !error) {
             size_t keep = 0;
             for (size_t i = 0; i < job->inherited_count; i++) {
                 herdr_process_descriptor entry = job->inherited[i];
@@ -657,9 +619,15 @@ static int run_registered_images(pane_job *job) {
         pthread_mutex_unlock(&descriptor_owner_lock);
         // Intermediate runtime PIDs never publish a completion. The worker
         // stays in its original lease and reports only the last image's exit.
-        if (!current || error) break;
+        if (!next.ticket) break;
+        next.decide(next.ticket, !error);
+        pid = next.pid;
+        if (error) {
+            ios_full_waitpid(pid, NULL, 0);
+            ios_releaseThreadId(pid);
+        }
     }
-    free_exec_image(current);
+    ashell_wait_owned_streams(job->registration);
     return error;
 }
 
