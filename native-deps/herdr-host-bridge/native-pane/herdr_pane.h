@@ -113,6 +113,9 @@ int herdr_worker_take_process_capabilities(herdr_process_descriptor *output, siz
 // Access the authenticated broker identity from the active typed worker root.
 // The worker's Darwin PID and private ios_system wait slot are not exposed here.
 pid_t herdr_worker_logical_pid(void);
+// Duplicate the typed root's admitted cwd, not the executor's ambient cwd.
+// The caller owns the CLOEXEC result; ESRCH means no active typed root.
+int herdr_worker_duplicate_process_cwd(int *directory);
 // Stage a replacement in the same lease. A zero return tells ios_system to
 // relinquish the old command thread. Failed preflight has no guest effects.
 int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]);

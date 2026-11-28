@@ -195,6 +195,13 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         const char *value = ios_getenv("TYPED_ARGUMENT");
         assert(!strcmp(argv[0], "literal 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
         assert(value && !strcmp(value, "value 'with quotes'") && !ios_getenv("ASHELL_IOS_SOCKET_INPUT"));
+        int directory = -1;
+        assert(herdr_worker_duplicate_process_cwd(&directory) == 0 && directory >= 0);
+        assert(fcntl(directory, F_GETFD) == FD_CLOEXEC);
+        int witness = openat(directory, "cwd-witness", O_RDONLY | O_CLOEXEC);
+        char cwdByte;
+        assert(witness >= 0 && read(witness, &cwdByte, 1) == 1 && cwdByte == 'R');
+        assert(close(witness) == 0 && close(directory) == 0);
         herdr_process_descriptor inherited[3];
         size_t count = 0;
         if (ios_getenv("TYPED_PREOPEN")) {
@@ -437,10 +444,14 @@ int main(int argc, char **argv) {
             assert(code == ENOTDIR && atomic_load(&workerObservations) == 0);
             NSString *moved = [home stringByAppendingPathComponent:@"moved"];
             NSString *movedMarker = [moved stringByAppendingPathComponent:@"worker-entered"];
+            int originalWitness = openat(cwdFD, "cwd-witness", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            assert(originalWitness >= 0 && write(originalWitness, "R", 1) == 1 && close(originalWitness) == 0);
             assert(rename(cwd.fileSystemRepresentation, moved.fileSystemRepresentation) == 0);
             assert(mkdir(cwd.fileSystemRepresentation, 0700) == 0);
             int replacedFD = open(cwd.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             assert(replacedFD >= 0);
+            int decoyWitness = openat(replacedFD, "cwd-witness", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            assert(decoyWitness >= 0 && write(decoyWitness, "X", 1) == 1 && close(decoyWitness) == 0);
             fault.substituteDirectory = [[NSFileHandle alloc] initWithFileDescriptor:replacedFD closeOnDealloc:YES];
             [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {

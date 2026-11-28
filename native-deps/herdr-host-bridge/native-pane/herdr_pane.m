@@ -145,6 +145,21 @@ pid_t herdr_worker_logical_pid(void) {
     return pid;
 }
 
+__attribute__((used, visibility("default")))
+int herdr_worker_duplicate_process_cwd(int *directory) {
+    if (!directory) return EINVAL;
+    *directory = -1;
+    pthread_mutex_lock(&descriptor_owner_lock);
+    pane_job *job = current_typed_image();
+    int error = ESRCH;
+    if (job) {
+        *directory = fcntl(job->directory_fd, F_DUPFD_CLOEXEC, 0);
+        error = *directory < 0 ? errno : 0;
+    }
+    pthread_mutex_unlock(&descriptor_owner_lock);
+    return error;
+}
+
 typedef enum { EXEC_INHERIT, EXEC_DESCRIPTORS, EXEC_CAPABILITIES } exec_snapshot;
 
 static int prepare_worker_exec(const char *image, char *const argv[], char *const envp[],
