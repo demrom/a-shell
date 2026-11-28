@@ -262,7 +262,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         }];
     }
 }
-- (int)registerHeldWasm:(NSString *)name executable:(int)fd {
+- (int)registerHeldWasm:(NSString *)name executable:(int)fd continuation:(BOOL)continuation {
     // Only this fixed embedded framework can register an engine entry. The
     // separately held executable is input bytes; it never reaches dlopen.
     static dispatch_once_t once;
@@ -278,7 +278,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         if (dlsym(framework, "ashell_wasm_jsc")) validateJSC = dlsym(framework, "ashell_wasm_jsc_validate");
         if (validateJSC) replaceCommand(@"wasm-jsc", @"ashell_wasm_jsc", false);
     });
-    if ([name isEqualToString:@"wasm-jsc"]) return validateJSC ? validateJSC(fd) : ENOTSUP;
+    if ([name isEqualToString:@"wasm-jsc"]) return validateJSC ? (continuation ? 0 : validateJSC(fd)) : ENOTSUP;
     return wasmKit ? 0 : ENOTSUP;
 }
 - (void)prepareRegisteredPaneV2:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
@@ -290,7 +290,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     if (!error) error = herdr_directory_identity(handle, &inherited);
     if (!error && executable) error = herdr_check_process_executable(executable.fileDescriptor);
     if (!error && continuation) {
-        if (!executable || ![image isEqualToString:@"wasmkit"]) error = EINVAL;
+        if (!executable || (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"])) error = EINVAL;
         else error = herdr_check_process_executable(continuation.fileDescriptor);
     }
     herdr_process_descriptor descriptors[HERDR_PROCESS_DESCRIPTOR_LIMIT];
@@ -329,12 +329,13 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         BOOL jsc = [image isEqualToString:@"wasm-jsc"];
         if ((jsc || continuation) && (!executable || !herdr_process_table_is_exact(metadata, metadataSize))) error = EINVAL;
         if (!error && executable && (jsc || [image isEqualToString:@"wasmkit"])) {
-            error = [self registerHeldWasm:image executable:executable.fileDescriptor];
+            error = [self registerHeldWasm:image executable:executable.fileDescriptor continuation:continuation != nil];
         }
         void *fork = NULL;
         void (*releaseFork)(void *) = NULL;
         if (!error && continuation) {
-            int (*prepareFork)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_fork");
+            const char *preflight = jsc ? "ashell_wasm_jsc_prepare_indexed_fork" : "ashell_wasmkit_prepare_indexed_fork";
+            int (*prepareFork)(int, int, void **) = dlsym(RTLD_DEFAULT, preflight);
             releaseFork = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_fork");
             error = prepareFork && releaseFork ? prepareFork(executable.fileDescriptor, continuation.fileDescriptor, &fork) : ENOTSUP;
             if (!error && !fork) error = EPROTO;

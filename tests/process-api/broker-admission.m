@@ -496,7 +496,8 @@ int main(int argc, char **argv) {
 #else
         bool webviewProducer = false;
 #endif
-        bool indexedRestore = argc == 3 && strcmp(argv[2], "indexed-restore") == 0;
+        bool indexedJSC = argc == 3 && strcmp(argv[2], "indexed-jsc-restore") == 0;
+        bool indexedRestore = indexedJSC || (argc == 3 && strcmp(argv[2], "indexed-restore") == 0);
         bool hostRetired = argc == 3 && strcmp(argv[2], "typed-host-retired") == 0;
         bool hostJSC = argc == 3 && strcmp(argv[2], "typed-host-jsc") == 0;
         bool hostClient = hostRetired || hostJSC || (argc == 3 && strcmp(argv[2], "typed-host-wasmkit") == 0);
@@ -515,7 +516,8 @@ int main(int argc, char **argv) {
             // distinct missing-entry failure instead of an unrelated link error.
             typedef int (*prepare_fork)(void *, const char *const *, int, int, int, const char *const *,
                 const herdr_process_descriptor *, size_t, const void *, size_t, void **);
-            prepare_fork prepare = (prepare_fork)dlsym(RTLD_DEFAULT, "herdr_host_prepare_indexed_fork");
+            prepare_fork prepare = (prepare_fork)dlsym(RTLD_DEFAULT,
+                indexedJSC ? "herdr_host_prepare_indexed_jsc_fork" : "herdr_host_prepare_indexed_fork");
             if (!prepare) { fputs("indexed fork admission unavailable\n", stderr); return 90; }
             const char *service = getenv("BROKER_INDEXED_SERVICE");
             assert(service);
@@ -524,7 +526,8 @@ int main(int argc, char **argv) {
             int image = openat(cwd, "image.wasm", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
             int snapshot = openat(cwd, "valid.asw", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
             int wrong = open(getenv("BROKER_INDEXED_WRONG_SNAPSHOT"), O_RDONLY | O_CLOEXEC);
-            assert(cwd >= 0 && image >= 0 && snapshot >= 0 && wrong >= 0);
+            int wrongEngine = open(getenv("BROKER_INDEXED_WRONG_ENGINE"), O_RDONLY | O_CLOEXEC);
+            assert(cwd >= 0 && image >= 0 && snapshot >= 0 && wrong >= 0 && wrongEngine >= 0);
             assert(lseek(snapshot, 7, SEEK_SET) == 7 && lseek(image, 3, SEEK_SET) == 3);
             int ends[2];
             assert(pipe(ends) == 0 && fcntl(ends[0], F_SETFL, O_NONBLOCK) == 0);
@@ -540,6 +543,8 @@ int main(int argc, char **argv) {
                 void *job = NULL;
                 assert(scope && prepare(scope, args, cwd, image, wrong, env, NULL, 0, &exact, sizeof(exact), &job) == ENOEXEC);
                 assert(!job && atomic_load(&workerObservations) == 0);
+                assert(prepare(scope, args, cwd, image, wrongEngine, env, NULL, 0, &exact, sizeof(exact), &job) == ENOEXEC);
+                assert(!job && atomic_load(&workerObservations) == 0);
                 assert(prepare(scope, args, cwd, image, snapshot, env, &inherited, 1, &exact, sizeof(exact), &job) == 0 && job);
                 assert(close(sender) == 0);
                 char witness = 0;
@@ -548,7 +553,7 @@ int main(int argc, char **argv) {
                 // Preparation pins decoded bytes. Truncate both caller-owned
                 // fixture copies before commit and still resume the old frame.
                 assert(ftruncate(image, 0) == 0 && ftruncate(snapshot, 0) == 0);
-                assert(close(image) == 0 && close(snapshot) == 0 && close(wrong) == 0 && close(cwd) == 0);
+                assert(close(image) == 0 && close(snapshot) == 0 && close(wrong) == 0 && close(wrongEngine) == 0 && close(cwd) == 0);
                 pid_t pid = 0, same = 0;
                 assert(herdr_host_commit_registered_child(job, &pid) == 0 && pid >= 128);
                 assert(herdr_host_commit_registered_child(job, &same) == 0 && same == pid);
