@@ -87,6 +87,7 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
 - (void)resize:(unsigned)cols rows:(unsigned)rows reply:(void (^)(int))reply;
 - (void)closeInput:(void (^)(int))reply;
 - (void)interrupt:(void (^)(int))reply;
+- (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply;
 - (void)state:(void (^)(int, NSString *, int))reply;
 - (void)releasePane;
 // The worker exits instead of replying; synchronous callers observe XPC loss.
@@ -113,6 +114,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int, pid_t))reply;
 // Nonblocking consume of a logical child: 1 with POSIX status, 0 running, or -errno.
 - (void)reapPidV1:(pid_t)pid reply:(void (^)(int, int))reply;
+- (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply;
 - (void)terminal:(NSData * _Nonnull)request reply:(void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull))reply;
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply;
 - (void)pollChild:(NSString *)token reply:(void (^)(int, int))reply;

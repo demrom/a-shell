@@ -38,7 +38,7 @@ typedef struct {
     size_t count;
     void *directory_metadata;
     size_t directory_metadata_size;
-    int has_live_table;
+    int has_live_table, cwd;
 } prepared_exec;
 
 static void close_process_descriptors(herdr_process_descriptor *descriptors, size_t count) {
@@ -216,20 +216,23 @@ int herdr_worker_take_process_executable(int *executable, const char *const **en
     return error;
 }
 
-typedef enum { EXEC_INHERIT, EXEC_DESCRIPTORS, EXEC_CAPABILITIES } exec_snapshot;
+typedef enum { EXEC_INHERIT, EXEC_DESCRIPTORS, EXEC_CAPABILITIES, EXEC_WASI_TO_NATIVE } exec_snapshot;
 
 static int prepare_worker_exec(const char *image, char *const argv[], char *const envp[],
                                const herdr_process_descriptor *descriptors, size_t count,
-                               const void *metadata, size_t metadata_size, exec_snapshot snapshot) {
+                               const void *metadata, size_t metadata_size, exec_snapshot snapshot, int cwd) {
     if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT || metadata_size > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
     if (metadata_size && !metadata) return EINVAL;
-    bool complete = snapshot == EXEC_CAPABILITIES && herdr_process_table_is_exact(metadata, metadata_size);
+    bool capable = snapshot == EXEC_CAPABILITIES || snapshot == EXEC_WASI_TO_NATIVE;
+    bool complete = capable && herdr_process_table_is_exact(metadata, metadata_size);
     if (count && (!descriptors || (!complete && descriptors[0].slot < 3))) return EINVAL;
     int has_live_table = snapshot != EXEC_INHERIT;
     int (*prepare)(pid_t *, void **, const char *, char *const [], char *const []) =
         dlsym(RTLD_DEFAULT, "ios_prepare_registered_worker_exec");
+    int (*prepare_native)(pid_t *, void **, const char *, char *const [], char *const [], const int *, int) =
+        snapshot == EXEC_WASI_TO_NATIVE ? dlsym(RTLD_DEFAULT, "ios_prepare_registered_worker_exec_from_wasi") : NULL;
     void (*decide)(void *, int) = dlsym(RTLD_DEFAULT, "ios_decide_registered_worker_exec");
-    if (!prepare || !decide) return ENOTSUP;
+    if (!(snapshot == EXEC_WASI_TO_NATIVE ? prepare_native != NULL : prepare != NULL) || !decide) return ENOTSUP;
     pthread_mutex_lock(&descriptor_owner_lock);
     pane_job *job = current_typed_image();
     int error = 0;
@@ -237,19 +240,19 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
     else if (job->exec_preparing || job->replacement.ticket) error = EBUSY;
     // These exec entry points have no directory metadata argument. Do not
     // let them silently replace a directory-aware table with a lossy one.
-    else if ((job->directory_metadata_size && snapshot != EXEC_CAPABILITIES) || job->inherited_taken != has_live_table) error = ENOTSUP;
+    else if ((job->directory_metadata_size && !capable) || job->inherited_taken != has_live_table) error = ENOTSUP;
     // Downgrading a consumed exact table would revive omitted slots as defaults.
     else if (job->inherited_complete && !complete) error = EINVAL;
     else job->exec_preparing = 1;
     pthread_mutex_unlock(&descriptor_owner_lock);
     if (error) return error;
-    prepared_exec next = { .decide = decide, .has_live_table = has_live_table };
+    prepared_exec next = { .decide = decide, .has_live_table = has_live_table, .cwd = -1 };
     if (count) {
         next.descriptors = calloc(count, sizeof(*next.descriptors));
         error = next.descriptors ? herdr_copy_process_descriptors(descriptors, count, next.descriptors) : ENOMEM;
         if (!error) next.count = count;
     }
-    if (!error && snapshot == EXEC_CAPABILITIES) {
+    if (!error && capable) {
         const herdr_process_directory_slot exact = {-1, -1};
         next.directory_metadata = malloc(metadata_size > sizeof(exact) ? metadata_size : sizeof(exact));
         if (!next.directory_metadata) error = ENOMEM;
@@ -261,12 +264,26 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
             next.directory_metadata_size = sizeof(exact);
         }
     }
-    if (!error) error = prepare(&next.pid, &next.ticket, image, argv, envp);
+    if (!error && prepare_native) {
+        int streams[3] = {-1, -1, -1};
+        for (size_t i = 0; i < next.count; i++) {
+            herdr_process_descriptor *entry = &next.descriptors[i];
+            if (entry->slot >= 3 || (entry->flags & FD_CLOEXEC)) continue;
+            int required = entry->slot == 0 ? HERDR_PROCESS_READ : HERDR_PROCESS_WRITE;
+            if (!(entry->flags & required)) { error = EBADF; break; }
+            streams[entry->slot] = entry->fd;
+        }
+        // The current native command runtime requires three FILE streams.
+        for (size_t i = 0; i < 3; i++) if (streams[i] < 0) error = ENOTSUP;
+        if (!error && (next.cwd = fcntl(cwd, F_DUPFD_CLOEXEC, 0)) < 0) error = errno;
+        if (!error) error = prepare_native(&next.pid, &next.ticket, image, argv, envp, streams, next.cwd);
+    } else if (!error) error = prepare(&next.pid, &next.ticket, image, argv, envp);
     pthread_mutex_lock(&descriptor_owner_lock);
     if (!error) job->replacement = next;
     job->exec_preparing = 0;
     pthread_mutex_unlock(&descriptor_owner_lock);
     if (error) {
+        if (next.cwd >= 0) close(next.cwd);
         close_process_descriptors(next.descriptors, next.count);
         free(next.directory_metadata);
     }
@@ -275,20 +292,27 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
 
 __attribute__((used, visibility("default")))
 int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]) {
-    return prepare_worker_exec(image, argv, envp, NULL, 0, NULL, 0, EXEC_INHERIT);
+    return prepare_worker_exec(image, argv, envp, NULL, 0, NULL, 0, EXEC_INHERIT, -1);
 }
 
 __attribute__((used, visibility("default")))
 int herdr_worker_prepare_exec_with_descriptors(const char *image, char *const argv[], char *const envp[],
                                                const herdr_process_descriptor *descriptors, size_t count) {
-    return prepare_worker_exec(image, argv, envp, descriptors, count, NULL, 0, EXEC_DESCRIPTORS);
+    return prepare_worker_exec(image, argv, envp, descriptors, count, NULL, 0, EXEC_DESCRIPTORS, -1);
 }
 
 __attribute__((used, visibility("default")))
 int herdr_worker_prepare_exec_with_capabilities(const char *image, char *const argv[], char *const envp[],
                                                const herdr_process_descriptor *descriptors, size_t count,
                                                const void *metadata, size_t metadata_size) {
-    return prepare_worker_exec(image, argv, envp, descriptors, count, metadata, metadata_size, EXEC_CAPABILITIES);
+    return prepare_worker_exec(image, argv, envp, descriptors, count, metadata, metadata_size, EXEC_CAPABILITIES, -1);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_native_exec(const char *image, char *const argv[], char *const envp[],
+                                    const herdr_process_descriptor *descriptors, size_t count,
+                                    const void *metadata, size_t metadata_size, int cwd) {
+    return prepare_worker_exec(image, argv, envp, descriptors, count, metadata, metadata_size, EXEC_WASI_TO_NATIVE, cwd);
 }
 #endif
 // Dash publishes the synthetic child PID before dispatch and restores its
@@ -797,6 +821,11 @@ static int run_registered_images(pane_job *job) {
         if (!next.ticket) break;
         close_process_descriptors(next.descriptors, next.count);
         free(next.directory_metadata);
+        if (next.cwd >= 0) {
+            // No guest image is running while the worker enters the exact cwd.
+            if (!error && ios_fchdir(next.cwd)) error = errno ?: EIO;
+            close(next.cwd);
+        }
         next.decide(next.ticket, !error);
         pid = next.pid;
         if (error) {

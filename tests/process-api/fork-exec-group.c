@@ -22,7 +22,12 @@ int main(void) {
         return 90;
     }
     if (!child) {
-        if (setpgid(0, 0) || close(ready[0]) || close(hold[1]) ||
+#ifdef PROCESS_TEST_KILLPG
+        if (setsid() != getpid() || getsid(0) != getpid()) _exit(91);
+#else
+        if (setpgid(0, 0)) _exit(91);
+#endif
+        if (getpgrp() != getpid() || close(ready[0]) || close(hold[1]) ||
             dup2(ready[1], STDOUT_FILENO) != STDOUT_FILENO || close(ready[1]) ||
             dup2(hold[0], STDIN_FILENO) != STDIN_FILENO || close(hold[0])) _exit(91);
         char *args[] = {"dash", "-c", "printf R; read unused", NULL};
@@ -34,7 +39,7 @@ int main(void) {
     char marker;
     ssize_t count;
     do { count = read(ready[0], &marker, 1); } while (count < 0 && errno == EINTR);
-    int member = count == 1 && marker == 'R' && kill(-child, 0) == 0;
+    int member = count == 1 && marker == 'R' && getpgid(child) == child && kill(-child, 0) == 0;
     close(ready[0]);
     const struct timespec delay = {0, 10000000};
 #ifdef PROCESS_TEST_KILLPG
@@ -52,10 +57,11 @@ int main(void) {
         if (observed < 0 && errno == EINTR) observed = 0;
         if (!observed) nanosleep(&delay, NULL);
     }
+    int wait_error = observed < 0 ? errno : 0;
     close(hold[1]);
     if (!delivered || observed != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) {
-        fprintf(stderr, "process-fork-exec-group: child=%ld group=%d delivered=%d wait=%ld status=%d\n",
-                (long)child, member, delivered, (long)observed, status);
+        fprintf(stderr, "process-fork-exec-group: child=%ld group=%d delivered=%d wait=%ld status=%d errno=%d\n",
+                (long)child, member, delivered, (long)observed, status, wait_error);
         return 93;
     }
     if (waitpid(-child, NULL, WNOHANG) != -1 || errno != ECHILD) return 94;

@@ -6556,6 +6556,7 @@ extension SceneDelegate: WKUIDelegate {
         let handle: UnsafeMutableRawPointer
         let prepare: Prepare
         let prepareFork: PrepareFork?
+        let control: (@convention(c) (UnsafeMutableRawPointer, Int32, pid_t, Int32) -> Int32)?
         let commit: Wait
         let reap: Wait
         let peek: Peek
@@ -6574,6 +6575,7 @@ extension SceneDelegate: WKUIDelegate {
             handle = scope
             self.prepare = unsafeBitCast(prepare, to: Prepare.self)
             self.prepareFork = symbol("prepare_indexed_jsc_fork").map { unsafeBitCast($0, to: PrepareFork.self) }
+            self.control = symbol("process_control").map { unsafeBitCast($0, to: (@convention(c) (UnsafeMutableRawPointer, Int32, pid_t, Int32) -> Int32).self) }
             self.commit = unsafeBitCast(commit, to: Wait.self)
             self.reap = unsafeBitCast(reap, to: Wait.self)
             self.peek = unsafeBitCast(peek, to: Peek.self)
@@ -6990,8 +6992,18 @@ extension SceneDelegate: WKUIDelegate {
     }
 
     private func webAssemblyWait(_ child: pid_t, peek: Bool, reply: @escaping @MainActor (String?) -> Void) {
-        guard child == -1 || webAssemblyChildren.contains(child) else { return reply(webAssemblyProcessError(ECHILD)) }
-        let candidates = child == -1 ? webAssemblyChildren : [child]
+        let candidates: Set<pid_t>
+        if child == -1 {
+            candidates = webAssemblyChildren
+        } else if child > 0 {
+            candidates = webAssemblyChildren.contains(child) ? [child] : []
+        } else {
+            guard child != .min else { return reply(webAssemblyProcessError(EINVAL)) }
+            guard let scope = webAssemblyRegisteredScope, let control = scope.control else { return reply(webAssemblyProcessError(ECHILD)) }
+            let group = child == 0 ? control(scope.handle, 2, 0, 0) : -child // GETPGID
+            if group < 0 { return reply(webAssemblyProcessError(-group)) }
+            candidates = Set(webAssemblyRegisteredChildren.keys.filter { control(scope.handle, 2, $0, 0) == group })
+        }
         guard !candidates.isEmpty else { return reply(webAssemblyProcessError(ECHILD)) }
         let jobs = candidates.compactMap { pid in webAssemblyRegisteredChildren[pid].map { (pid, $0) } }
         let legacy = candidates.subtracting(jobs.map { $0.0 })
@@ -7099,13 +7111,36 @@ extension SceneDelegate: WKUIDelegate {
             guard result.error == 0 else { return reply(webAssemblyProcessError(result.error)) }
             let encoded = Data(String(describing: result.attributes).utf8).base64EncodedString()
             return reply("0 0 \(encoded)")
+        case "control":
+            guard let operation = request.flags, (0...5).contains(operation), let target = request.child, let value = request.signal else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            guard let scope = webAssemblyRegisteredScope ?? WebAssemblyRegisteredScope(), let control = scope.control else {
+                return reply(webAssemblyProcessError(ENOTSUP))
+            }
+            webAssemblyRegisteredScope = scope
+            let result = control(scope.handle, operation, target, value)
+            return reply(result >= 0 ? "0 \(result)" : webAssemblyProcessError(-result))
         case "kill":
             guard let child = request.child, let signal = request.signal, (0..<65).contains(signal) else {
                 return reply(webAssemblyProcessError(EINVAL))
             }
-            guard child > 0 else { return reply(webAssemblyProcessError(ENOTSUP)) }
-            guard webAssemblyChildren.contains(child) else { return reply(webAssemblyProcessError(ESRCH)) }
-            if webAssemblyRegisteredChildren[child] != nil { return reply(signal == 0 ? "0 0" : webAssemblyProcessError(ENOTSUP)) }
+            if child <= 0 || !webAssemblyChildren.contains(child) || webAssemblyRegisteredChildren[child] != nil {
+                guard [0, 1, 2, 3, 9, 15].contains(signal) else { return reply(webAssemblyProcessError(ENOTSUP)) }
+                guard let scope = webAssemblyRegisteredScope, let control = scope.control else { return reply(webAssemblyProcessError(ESRCH)) }
+                guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
+                webAssemblyDescriptorReply = reply
+                let generation = webAssemblyProcessGeneration
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = control(scope.handle, 6, child, signal) // SIGNAL
+                    DispatchQueue.main.async {
+                        guard generation == self.webAssemblyProcessGeneration, let reply = self.webAssemblyDescriptorReply else { return }
+                        self.webAssemblyDescriptorReply = nil
+                        reply(result >= 0 ? "0 0" : self.webAssemblyProcessError(-result))
+                    }
+                }
+                return
+            }
             // The allowed wasi-libc signals use the same numbers on Darwin.
             switch signal {
             case 0, 1, 2, 3, 9, 15:
