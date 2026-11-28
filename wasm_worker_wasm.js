@@ -130,7 +130,7 @@ function prompt(string) {
 }
 
 // ashell_v1 process imports use the Preview 1 errno numbering.
-function processImports(wasi, memory, env, generation, prelude) {
+function processImports(wasi, memory, env, generation, prelude, closeOnExec) {
 	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33, notSupported: 58 };
 	const ioLimit = 4096;
 	const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -257,10 +257,15 @@ function processImports(wasi, memory, env, generation, prelude) {
 	const originalClose = wasi.wasiImport.fd_close;
 	wasi.wasiImport.fd_close = fd => {
 		const entry = processEntry(fd);
-		if (!entry) return originalClose(fd);
+		if (!entry) {
+			const result = originalClose(fd);
+			if (!wasi.FD_MAP.has(fd >>> 0)) closeOnExec.delete(fd >>> 0);
+			return result;
+		}
 		const [status] = request({ op: 'close', fd: entry.processHandle });
 		// The host consumes the owned handle, even if close reports an error.
 		wasi.FD_MAP.delete(fd >>> 0);
+		closeOnExec.delete(fd >>> 0);
 		return -status;
 	};
 
@@ -268,6 +273,7 @@ function processImports(wasi, memory, env, generation, prelude) {
 		// Wasmer's preopen entries use placeholder raw numbers, not owned host FDs.
 		if (wasi.FD_MAP.get(fd)?.fakePath !== undefined) {
 			wasi.FD_MAP.delete(fd);
+			closeOnExec.delete(fd);
 			return 0;
 		}
 		return wasi.wasiImport.fd_close(fd);
@@ -275,15 +281,24 @@ function processImports(wasi, memory, env, generation, prelude) {
 
 	const originalRenumber = wasi.wasiImport.fd_renumber;
 	wasi.wasiImport.fd_renumber = (from, to) => {
-		if (!processEntry(from) && !processEntry(to)) return originalRenumber(from, to);
 		const source = wasi.FD_MAP.get(from >>> 0);
 		if (!source || !wasi.FD_MAP.has(to >>> 0)) return errno.badFD;
 		if (from === to) return 0;
-		const status = closeForReplacement(to >>> 0);
-		if (status !== 0) return status;
-		wasi.FD_MAP.delete(from >>> 0);
-		wasi.FD_MAP.set(to >>> 0, source);
-		return 0;
+		let status;
+		if (!processEntry(from) && !processEntry(to)) {
+			status = originalRenumber(from, to);
+		} else {
+			status = closeForReplacement(to >>> 0);
+			if (status === 0) {
+				wasi.FD_MAP.delete(from >>> 0);
+				wasi.FD_MAP.set(to >>> 0, source);
+			}
+		}
+		if (status === 0) {
+			if (closeOnExec.delete(from >>> 0)) closeOnExec.add(to >>> 0);
+			else closeOnExec.delete(to >>> 0);
+		}
+		return status;
 	};
 
 	function processIO(entry, write, iovs, count, transferred) {
@@ -362,6 +377,14 @@ function processImports(wasi, memory, env, generation, prelude) {
 				return Number.isInteger(error) ? error : -errno.io;
 			}
 		},
+		process_fd_flags(fd, value) {
+			if (fd < 0 || !wasi.FD_MAP.has(fd)) return -errno.badFD;
+			if (value === -1) return closeOnExec.has(fd) ? 1 : 0;
+			if (value === 1) closeOnExec.add(fd);
+			else if (value === 0) closeOnExec.delete(fd);
+			else return -errno.invalid;
+			return 0;
+		},
 		process_dup2(source, target) {
 			if (source < 0 || target < 0 || !wasi.FD_MAP.has(source)) return -errno.badFD;
 			if (source === target) return 0;
@@ -369,6 +392,7 @@ function processImports(wasi, memory, env, generation, prelude) {
 				// A private fd map borrows the parent's entries. No physical dup or
 				// close occurs until spawn resolves final stdio against those entries.
 				wasi.FD_MAP.set(target, wasi.FD_MAP.get(source));
+				closeOnExec.delete(target);
 				return 0;
 			}
 			const entry = processEntry(source);
@@ -384,6 +408,7 @@ function processImports(wasi, memory, env, generation, prelude) {
 				}
 			}
 			wasi.FD_MAP.set(target, { ...entry, processHandle: handle, rights: { ...entry.rights } });
+			closeOnExec.delete(target);
 			return 0;
 		},
 		process_spawn(path, pathLength, argv, argc, envp, envc, actions, actionCount, flags, child) {
@@ -462,8 +487,9 @@ function runProcessModule(module, args, cwd, tty, env, generation) {
 		if (tty !== 1) wasi.bindings.isTTY = () => false;
 		const streams = prelude?.streams ?? new Map([0, 1, 2].map(fd => [wasi.FD_MAP.get(fd), fd]));
 		if (prelude) wasi.FD_MAP = new Map(prelude.fds);
+		const closeOnExec = new Set(prelude?.closeOnExec);
 		let instance, capture, result;
-		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude);
+		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude, closeOnExec);
 		processes.process_fork = (data, length) => {
 			const exports = instance?.exports;
 			if (!exports) return unsupported;
@@ -500,7 +526,10 @@ function runProcessModule(module, args, cwd, tty, env, generation) {
 			for (const name of Object.keys(preview)) {
 				if (!readOnly.has(name)) preview[name] = () => -unsupported;
 			}
-			preview.fd_close = fd => wasi.FD_MAP.delete(fd >>> 0) ? 0 : 8;
+			preview.fd_close = fd => {
+				closeOnExec.delete(fd >>> 0);
+				return wasi.FD_MAP.delete(fd >>> 0) ? 0 : 8;
+			};
 		}
 		instance = new WebAssembly.Instance(module, { ...imports, ashell_v1: processes });
 		return {
@@ -523,7 +552,7 @@ function runProcessModule(module, args, cwd, tty, env, generation) {
 				if (cursor < saved.data + 8 || cursor > saved.data + saved.length ||
 					view.getUint32(saved.data + 4, true) !== saved.data + saved.length) return -28;
 				if (view.byteLength > maxForkMemory) return -48;
-				const childPrelude = {fds: wasi.FD_MAP, streams, admitted: 0, execError: unsupported};
+				const childPrelude = {fds: wasi.FD_MAP, streams, closeOnExec, admitted: 0, execError: unsupported};
 				try {
 					const child = makeRun(childPrelude);
 					const pages = (exports.memory.buffer.byteLength - child.exports.memory.buffer.byteLength) / 65536;

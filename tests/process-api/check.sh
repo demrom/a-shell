@@ -8,7 +8,8 @@ case $mode in
     overlay) fixtures='spawn-c:posix-spawn:0 system:system:0 execvp:execvp:7 spawn-attributes:spawn-attributes:0' ;;
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|reexec]\n' "$0" >&2; exit 2 ;;
+    fd-flags) fixtures='fd-flags:fd-flags:0' ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|reexec|fd-flags]\n' "$0" >&2; exit 2 ;;
 esac
 
 run() {
@@ -40,8 +41,8 @@ for engine in wasm wasmkit; do
         expected=${module#*:}
         run "$engine-$name" "$engine" "${module%:*}"
         reference='expected-worker'
-        if [ "$mode" = fork ] || [ "$mode" = reexec ]; then
-            reference='expected-fork'
+        if [ "$mode" = fork ] || [ "$mode" = reexec ] || [ "$mode" = fd-flags ]; then
+            reference='expected-fixture'
             printf 'process-%s-ok\n' "$name" > "$reference"
         fi
         if ! grep -qx "$expected" "$engine-$name.status" ||
