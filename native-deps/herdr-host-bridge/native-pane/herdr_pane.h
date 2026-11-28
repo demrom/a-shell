@@ -87,7 +87,7 @@ int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned col
                               int *fd_out, void **job_out);
 // Exact registered image with copied argument and environment vectors. This
 // uses the same parked lifecycle without a shell or PATH lookup.
-int herdr_worker_pane_prepare_registered(const char *image, const char *const *argv, const char *cwd,
+int herdr_worker_pane_prepare_registered(const char *image, pid_t logical_pid, const char *const *argv, const char *cwd,
                                         int directory_fd, const char *const *envp,
                                         const herdr_process_descriptor *descriptors, size_t count,
                                         int *output, int *error_output, void **job);
@@ -95,6 +95,12 @@ int herdr_worker_pane_prepare_registered(const char *image, const char *const *a
 // Descriptors are owned by the consumer on success; ERANGE reports capacity
 // without consuming anything. No native host descriptor numbers are replaced.
 int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size_t capacity, size_t *count);
+// Access the authenticated broker identity from the active typed worker root.
+// The worker's Darwin PID and private ios_system wait slot are not exposed here.
+pid_t herdr_worker_logical_pid(void);
+// Stage a replacement in the same lease. A zero return tells ios_system to
+// relinquish the old command thread. Failed preflight has no guest effects.
+int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]);
 int herdr_worker_pane_commit(void *job);
 
 // A tracked worker sends one terminal record on a dedicated connected Unix
