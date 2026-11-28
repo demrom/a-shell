@@ -92,7 +92,20 @@ __attribute__((used, visibility("default"))) int broker_replacement_fixture(int 
     size_t count;
     bool live = ios_getenv("TYPED_LIVE_DESCRIPTORS") != NULL;
     const char *preopens = ios_getenv("TYPED_PREOPEN_REPLACEMENT");
-    if (preopens) {
+    bool exactFDs = ios_getenv("TYPED_EXACT_REPLACEMENT") != NULL;
+    if (exactFDs) {
+        const herdr_process_directory_slot exact = {-1, HERDR_PROCESS_EXACT_FDS};
+        void *metadata = NULL;
+        size_t size = 0;
+        assert(herdr_worker_take_process_capabilities(descriptors, 4, &count, &metadata, &size) == 0 && count == 1);
+        assert(metadata && size == sizeof(exact) && !memcmp(metadata, &exact, size));
+        free(metadata);
+        assert(descriptors[0].slot == 1 && descriptors[0].flags == HERDR_PROCESS_WRITE);
+        assert(lseek(descriptors[0].fd, 0, SEEK_CUR) == 2);
+        assert(write(descriptors[0].fd, "Y", 1) == 1 && close(descriptors[0].fd) == 0);
+        assert(herdr_worker_take_process_capabilities(descriptors, 4, &count, &metadata, &size) == EALREADY);
+        assert(count == 0 && !metadata && size == 0);
+    } else if (preopens) {
         bool empty = !strcmp(preopens, "empty");
         void *metadata = NULL;
         size_t size = 0;
@@ -113,9 +126,11 @@ __attribute__((used, visibility("default"))) int broker_replacement_fixture(int 
     } else {
         assert(herdr_worker_take_process_descriptors(descriptors, 4, &count) == 0 && count == 1);
     }
-    assert(descriptors[0].slot == (live ? 60 : 50) && !descriptors[0].flags);
-    char byte;
-    assert(read(descriptors[0].fd, &byte, 1) == 1 && byte == (live ? 'C' : 'B') && close(descriptors[0].fd) == 0);
+    if (!exactFDs) {
+        assert(descriptors[0].slot == (live ? 60 : 50) && !descriptors[0].flags);
+        char byte;
+        assert(read(descriptors[0].fd, &byte, 1) == 1 && byte == (live ? 'C' : 'B') && close(descriptors[0].fd) == 0);
+    }
     int marker = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
     size_t length = strlen(argv[3]);
     assert(marker >= 0 && write(marker, argv[3], length) == (ssize_t)length && close(marker) == 0);
@@ -130,6 +145,29 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         snprintf(originalPID, sizeof(originalPID), "%d", pid);
         char *args[] = {"replacement 'argv zero'", "", "quoted ; $HOME", originalPID, NULL};
         char *env[] = {"TYPED_REPLACEMENT=exact 'env'", "TYPED_LIVE_DESCRIPTORS=1", NULL};
+        if (!strcmp(argv[3], "reexec-exact-fds")) {
+            env[1] = "TYPED_EXACT_REPLACEMENT=1";
+            herdr_process_descriptor snapshot[3];
+            const herdr_process_directory_slot exact = {-1, HERDR_PROCESS_EXACT_FDS};
+            size_t count = 0, size = 0;
+            void *metadata = NULL;
+            assert(herdr_worker_take_process_capabilities(snapshot, 3, &count, &metadata, &size) == 0 && count == 2);
+            assert(metadata && size == sizeof(exact) && !memcmp(metadata, &exact, size));
+            assert(snapshot[0].slot == 1 && snapshot[0].flags == HERDR_PROCESS_WRITE);
+            assert(snapshot[1].slot == 50 && snapshot[1].flags == (FD_CLOEXEC | HERDR_PROCESS_READ));
+            assert(herdr_worker_prepare_exec_with_capabilities("broker-replacement-fixture", args, env, snapshot, count, NULL, 0) == EINVAL);
+            const herdr_process_directory_slot onlyPreopens = {-1, HERDR_PROCESS_EXACT_PREOPENS};
+            assert(herdr_worker_prepare_exec_with_capabilities("broker-replacement-fixture", args, env, snapshot + 1, 1,
+                                                               &onlyPreopens, sizeof(onlyPreopens)) == EINVAL);
+            assert(herdr_worker_prepare_exec_with_capabilities("missing-replacement", args, env, snapshot, count, metadata, size) == ENOENT);
+            assert(write(snapshot[0].fd, "X", 1) == 1 && lseek(snapshot[1].fd, 0, SEEK_CUR) == 2);
+            assert(write(fileno(thread_stdout), "E", 1) == 1);
+            assert(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) == 0);
+            assert(herdr_worker_prepare_exec_with_capabilities("broker-replacement-fixture", args, env, snapshot, count, metadata, size) == 0);
+            for (size_t i = 0; i < count; i++) assert(close(snapshot[i].fd) == 0);
+            free(metadata);
+            ios_exit(0);
+        }
         if (!strcmp(argv[3], "reexec-preopen") || !strcmp(argv[3], "reexec-preopen-empty")) {
             bool empty = !strcmp(argv[3], "reexec-preopen-empty");
             env[1] = empty ? "TYPED_PREOPEN_REPLACEMENT=empty" : "TYPED_PREOPEN_REPLACEMENT=1";
@@ -396,7 +434,8 @@ int main(int argc, char **argv) {
         bool reexecLive = argc == 3 && strcmp(argv[2], "typed-exec-live-fds") == 0;
         bool preopenExecEmpty = argc == 3 && strcmp(argv[2], "typed-exec-preopen-empty") == 0;
         bool preopenExec = preopenExecEmpty || (argc == 3 && strcmp(argv[2], "typed-exec-preopen") == 0);
-        bool reexec = preopenExec || reexecLive || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
+        bool exactExec = argc == 3 && strcmp(argv[2], "typed-exec-exact-fds") == 0;
+        bool reexec = preopenExec || reexecLive || exactExec || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
         bool exactFDs = dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
@@ -453,8 +492,9 @@ int main(int argc, char **argv) {
                 code = result; assert(token.length && stream && stderrStream);
             }];
             assert(code == 0);
-            for (unsigned i = 0; i < 100 && access(marker.fileSystemRepresentation, F_OK); i++) usleep(10000);
-            assert(access(marker.fileSystemRepresentation, F_OK) == 0);
+            NSData *expected = [NSData dataWithBytes:"B" length:1];
+            for (unsigned i = 0; i < 100 && ![[NSData dataWithContentsOfFile:marker] isEqualToData:expected]; i++) usleep(10000);
+            assert([[NSData dataWithContentsOfFile:marker] isEqualToData:expected]);
             const char *line = "process-broker-legacy-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
@@ -463,7 +503,7 @@ int main(int argc, char **argv) {
         if (typed) {
             NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
             if (reexec) arguments = [arguments arrayByAddingObject:preopenExecEmpty ? @"reexec-preopen-empty" :
-                preopenExec ? @"reexec-preopen" : reexecLive ? @"reexec-live" : @"reexec"];
+                preopenExec ? @"reexec-preopen" : reexecLive ? @"reexec-live" : exactExec ? @"reexec-exact-fds" : @"reexec"];
             NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
             char *template = strdup([home stringByAppendingPathComponent:@"inherit.XXXXXXXX"].fileSystemRepresentation);
             assert(template);
@@ -568,7 +608,7 @@ int main(int argc, char **argv) {
                 environment = [environment arrayByAddingObject:@"TYPED_PREOPEN=1"];
                 slots = annotated;
             }
-            if (exactFDs) {
+            if (exactFDs || exactExec) {
                 const herdr_process_slot base[] = {{1, HERDR_PROCESS_WRITE}, {50, FD_CLOEXEC | HERDR_PROCESS_READ}};
                 const herdr_process_directory_slot exact = {-1, HERDR_PROCESS_EXACT_FDS};
                 NSMutableData *annotated = [NSMutableData dataWithBytes:base length:sizeof(base)];
@@ -651,7 +691,11 @@ int main(int argc, char **argv) {
                 assert(status == -1);
             } else [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
-            assert(lseek(inherited, 0, SEEK_CUR) == (reexec && !reexecLive ? 2 : 3));
+            assert(lseek(inherited, 0, SEEK_CUR) == (reexec && !reexecLive && !exactExec ? 2 : 3));
+            if (exactExec) {
+                char bytes[4];
+                assert(pread(inherited, bytes, sizeof(bytes), 0) == sizeof(bytes) && !memcmp(bytes, "AXYD", sizeof(bytes)));
+            }
             assert(atomic_load(&workerObservations) == 1);
             if (reexec) {
                 char report[3];
@@ -673,7 +717,8 @@ int main(int argc, char **argv) {
                 preopenExec ? "process-broker-typed-exec-preopen-ok\n" :
                 preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
-                reexec ? "process-broker-typed-exec-ok\n" : dropClientCommit ? "process-broker-typed-client-reconnect-ok\n" :
+                exactExec ? "process-broker-typed-exec-exact-fds-ok\n" : reexec ? "process-broker-typed-exec-ok\n" :
+                dropClientCommit ? "process-broker-typed-client-reconnect-ok\n" :
                 exactFDs ? "process-broker-typed-exact-fds-ok\n" : "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
