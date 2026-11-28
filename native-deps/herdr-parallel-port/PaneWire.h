@@ -1,4 +1,52 @@
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+// These are borrowed descriptors on input and owned transport duplicates on
+// success. The guest slot and close-on-exec bit are not host descriptor state.
+typedef struct { int fd, slot, flags; } herdr_process_descriptor;
+
+enum { HERDR_PROCESS_DESCRIPTOR_LIMIT = 256 };
+
+static inline int herdr_copy_process_descriptors(const herdr_process_descriptor *source, size_t count,
+                                                  herdr_process_descriptor *destination) {
+    if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
+    for (size_t i = 0; i < count; ++i) {
+        if (source[i].slot < 0 || (i && source[i - 1].slot >= source[i].slot) ||
+            (source[i].flags & ~FD_CLOEXEC)) return EINVAL;
+        // Check all sources first. A duplicate must not accidentally turn a
+        // closed source number in a later entry into a different open file.
+        if (fcntl(source[i].fd, F_GETFD) == -1) return errno;
+    }
+    int copies[HERDR_PROCESS_DESCRIPTOR_LIMIT];
+    for (size_t i = 0; i < count; ++i) {
+        copies[i] = fcntl(source[i].fd, F_DUPFD_CLOEXEC, 0);
+        if (copies[i] == -1) {
+            int error = errno;
+            while (i) close(copies[--i]);
+            return error;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        destination[i] = source[i];
+        destination[i].fd = copies[i];
+    }
+    return 0;
+}
+
+static inline int herdr_copy_pane_channels(NSFileHandle *output, NSFileHandle *errors,
+                                           BOOL separate, int *fd, int *err_fd) {
+    if (!output || (separate && !errors)) return EPROTO;
+    herdr_process_descriptor source[] = {{output.fileDescriptor, 0, FD_CLOEXEC},
+                                         {errors ? errors.fileDescriptor : -1, 2, FD_CLOEXEC}};
+    herdr_process_descriptor destination[2];
+    int error = herdr_copy_process_descriptors(source, errors ? 2 : 1, destination);
+    if (error) return error;
+    *fd = destination[0].fd;
+    *err_fd = errors ? destination[1].fd : -1;
+    return 0;
+}
 
 // One connection owns one real process and one existing native pane handle.
 @protocol HerdrPaneWire

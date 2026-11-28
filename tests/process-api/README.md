@@ -99,6 +99,18 @@ To check `sigset_t` through the public `<pthread.h>` and `<signal.h>` headers ev
     -fsyntax-only tests/process-api/sigset-include.c
 ```
 
+## Worker descriptor admission
+
+On macOS, build and run `worker-descriptors.m` against Foundation to check the descriptor adoption used by both direct and nested worker replies:
+
+```sh
+clang -fobjc-arc -Wall -Wextra -Werror -Wno-nullability-completeness -framework Foundation \
+    tests/process-api/worker-descriptors.m -o worker-descriptors
+./worker-descriptors "${TMPDIR:-/tmp}/ashell-worker-fd.XXXXXX"
+```
+
+Expect `process-worker-descriptors-ok`, status 0 and empty stderr. Invalid slot mappings or unavailable descriptors must not publish a partial result. A test-local `RLIMIT_NOFILE` forces the second duplication to fail and checks that the first descriptor is released. The test also checks aliases to an unlinked file, shared offsets, and close-on-exec transport flags independent of guest flags. It does not replace an ExtensionKit transfer test.
+
 ## Worker-backed fork acceptance
 
 The `fork-copy.c`, `fork-server.c`, and `fork-exec-group.c` fixtures specify behavior that the restricted prelude above does not implement. The source is shared by native and WASM builds; keep the private worker's normal command entry point and run its registered fixture from the terminal. A macOS C build is only a control, not a worker qualification; the group fixture needs `dash` on PATH.

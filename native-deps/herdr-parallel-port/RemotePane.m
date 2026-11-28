@@ -216,19 +216,11 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
         [pane.proxy spawn:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
             herdr_extension_observe(pane.connection, pid);
             error = code;
-            if (!code && (!handle || (separate && !errorHandle))) error = EPROTO;
+            NSFileHandle *retainedErrors = separate ? errorHandle : nil;
+            if (!error) error = herdr_copy_pane_channels(handle, retainedErrors, separate, &fd, &err_fd);
             if (!error) {
-                fd = dup(handle.fileDescriptor);
-                if (fd < 0) error = errno;
-                else if (fcntl(fd, F_SETFD, FD_CLOEXEC)) { error = errno; close(fd); fd = -1; }
-                else pane.output = handle;
-            }
-            if (!error && separate) {
-                err_fd = dup(errorHandle.fileDescriptor);
-                if (err_fd < 0) error = errno;
-                else if (fcntl(err_fd, F_SETFD, FD_CLOEXEC)) { error = errno; close(err_fd); err_fd = -1; }
-                else pane.errorOutput = errorHandle;
-                if (error && fd >= 0) { close(fd); fd = -1; }
+                pane.output = handle;
+                pane.errorOutput = retainedErrors;
             }
             NSLog(@"Herdr extension spawn: real_pid=%d error=%d startup_ms=%.3f", pid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
