@@ -67,6 +67,7 @@ static NSXPCConnection *connect_endpoint(NSXPCListenerEndpoint *endpoint) {
 static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect_endpoint(listener.endpoint); }
 
 static atomic_int writer = -1;
+static const char preopenLabel[] = "guest/\xc3\xa9 'cap'";
 extern int ios_execve(const char *, char *const [], char *[]);
 extern void ios_exit(int) __dead2;
 extern pid_t ios_reserveWorkerPid(void);
@@ -144,10 +145,31 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         const char *value = ios_getenv("TYPED_ARGUMENT");
         assert(!strcmp(argv[0], "literal 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
         assert(value && !strcmp(value, "value 'with quotes'") && !ios_getenv("ASHELL_IOS_SOCKET_INPUT"));
-        herdr_process_descriptor inherited[2];
+        herdr_process_descriptor inherited[3];
         size_t count = 0;
-        assert(herdr_worker_take_process_descriptors(inherited, 1, &count) == ERANGE && count == 2);
-        assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 2);
+        if (ios_getenv("TYPED_PREOPEN")) {
+            assert(herdr_worker_take_process_descriptors(inherited, 3, &count) == ENOTSUP);
+            void *metadata = NULL;
+            size_t size = 0;
+            assert(herdr_worker_take_process_capabilities(inherited, 2, &count, &metadata, &size) == ERANGE);
+            assert(count == 3 && !metadata && size == 0);
+            assert(herdr_worker_take_process_capabilities(inherited, 3, &count, &metadata, &size) == 0);
+            const herdr_process_directory_slot expected = {52, sizeof(preopenLabel)};
+            assert(count == 3 && inherited[2].slot == 52 && inherited[2].flags == FD_CLOEXEC);
+            assert(size == sizeof(expected) + sizeof(preopenLabel) && metadata);
+            assert(!memcmp(metadata, &expected, sizeof(expected)));
+            assert(!memcmp((char *)metadata + sizeof(expected), preopenLabel, sizeof(preopenLabel)));
+            free(metadata);
+            int witness = openat(inherited[2].fd, "cap-witness", O_RDONLY | O_CLOEXEC);
+            char seen = 0;
+            assert(witness >= 0 && read(witness, &seen, 1) == 1 && seen == 'R');
+            assert(close(witness) == 0 && close(inherited[2].fd) == 0);
+            char *args[] = {argv[0], NULL};
+            assert(herdr_worker_prepare_exec_with_descriptors("broker-replacement-fixture", args, NULL, inherited, 2) == ENOTSUP);
+        } else {
+            assert(herdr_worker_take_process_descriptors(inherited, 1, &count) == ERANGE && count == 2);
+            assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 2);
+        }
         assert(inherited[0].slot == 50 && inherited[0].flags == 0);
         assert(inherited[1].slot == 51 && inherited[1].flags == FD_CLOEXEC);
         char bytes[2];
@@ -156,7 +178,14 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         assert(fcntl(inherited[0].fd, F_GETFD) == FD_CLOEXEC && (fcntl(inherited[1].fd, F_GETFL) & O_NONBLOCK));
         assert(read(inherited[0].fd, bytes, 1) == 1 && close(inherited[0].fd) == 0);
         assert(read(inherited[1].fd, bytes + 1, 1) == 1 && close(inherited[1].fd) == 0 && !memcmp(bytes, "BC", 2));
-        assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 0);
+        if (ios_getenv("TYPED_PREOPEN")) {
+            void *metadata = NULL;
+            size_t metadataSize = 0;
+            assert(herdr_worker_take_process_capabilities(inherited, 2, &count, &metadata, &metadataSize) == 0 && count == 0);
+            assert(!metadata && metadataSize == 0);
+        } else {
+            assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 0);
+        }
         char *args[] = {argv[0], NULL};
         assert(ios_execve("broker-replacement-fixture", args, NULL) == -1 && errno == ENOTSUP);
         int fd = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -190,6 +219,7 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(nonatomic) BOOL invalidCompletion;
 @property(nonatomic) BOOL wrongPeerPID;
 @property(atomic, strong) NSFileHandle *substituteDirectory;
+@property(atomic, strong) NSData *substituteSlots;
 @property(nonatomic) BOOL simulateExecutorDeath;
 @property(nonatomic) int executorStatus;
 @end
@@ -203,7 +233,8 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
     }];
 }
 - (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
-    [self.worker prepareRegisteredPaneV1:request image:image pid:pid argv:argv cwd:cwd directory:self.substituteDirectory ?: directory env:env handles:handles slots:slots reply:reply];
+    [self.worker prepareRegisteredPaneV1:request image:image pid:pid argv:argv cwd:cwd directory:self.substituteDirectory ?: directory
+                                   env:env handles:handles slots:self.substituteSlots ?: slots reply:reply];
 }
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
     [self.worker bindBrokerEndpointV1:request endpoint:endpoint reply:^(int error) {
@@ -275,7 +306,8 @@ int main(int argc, char **argv) {
         bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
         bool reexecLive = argc == 3 && strcmp(argv[2], "typed-exec-live-fds") == 0;
         bool reexec = reexecLive || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
-        bool typed = reexec || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
+        bool preopen = argc == 3 && strcmp(argv[2], "typed-preopen") == 0;
+        bool typed = preopen || reexec || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
         assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
         signal(SIGALRM, deadline);
         alarm(12);
@@ -378,6 +410,50 @@ int main(int argc, char **argv) {
                 code = result; assert(!stream && !stderrStream);
             }];
             assert(code == EINVAL && atomic_load(&workerObservations) == 0);
+            if (preopen) {
+                const herdr_process_directory_slot label = {52, sizeof(preopenLabel)};
+                const herdr_process_slot base[] = {{50, 0}, {51, FD_CLOEXEC}, {52, FD_CLOEXEC}};
+                NSMutableData *annotated = [NSMutableData dataWithBytes:base length:sizeof(base)];
+                [annotated appendBytes:&label length:sizeof(label)];
+                [annotated appendBytes:preopenLabel length:sizeof(preopenLabel)];
+                [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory
+                                                 env:environment handles:[handles arrayByAddingObject:file] slots:annotated
+                                             reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                    code = result; assert(!stream && !stderrStream);
+                }];
+                assert(code == ENOTDIR && atomic_load(&workerObservations) == 0);
+                NSString *cap = [home stringByAppendingPathComponent:@"capability"];
+                NSString *renamed = [home stringByAppendingPathComponent:@"cap-moved"];
+                assert(mkdir(cap.fileSystemRepresentation, 0700) == 0);
+                int capFD = open(cap.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                assert(capFD >= 0);
+                int inside = openat(capFD, "cap-witness", O_CREAT | O_WRONLY | O_EXCL, 0600);
+                assert(inside >= 0 && write(inside, "R", 1) == 1 && close(inside) == 0);
+                assert(rename(cap.fileSystemRepresentation, renamed.fileSystemRepresentation) == 0);
+                assert(mkdir(cap.fileSystemRepresentation, 0700) == 0);
+                int decoy = open([cap stringByAppendingPathComponent:@"cap-witness"].fileSystemRepresentation,
+                                 O_CREAT | O_WRONLY | O_EXCL, 0600);
+                assert(decoy >= 0 && write(decoy, "X", 1) == 1 && close(decoy) == 0);
+                handles = [handles arrayByAddingObject:[[NSFileHandle alloc] initWithFileDescriptor:capFD closeOnDealloc:YES]];
+                NSMutableData *invalid = [annotated mutableCopy];
+                ((char *)invalid.mutableBytes)[sizeof(base) + sizeof(label)] = '\0';
+                [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory
+                                                 env:environment handles:handles slots:invalid
+                                             reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                    code = result; assert(!stream && !stderrStream);
+                }];
+                assert(code == EINVAL && atomic_load(&workerObservations) == 0);
+                fault.substituteSlots = [annotated subdataWithRange:NSMakeRange(0, annotated.length - 1)];
+                [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory
+                                                 env:environment handles:handles slots:annotated
+                                             reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                    code = result; assert(!stream && !stderrStream);
+                }];
+                assert(code == EINVAL && atomic_load(&workerObservations) == 0);
+                fault.substituteSlots = nil;
+                environment = [environment arrayByAddingObject:@"TYPED_PREOPEN=1"];
+                slots = annotated;
+            }
             [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; output = stream; errors = stderrStream;
@@ -420,7 +496,8 @@ int main(int argc, char **argv) {
             NSString *witness = reexec ? [NSString stringWithFormat:@"%d", logicalPID] : @"B";
             assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[witness dataUsingEncoding:NSUTF8StringEncoding]]);
             close(fd); close(err);
-            const char *line = reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
+            const char *line = preopen ? "process-broker-typed-preopen-ok\n" :
+                reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
                 reexec ? "process-broker-typed-exec-ok\n" : "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);

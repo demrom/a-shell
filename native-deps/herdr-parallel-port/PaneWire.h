@@ -49,7 +49,9 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
                                                    herdr_process_descriptor *descriptors) {
     if (!handles || !slots) return EINVAL;
     if (handles.count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
-    if (slots.length != handles.count * sizeof(herdr_process_slot)) return EINVAL;
+    NSUInteger offset = handles.count * sizeof(herdr_process_slot);
+    if (slots.length < offset) return EINVAL;
+    if (slots.length - offset > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
     int previous = -1;
     for (NSUInteger i = 0; i < handles.count; i++) {
         herdr_process_slot entry;
@@ -60,6 +62,37 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
         if (fcntl(handle.fileDescriptor, F_GETFD) < 0) return errno;
         if (descriptors) descriptors[i] = (herdr_process_descriptor){handle.fileDescriptor, entry.slot, entry.flags};
         previous = entry.slot;
+    }
+    previous = 2; // stdio is not a directory capability
+    NSUInteger index = 0;
+    const uint8_t *bytes = slots.bytes;
+    while (offset < slots.length) {
+        herdr_process_directory_slot directory;
+        if (slots.length - offset < sizeof(directory)) return EINVAL;
+        memcpy(&directory, bytes + offset, sizeof(directory));
+        offset += sizeof(directory);
+        if (directory.slot <= previous) return EINVAL;
+        // Both record lists are sorted. Match labels to the corresponding handle,
+        // not to a path supplied by the guest or the broker.
+        herdr_process_slot entry;
+        do {
+            if (index == handles.count) return EINVAL;
+            memcpy(&entry, bytes + index * sizeof(entry), sizeof(entry));
+            if (entry.slot < directory.slot) index++;
+        } while (entry.slot < directory.slot);
+        if (entry.slot != directory.slot) return EINVAL;
+        struct stat attributes;
+        int error = herdr_directory_identity(handles[index++], &attributes);
+        if (error) return error;
+        if (directory.name_size != -1) {
+            if (directory.name_size < 1 || (NSUInteger)directory.name_size > slots.length - offset) return EINVAL;
+            const char *label = (const char *)bytes + offset;
+            NSUInteger length = (NSUInteger)directory.name_size - 1;
+            if (label[length] || memchr(label, 0, length)) return EINVAL;
+            if (![[NSString alloc] initWithBytes:label length:length encoding:NSUTF8StringEncoding]) return EILSEQ;
+            offset += (NSUInteger)directory.name_size;
+        }
+        previous = directory.slot;
     }
     return 0;
 }

@@ -262,8 +262,11 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         for (NSUInteger i = 0; i < argv.count; i++) args[i] = argv[i].UTF8String;
         for (NSUInteger i = 0; i < env.count; i++) values[i] = env[i].UTF8String;
         initializeEnvironment();
-        error = herdr_worker_pane_prepare_registered(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation, handle.fileDescriptor, values,
-                                                     descriptors, handles.count, &fd, &errfd, &_pane);
+        NSUInteger baseSize = handles.count * sizeof(herdr_process_slot);
+        NSUInteger metadataSize = slots.length - baseSize;
+        const void *metadata = metadataSize ? (const uint8_t *)slots.bytes + baseSize : NULL;
+        error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
+            handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize, &fd, &errfd, &_pane);
     }
     free(args);
     free(values);
