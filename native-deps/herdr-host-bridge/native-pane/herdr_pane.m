@@ -66,6 +66,8 @@ typedef struct {
     // Without a tty the session streams differ from the command streams, so stock isatty reports false.
     FILE *session_in, *session_out, *session_err;
     void *registration;
+    void *indexed_fork;
+    void (*release_indexed_fork)(void *);
     char key[64];
     char *command, *cwd, *previous_cwd;
     char **env, **argv;
@@ -157,6 +159,37 @@ int herdr_worker_duplicate_process_cwd(int *directory) {
     if (job) {
         *directory = fcntl(job->directory_fd, F_DUPFD_CLOEXEC, 0);
         error = *directory < 0 ? errno : 0;
+    }
+    pthread_mutex_unlock(&descriptor_owner_lock);
+    return error;
+}
+
+int herdr_worker_pane_hold_indexed_fork(void *handle, void *state, void (*release)(void *)) {
+    if (!handle || !state || !release) return EINVAL;
+    pane_job *job = handle;
+    pthread_mutex_lock(&job->mutex);
+    int error = job->admission == PANE_PARKED && !job->indexed_fork ? 0 : EBUSY;
+    if (!error) {
+        job->indexed_fork = state;
+        job->release_indexed_fork = release;
+    }
+    pthread_mutex_unlock(&job->mutex);
+    return error;
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_take_indexed_fork(void **state, const char *const **envp) {
+    if (!state || !envp) return EINVAL;
+    *state = NULL;
+    *envp = NULL;
+    pthread_mutex_lock(&descriptor_owner_lock);
+    pane_job *job = current_typed_image();
+    int error = job ? ENOENT : ESRCH;
+    if (job && job->indexed_fork) {
+        *state = job->indexed_fork;
+        *envp = (const char *const *)job->env;
+        job->indexed_fork = NULL;
+        error = 0;
     }
     pthread_mutex_unlock(&descriptor_owner_lock);
     return error;
@@ -688,6 +721,7 @@ static void drop_reference(pane_job *job) {
     free(job->command);
     if (job->directory_fd >= 0) close(job->directory_fd);
     if (job->executable_fd >= 0) close(job->executable_fd);
+    if (job->indexed_fork) job->release_indexed_fork(job->indexed_fork);
     close_process_descriptors(job->inherited, job->inherited_count);
     free(job->directory_metadata);
     free(job->cwd);

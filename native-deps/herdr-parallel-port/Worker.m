@@ -114,7 +114,7 @@ int herdr_worker_prepare_registered_child(const char *image, const char *const *
         int error;
         HerdrRegisteredChild *child = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> {
             return attachment ? [attachment proxy] : fallback;
-        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, &error);
+        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, &error);
         if (child) *out = (__bridge_retained void *)child;
         return error;
     }
@@ -281,7 +281,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     if ([name isEqualToString:@"wasm-jsc"]) return validateJSC ? validateJSC(fd) : ENOTSUP;
     return wasmKit ? 0 : ENOTSUP;
 }
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+- (void)prepareRegisteredPaneV2:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     int error = request && cwd && image.length && logicalPID > 0 ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
@@ -289,6 +289,10 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     struct stat inherited;
     if (!error) error = herdr_directory_identity(handle, &inherited);
     if (!error && executable) error = herdr_check_process_executable(executable.fileDescriptor);
+    if (!error && continuation) {
+        if (!executable || ![image isEqualToString:@"wasmkit"]) error = EINVAL;
+        else error = herdr_check_process_executable(continuation.fileDescriptor);
+    }
     herdr_process_descriptor descriptors[HERDR_PROCESS_DESCRIPTOR_LIMIT];
     if (!error) error = herdr_decode_process_descriptors(handles, slots, descriptors);
     if (error) { reply(error, nil, nil, getpid()); return; }
@@ -323,13 +327,32 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         NSUInteger metadataSize = slots.length - baseSize;
         const void *metadata = metadataSize ? (const uint8_t *)slots.bytes + baseSize : NULL;
         BOOL jsc = [image isEqualToString:@"wasm-jsc"];
-        if (jsc && (!executable || !herdr_process_table_is_exact(metadata, metadataSize))) error = EINVAL;
+        if ((jsc || continuation) && (!executable || !herdr_process_table_is_exact(metadata, metadataSize))) error = EINVAL;
         if (!error && executable && (jsc || [image isEqualToString:@"wasmkit"])) {
             error = [self registerHeldWasm:image executable:executable.fileDescriptor];
         }
+        void *fork = NULL;
+        void (*releaseFork)(void *) = NULL;
+        if (!error && continuation) {
+            int (*prepareFork)(int, int, void **) = dlsym(RTLD_DEFAULT, "ashell_wasmkit_prepare_indexed_fork");
+            releaseFork = dlsym(RTLD_DEFAULT, "ashell_wasmkit_release_indexed_fork");
+            error = prepareFork && releaseFork ? prepareFork(executable.fileDescriptor, continuation.fileDescriptor, &fork) : ENOTSUP;
+            if (!error && !fork) error = EPROTO;
+        }
         if (!error) error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
             handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize,
-            executable ? executable.fileDescriptor : -1, &fd, &errfd, &_pane);
+            executable && !fork ? executable.fileDescriptor : -1, &fd, &errfd, &_pane);
+        if (!error && fork) {
+            error = herdr_worker_pane_hold_indexed_fork(_pane, fork, releaseFork);
+            if (!error) fork = NULL;
+            else {
+                herdr_pane_release(_pane);
+                _pane = NULL;
+                close(fd);
+                close(errfd);
+            }
+        }
+        if (fork) releaseFork(fork);
     }
     free(args);
     free(values);

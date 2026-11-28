@@ -142,6 +142,9 @@ int herdr_worker_duplicate_process_cwd(int *directory);
 // success; use positioned reads, since the open description may be shared.
 // If requested, envp borrows the exact input vector until this image exits.
 int herdr_worker_take_process_executable(int *executable, const char *const **envp);
+// A parked pane owns the validated engine state until its command takes it.
+int herdr_worker_pane_hold_indexed_fork(void *job, void *state, void (*release)(void *));
+int herdr_worker_take_indexed_fork(void **state, const char *const **envp);
 // Worker-side typed client. Inputs are borrowed; *job is owned after prepare.
 // Commit returns a logical PID only on success. EINPROGRESS permits retry on
 // the same job; never replay a potentially admitted launch as a new request.
