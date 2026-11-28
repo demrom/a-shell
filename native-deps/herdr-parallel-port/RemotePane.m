@@ -12,6 +12,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Same transaction in both binaries; distinct ObjC class names also let the
+// Foundation fixture link both sides without symbol collisions.
+#define HerdrRegisteredChild HerdrHostRegisteredChild
+#define herdr_prepare_registered_child herdr_prepare_host_registered_child
+#define HERDR_REGISTERED_CHILD_IMPLEMENTATION
+#import "RegisteredChild.h"
+#undef HERDR_REGISTERED_CHILD_IMPLEMENTATION
+#undef herdr_prepare_registered_child
+#undef HerdrRegisteredChild
+
 extern void herdr_extension_connect(void (^)(NSXPCConnection *, NSError *));
 extern void herdr_extension_disconnect(NSXPCConnection *);
 extern int herdr_extension_observe(NSXPCConnection *, pid_t, void (^)(int));
@@ -729,6 +739,44 @@ NSObject<HerdrSpawnBrokerWire> *herdr_spawn_broker(void (^terminal)(NSData *, vo
     SpawnBroker *broker = [SpawnBroker new];
     broker.terminal = terminal;
     return broker;
+}
+
+// Host-launched guests do not have an inbound worker connection. Give each
+// generation its own broker scope and use the same receipt client locally.
+__attribute__((used, visibility("default"))) void *herdr_host_registered_scope(void) {
+    return (__bridge_retained void *)herdr_spawn_broker(^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) {
+        reply(ENOTSUP, [NSData data], @"");
+    });
+}
+__attribute__((used, visibility("default"))) void herdr_host_release_registered_scope(void *scope) {
+    @autoreleasepool { (void)(__bridge_transfer SpawnBroker *)scope; }
+}
+__attribute__((used, visibility("default"))) int herdr_host_prepare_registered_child(void *scope,
+    const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+    if (!out) return EINVAL;
+    *out = NULL;
+    if (!scope) return EINVAL;
+    @autoreleasepool {
+        SpawnBroker *broker = (__bridge SpawnBroker *)scope;
+        int error;
+        HerdrHostRegisteredChild *child = herdr_prepare_host_registered_child(^id<HerdrSpawnBrokerWire> { return broker; },
+            image, argv, cwd, executable, envp, descriptors, count, metadata, size, &error);
+        if (child) *out = (__bridge_retained void *)child;
+        return error;
+    }
+}
+__attribute__((used, visibility("default"))) int herdr_host_commit_registered_child(void *handle, pid_t *pid) {
+    @autoreleasepool { return handle ? [(__bridge HerdrHostRegisteredChild *)handle commit:pid] : EINVAL; }
+}
+__attribute__((used, visibility("default"))) int herdr_host_reap_registered_child(void *handle, int *status) {
+    @autoreleasepool { return handle ? [(__bridge HerdrHostRegisteredChild *)handle reap:status] : -EINVAL; }
+}
+__attribute__((used, visibility("default"))) int herdr_host_peek_registered_child(void *handle) {
+    @autoreleasepool { return handle ? [(__bridge HerdrHostRegisteredChild *)handle peek] : -EINVAL; }
+}
+__attribute__((used, visibility("default"))) void herdr_host_release_registered_child(void *handle) {
+    @autoreleasepool { (void)(__bridge_transfer HerdrHostRegisteredChild *)handle; }
 }
 
 __attribute__((used, visibility("default"))) int ashell_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *env, herdr_pane_options *options, int *fd, void **job) { return herdr_pane_spawn_ex(command, cwd, cols, rows, env, options, fd, job); }
