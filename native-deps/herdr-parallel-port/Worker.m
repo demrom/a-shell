@@ -71,7 +71,7 @@ static int check_documents_write(NSURL *documents, NSString *probe) {
         if (!self.connection) {
             NSXPCConnection *created = [[NSXPCConnection alloc] initWithListenerEndpoint:self.endpoint];
             self.connection = created;
-            created.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+            created.remoteObjectInterface = herdr_spawn_broker_wire_interface();
             __weak BrokerAttachment *owner = self;
             __weak NSXPCConnection *current = created;
             created.interruptionHandler = ^{ [owner discard:current]; };
@@ -218,20 +218,22 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
 }
 - (void)installBrokerConnection {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
-    connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+    connection.remoteObjectInterface = herdr_spawn_broker_wire_interface();
     @synchronized (BrokerAttachment.class) {
         spawnBroker = [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
             NSLog(@"Herdr worker spawn broker disconnected: %@", failure);
         }];
     }
 }
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     int error = request && cwd && image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
     struct stat inherited;
     if (!error) error = herdr_directory_identity(handle, &inherited);
+    herdr_process_descriptor descriptors[HERDR_PROCESS_DESCRIPTOR_LIMIT];
+    if (!error) error = herdr_decode_process_descriptors(handles, slots, descriptors);
     if (error) { reply(error, nil, nil, getpid()); return; }
     BOOL stale = NO;
     NSError *failure = nil;
@@ -260,7 +262,8 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         for (NSUInteger i = 0; i < argv.count; i++) args[i] = argv[i].UTF8String;
         for (NSUInteger i = 0; i < env.count; i++) values[i] = env[i].UTF8String;
         initializeEnvironment();
-        error = herdr_worker_pane_prepare_registered(image.UTF8String, args, directory.fileSystemRepresentation, handle.fileDescriptor, values, &fd, &errfd, &_pane);
+        error = herdr_worker_pane_prepare_registered(image.UTF8String, args, directory.fileSystemRepresentation, handle.fileDescriptor, values,
+                                                     descriptors, handles.count, &fd, &errfd, &_pane);
     }
     free(args);
     free(values);

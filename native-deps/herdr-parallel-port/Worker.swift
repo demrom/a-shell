@@ -16,7 +16,7 @@ final class PaneExtension: AppExtension {
 
 struct PaneConfiguration: AppExtensionConfiguration {
     func accept(connection: NSXPCConnection) -> Bool {
-        connection.exportedInterface = NSXPCInterface(with: HerdrPaneWire.self)
+        connection.exportedInterface = herdr_pane_wire_interface()
         TermWorker.connect(connection)
         guard let service = herdr_worker_service() else { return false }
         connection.exportedObject = service

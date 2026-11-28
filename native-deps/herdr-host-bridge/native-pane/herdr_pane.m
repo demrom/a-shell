@@ -50,6 +50,8 @@ typedef struct {
     char *command, *cwd, *previous_cwd;
     char **env, **argv;
     registered_root_fn registered_root;
+    herdr_process_descriptor *inherited;
+    size_t inherited_count;
     unsigned cols, rows;
     struct pane_input_relay *input_relay;
 } pane_job;
@@ -57,6 +59,29 @@ typedef struct {
 // One pane owns this process. Dash's optional evaluation hook borrows a fresh
 // stdin pipe, while the relay keeps the editor pipe and socket alive.
 static _Atomic(pane_job *) foreground_pane;
+static pthread_mutex_t descriptor_owner_lock = PTHREAD_MUTEX_INITIALIZER;
+static pane_job *descriptor_owner;
+
+#ifndef ASHELL_HOST_PANE
+int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size_t capacity, size_t *count) {
+    if (!count || (!output && capacity)) return EINVAL;
+    *count = 0;
+    pthread_mutex_lock(&descriptor_owner_lock);
+    pane_job *job = descriptor_owner;
+    int error = 0;
+    if (!job || ios_getContext() != job->key) error = ESRCH;
+    else {
+        *count = job->inherited_count;
+        if (capacity < *count) error = ERANGE;
+        else if (*count) {
+            memcpy(output, job->inherited, *count * sizeof(*output));
+            job->inherited_count = 0;
+        }
+    }
+    pthread_mutex_unlock(&descriptor_owner_lock);
+    return error;
+}
+#endif
 // Dash publishes the synthetic child PID before dispatch and restores its
 // parent's PID after waiting. lastThreadId instead names the first descendant,
 // which can be a shell blocked in ios_waitpid rather than the running command.
@@ -492,6 +517,8 @@ static void drop_reference(pane_job *job) {
     }
     free(job->command);
     if (job->directory_fd >= 0) close(job->directory_fd);
+    for (size_t i = 0; i < job->inherited_count; i++) close(job->inherited[i].fd);
+    free(job->inherited);
     free(job->cwd);
     free(job->previous_cwd);
     pthread_cond_destroy(&job->ready);
@@ -562,6 +589,9 @@ static void *run_pane(void *cookie) {
             pthread_mutex_unlock(&job->mutex);
         }
         if (!error && job->registered_root) {
+            pthread_mutex_lock(&descriptor_owner_lock);
+            descriptor_owner = job;
+            pthread_mutex_unlock(&descriptor_owner_lock);
             atomic_store(&foreground_pane, job);
             error = job->registered_root(&pid, job->command, job->argv, job->env);
             if (!error) {
@@ -573,6 +603,9 @@ static void *run_pane(void *cookie) {
             }
             ashell_wait_owned_streams(job->registration);
             atomic_store(&foreground_pane, NULL);
+            pthread_mutex_lock(&descriptor_owner_lock);
+            descriptor_owner = NULL;
+            pthread_mutex_unlock(&descriptor_owner_lock);
         }
         if (!error && !job->registered_root) {
             pid = ios_fork();
@@ -610,6 +643,8 @@ static void *run_pane(void *cookie) {
             job->status = ios_getCommandStatus();
             ios_releaseThreadId(pid);
         }
+        for (size_t i = 0; i < job->inherited_count; i++) close(job->inherited[i].fd);
+        job->inherited_count = 0;
         pthread_mutex_lock(&job->mutex);
         int stream_error = close_streams(job);
         if (!error) error = stream_error;
@@ -664,11 +699,14 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols,
 
 static int create_pane(const char *command, const char *cwd, unsigned cols, unsigned rows,
                        const char *const *envp, herdr_pane_options *options, pane_admission admission,
-                       const char *const *argv, int cwd_fd, int *fd_out, void **job_out) {
+                       const char *const *argv, int cwd_fd, const herdr_process_descriptor *descriptors,
+                       size_t descriptor_count, int *fd_out, void **job_out) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
     options->stderr_fd = -1;
+    if (descriptor_count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
+    if (descriptor_count && (!argv || !descriptors)) return EINVAL;
     int peer_err = -1, err_child = -1;
     if (!fd_out || !job_out || !command || !*command || !cwd || cwd[0] != '/' ||
         !cols || cols > 9999 || !rows || rows > 9999) return EINVAL;
@@ -739,6 +777,13 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
                 job->argv[i] = strdup(argv[i]);
                 if (!job->argv[i]) goto failed;
             }
+        }
+        if (descriptor_count) {
+            job->inherited = calloc(descriptor_count, sizeof(*job->inherited));
+            if (!job->inherited) goto failed;
+            error = herdr_copy_process_descriptors(descriptors, descriptor_count, job->inherited);
+            if (error) goto failed;
+            job->inherited_count = descriptor_count;
         }
         int fds[2];
         int wants_pty = 0;
@@ -843,21 +888,22 @@ failed:
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
                         const char *const *envp, herdr_pane_options *options,
                         int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, -1, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, -1, NULL, 0, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows,
                               const char *const *envp, herdr_pane_options *options,
                               int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, -1, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, -1, NULL, 0, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare_registered(const char *image, const char *const *argv, const char *cwd,
                                         int directory_fd, const char *const *envp,
+                                        const herdr_process_descriptor *descriptors, size_t count,
                                         int *output, int *error_output, void **job) {
     if (!argv || directory_fd < 0 || !error_output) return EINVAL;
     herdr_pane_options options = { .size = sizeof(options), .separate_stderr = 1 };
-    int error = create_pane(image, cwd, 80, 24, envp, &options, PANE_PARKED, argv, directory_fd, output, job);
+    int error = create_pane(image, cwd, 80, 24, envp, &options, PANE_PARKED, argv, directory_fd, descriptors, count, output, job);
     *error_output = options.stderr_fd;
     return error;
 }

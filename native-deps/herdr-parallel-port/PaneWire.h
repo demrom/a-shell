@@ -5,37 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// These are borrowed descriptors on input and owned transport duplicates on
-// success. The guest slot and close-on-exec bit are not host descriptor state.
-typedef struct { int fd, slot, flags; } herdr_process_descriptor;
-
-enum { HERDR_PROCESS_DESCRIPTOR_LIMIT = 256 };
-
-static inline int herdr_copy_process_descriptors(const herdr_process_descriptor *source, size_t count,
-                                                  herdr_process_descriptor *destination) {
-    if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
-    for (size_t i = 0; i < count; ++i) {
-        if (source[i].slot < 0 || (i && source[i - 1].slot >= source[i].slot) ||
-            (source[i].flags & ~FD_CLOEXEC)) return EINVAL;
-        // Check all sources first. A duplicate must not accidentally turn a
-        // closed source number in a later entry into a different open file.
-        if (fcntl(source[i].fd, F_GETFD) == -1) return errno;
-    }
-    int copies[HERDR_PROCESS_DESCRIPTOR_LIMIT];
-    for (size_t i = 0; i < count; ++i) {
-        copies[i] = fcntl(source[i].fd, F_DUPFD_CLOEXEC, 0);
-        if (copies[i] == -1) {
-            int error = errno;
-            while (i) close(copies[--i]);
-            return error;
-        }
-    }
-    for (size_t i = 0; i < count; ++i) {
-        destination[i] = source[i];
-        destination[i].fd = copies[i];
-    }
-    return 0;
-}
+#include "../herdr-host-bridge/native-pane/herdr_pane.h"
 
 static inline int herdr_copy_pane_channels(NSFileHandle *output, NSFileHandle *errors,
                                            BOOL separate, int *fd, int *err_fd) {
@@ -73,12 +43,33 @@ static inline int herdr_directory_identity(NSFileHandle *directory, struct stat 
     return S_ISDIR(identity->st_mode) ? 0 : ENOTDIR;
 }
 
+// Only metadata crosses as bytes. The actual capabilities must be decoded as
+// NSFileHandle and are borrowed by this validator until the worker duplicates them.
+static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *handles, NSData *slots,
+                                                   herdr_process_descriptor *descriptors) {
+    if (!handles || !slots) return EINVAL;
+    if (handles.count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
+    if (slots.length != handles.count * sizeof(herdr_process_slot)) return EINVAL;
+    int previous = -1;
+    for (NSUInteger i = 0; i < handles.count; i++) {
+        herdr_process_slot entry;
+        [slots getBytes:&entry range:NSMakeRange(i * sizeof(entry), sizeof(entry))];
+        if (entry.slot <= previous || (entry.flags & ~FD_CLOEXEC)) return EINVAL;
+        NSFileHandle *handle = handles[i];
+        if (![handle isKindOfClass:NSFileHandle.class]) return EPROTO;
+        if (fcntl(handle.fileDescriptor, F_GETFD) < 0) return errno;
+        if (descriptors) descriptors[i] = (herdr_process_descriptor){handle.fileDescriptor, entry.slot, entry.flags};
+        previous = entry.slot;
+    }
+    return 0;
+}
+
 // One connection owns one real process and one existing native pane handle.
 @protocol HerdrPaneWire
 // The reply transfers the pane streams but does not start guest code. A commit
 // is scoped to this connection and request; invalidation releases the pane.
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Tracked dispatch requires the broker to record permission before guest code.
@@ -105,7 +96,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 // Only the host may bind a replacement connection to an existing scope. It
 // retains the receipt until releaseChild or destruction of the scope.
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
-- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
+- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Only the worker connection associated with the parked pane may claim.
 - (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply;
@@ -125,5 +116,21 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)interruptChild:(NSString *)token reply:(void (^)(int))reply;
 - (void)releaseChild:(NSString *)token;
 @end
+
+static inline NSXPCInterface * _Nonnull herdr_pane_wire_interface(void) {
+    NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
+    [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
+               forSelector:@selector(prepareRegisteredPaneV1:image:argv:cwd:directory:env:handles:slots:reply:)
+             argumentIndex:6 ofReply:NO];
+    return interface;
+}
+
+static inline NSXPCInterface * _Nonnull herdr_spawn_broker_wire_interface(void) {
+    NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+    [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
+               forSelector:@selector(prepareRegisteredChildV1:image:argv:cwd:env:handles:slots:reply:)
+             argumentIndex:5 ofReply:NO];
+    return interface;
+}
 
 NSObject<HerdrSpawnBrokerWire> * _Nonnull herdr_spawn_broker(void (^ _Nonnull terminal)(NSData * _Nonnull, void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull)));

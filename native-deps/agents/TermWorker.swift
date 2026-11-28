@@ -13,7 +13,7 @@ enum TermWorker {
         lock.lock()
         connection = value
         lock.unlock()
-        value.remoteObjectInterface = NSXPCInterface(with: HerdrSpawnBrokerWire.self)
+        value.remoteObjectInterface = herdr_spawn_broker_wire_interface()
     }
 
     static func perform(_ request: TermRequest, reply: @escaping (TermResponse) -> Void) {

@@ -94,7 +94,7 @@ final class HerdrWorkerPool {
                         throw CancellationError()
                     }
                     let connection = try process.makeXPCConnection()
-                    connection.exportedInterface = NSXPCInterface(with: HerdrSpawnBrokerWire.self)
+                    connection.exportedInterface = herdr_spawn_broker_wire_interface()
                     connection.exportedObject = herdr_spawn_broker { request, reply in
                         TermControlService.shared.terminal(request, reply: reply)
                     }
