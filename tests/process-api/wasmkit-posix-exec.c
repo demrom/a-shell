@@ -29,6 +29,13 @@ int main(void) {
     if (rename("relative-dir/link", "relative-dir/moved") || unlink("relative-dir/moved") ||
         rmdir("relative-dir")) return 128;
     if (mkdir("../must-not-touch-host", 0700) != -1 || errno != EPERM) return 129;
+    struct stat meta;
+    if (stat("metadata-only", &meta) || !S_ISREG(meta.st_mode) || meta.st_size != 1) return 130;
+    if (symlink("input", "confined-link") || stat("confined-link", &meta) || !S_ISREG(meta.st_mode) ||
+        unlink("confined-link")) return 131;
+    if (symlink("/not-in-guest-directory", "escape-link") || lstat("escape-link", &meta) ||
+        !S_ISLNK(meta.st_mode)) return 132;
+    if (stat("escape-link", &meta) != -1 || errno != EPERM || unlink("escape-link")) return 133;
 #else
     if (chdir_at(3, ".", 1)) return 123;
 #endif
