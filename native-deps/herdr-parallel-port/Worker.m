@@ -162,7 +162,7 @@ static NSArray<NSString *> *registered_vector(const char *const *values, BOOL en
 }
 
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
-    const char *image, const char *const *argv, int cwd, const char *const *envp,
+    const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, int *error) {
     if (!error) return nil;
     *error = EINVAL;
@@ -181,6 +181,13 @@ HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^
     struct stat attributes;
     if (fstat(cwd, &attributes)) { *error = errno; return nil; }
     if (!S_ISDIR(attributes.st_mode)) { *error = ENOTDIR; return nil; }
+    NSFileHandle *openedImage = nil;
+    if (executable != -1) {
+        if ((*error = herdr_check_process_executable(executable))) return nil;
+        int copy = fcntl(executable, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) { *error = errno; return nil; }
+        openedImage = [[NSFileHandle alloc] initWithFileDescriptor:copy closeOnDealloc:YES];
+    }
     if (size && (*error = herdr_validate_directory_metadata(descriptors, count, metadata, size, true, NULL, NULL))) return nil;
     herdr_process_descriptor copies[HERDR_PROCESS_DESCRIPTOR_LIMIT];
     *error = herdr_copy_process_descriptors(descriptors, count, copies);
@@ -201,7 +208,7 @@ HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^
     child.request = NSUUID.UUID;
     __block int result = EPIPE;
     [proxy() prepareRegisteredChildV1:child.request image:name argv:arguments cwd:directory env:environment handles:handles
-                                slots:slots reply:^(int code, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                                slots:slots executable:openedImage reply:^(int code, NSFileHandle *stream, NSFileHandle *stderrStream) {
         result = code;
         child.output = stream;
         child.errors = stderrStream;
@@ -213,7 +220,7 @@ HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^
 }
 
 __attribute__((used, visibility("default")))
-int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, const char *const *envp,
+int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
     if (!out) return EINVAL;
     *out = NULL;
@@ -225,7 +232,7 @@ int herdr_worker_prepare_registered_child(const char *image, const char *const *
         int error;
         HerdrRegisteredChild *child = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> {
             return attachment ? [attachment proxy] : fallback;
-        }, image, argv, cwd, envp, descriptors, count, metadata, size, &error);
+        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, &error);
         if (child) *out = (__bridge_retained void *)child;
         return error;
     }
@@ -370,13 +377,14 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         }];
     }
 }
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     int error = request && cwd && image.length && logicalPID > 0 ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
     struct stat inherited;
     if (!error) error = herdr_directory_identity(handle, &inherited);
+    if (!error && executable) error = herdr_check_process_executable(executable.fileDescriptor);
     herdr_process_descriptor descriptors[HERDR_PROCESS_DESCRIPTOR_LIMIT];
     if (!error) error = herdr_decode_process_descriptors(handles, slots, descriptors);
     if (error) { reply(error, nil, nil, getpid()); return; }
@@ -411,7 +419,8 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         NSUInteger metadataSize = slots.length - baseSize;
         const void *metadata = metadataSize ? (const uint8_t *)slots.bytes + baseSize : NULL;
         error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
-            handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize, &fd, &errfd, &_pane);
+            handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize,
+            executable ? executable.fileDescriptor : -1, &fd, &errfd, &_pane);
     }
     free(args);
     free(values);

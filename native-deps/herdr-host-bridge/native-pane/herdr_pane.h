@@ -121,7 +121,7 @@ int herdr_worker_pane_prepare_registered(const char *image, pid_t logical_pid, c
 int herdr_worker_pane_prepare_registered_with_capabilities(const char *image, pid_t logical_pid, const char *const *argv,
                                         const char *cwd, int directory_fd, const char *const *envp,
                                         const herdr_process_descriptor *descriptors, size_t count,
-                                        const void *directory_metadata, size_t metadata_size,
+                                        const void *directory_metadata, size_t metadata_size, int executable_fd,
                                         int *output, int *error_output, void **job);
 // The running typed image transfers its initial FD table to its runtime once.
 // Descriptors are owned by the consumer on success; ERANGE reports capacity
@@ -138,12 +138,15 @@ pid_t herdr_worker_logical_pid(void);
 // Duplicate the typed root's admitted cwd, not the executor's ambient cwd.
 // The caller owns the CLOEXEC result; ESRCH means no active typed root.
 int herdr_worker_duplicate_process_cwd(int *directory);
+// Take the optional executable once. The caller owns the CLOEXEC fd on
+// success; use positioned reads, since the open description may be shared.
+int herdr_worker_take_process_executable(int *executable);
 // Worker-side typed client. Inputs are borrowed; *job is owned after prepare.
 // Commit returns a logical PID only on success. EINPROGRESS permits retry on
 // the same job; never replay a potentially admitted launch as a new request.
 // Reap returns 1 with packed status, 0 when running, or negative errno.
 // Serialize calls on each job. Release abandons a still-owned child.
-int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, const char *const *envp,
+int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **job);
 int herdr_worker_commit_registered_child(void *job, pid_t *pid);
 int herdr_worker_reap_registered_child(void *job, int *status);
