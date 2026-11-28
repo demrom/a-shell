@@ -5,6 +5,10 @@
 
 struct text { const char *bytes; uint32_t length; };
 #define TEXT(value) {value, sizeof(value) - 1}
+#define PROCESS_CWD INT32_MAX
+
+__attribute__((import_module("ashell_v1"), import_name("process_chdir_at")))
+extern int chdir_at(uint32_t dir, const char *path, uint32_t length);
 
 __attribute__((import_module("ashell_v1"), import_name("process_exec_at")))
 extern int exec_at(uint32_t dir, const char *path, uint32_t length,
@@ -23,6 +27,11 @@ int main(void) {
     if (exec_at(3, "no-entry", 8, args, 3, vars, 3) != -__WASI_ERRNO_NOEXEC) return 100;
     if (exec_at(3, "no-exec-mode", 12, args, 3, vars, 3) != -__WASI_ERRNO_ACCES) return 101;
     if (write(51, "E", 1) != 1) return 93; // Failed exec must not close CLOEXEC slots in the old image.
-    (void)exec_at(3, "replacement", 11, args, 3, vars, 3);
+    if (chdir_at(3, ".", 1) != 0) return 103;
+    if (chdir_at(PROCESS_CWD, "absent", 6) != -__WASI_ERRNO_NOENT) return 104;
+    if (chdir_at(PROCESS_CWD, "..", 2) != -__WASI_ERRNO_PERM) return 105;
+    if (chdir_at(PROCESS_CWD, "", 0) != -__WASI_ERRNO_NOENT) return 106;
+    if (flags(3, 1)) return 107;
+    (void)exec_at(PROCESS_CWD, "replacement", 11, args, 3, vars, 3);
     return 94; // Successful replacement must never return here.
 }
