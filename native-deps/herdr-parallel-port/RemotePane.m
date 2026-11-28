@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 extern void herdr_extension_connect(void (^)(NSXPCConnection *, NSError *));
@@ -30,6 +31,9 @@ static void log_host_library(const char *phase) {
 @property(nonatomic, strong) NSUUID *request;
 @property(nonatomic, strong) NSFileHandle *output;
 @property(nonatomic, strong) NSFileHandle *errorOutput;
+@property(nonatomic, strong) NSFileHandle *completionReader;
+@property(nonatomic, strong) NSFileHandle *completionWriter;
+@property(nonatomic, strong) NSData *completion;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
@@ -369,6 +373,13 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         if (!mkdtemp(probe)) { int code = errno; if (thread_stderr) fprintf(thread_stderr, "herdr worker probe %s: %s\n", probe, strerror(code)); free(probe); return code; }
         pane.probeDirectory = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:probe length:strlen(probe)];
         free(probe);
+        if (claim) {
+            int pair[2];
+            if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return errno;
+            pane.completionReader = [[NSFileHandle alloc] initWithFileDescriptor:pair[0] closeOnDealloc:YES];
+            pane.completionWriter = [[NSFileHandle alloc] initWithFileDescriptor:pair[1] closeOnDealloc:YES];
+            if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) || fcntl(pair[1], F_SETFD, FD_CLOEXEC)) return errno;
+        }
         NSTimeInterval started = NSProcessInfo.processInfo.systemUptime;
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         __block int error = 0;
@@ -441,8 +452,10 @@ static int remote_pane_commit(RemotePane *pane, BOOL tracked, BOOL *acknowledged
     __block int result = EPIPE;
     __block BOOL replied = NO;
     void (^reply)(int) = ^(int error) { result = error; replied = YES; };
-    if (tracked) [pane.proxy commitTrackedPaneV1:pane.request reply:reply];
-    else [pane.proxy commitPaneV1:pane.request reply:reply];
+    if (tracked) {
+        [pane.proxy commitTrackedPaneV1:pane.request completion:pane.completionWriter reply:reply];
+        pane.completionWriter = nil;
+    } else [pane.proxy commitPaneV1:pane.request reply:reply];
     *acknowledged = replied;
     return result;
 }
@@ -453,10 +466,35 @@ int herdr_pane_poll(void *job, int *status_out) {
 int herdr_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available) {
     return remote_pane_poll_usage(job, status_out, usage_out, usage_available, YES);
 }
+static int remote_pane_completion(RemotePane *pane, int *status, struct rusage *usage, int *available) {
+    if (!pane.completionReader) return 0;
+    herdr_pane_completion record;
+    @synchronized (pane) {
+        if (!pane.completion) {
+            // One extra byte detects an invalid oversized frame without relying
+            // on current sender structures being the same in a future build.
+            unsigned char bytes[sizeof(record) + 1];
+            ssize_t count = recv(pane.completionReader.fileDescriptor, bytes, sizeof(bytes), MSG_DONTWAIT);
+            if (count < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -errno;
+            if (count != sizeof(record)) return -EPROTO;
+            pane.completion = [NSData dataWithBytes:bytes length:sizeof(record)];
+        }
+        memcpy(&record, pane.completion.bytes, sizeof(record));
+    }
+    if (record.result == 1) {
+        *status = record.status;
+        if (record.usage_available && usage) *usage = record.usage;
+        if (available) *available = record.usage_available;
+    }
+    return record.result == 1 || record.result < 0 ? record.result : -EPROTO;
+}
 static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available, BOOL waitForHangup) {
     if (usage_available) *usage_available = 0;
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane || !status_out) return -EINVAL;
+    // Recover the exact terminal record even after the control plane is gone.
+    int completion = remote_pane_completion(pane, status_out, usage_out, usage_available);
+    if (completion) return completion;
     if (pane.cancelled) { *status_out = 137; return 1; }
     if (pane.interrupted) return -EPIPE;
     // The worker closes its socket streams before publishing completion. A
