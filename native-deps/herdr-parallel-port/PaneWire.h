@@ -131,6 +131,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 @interface HerdrRegisteredChild : NSObject
 - (int)commit:(pid_t *)pid;
 - (int)reap:(int *)status;
+- (int)peek;
 @end
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,

@@ -163,9 +163,10 @@ int herdr_worker_duplicate_process_cwd(int *directory) {
 }
 
 __attribute__((used, visibility("default")))
-int herdr_worker_take_process_executable(int *executable) {
+int herdr_worker_take_process_executable(int *executable, const char *const **envp) {
     if (!executable) return EINVAL;
     *executable = -1;
+    if (envp) *envp = NULL;
     pthread_mutex_lock(&descriptor_owner_lock);
     pane_job *job = current_typed_image();
     int error = ESRCH;
@@ -174,6 +175,7 @@ int herdr_worker_take_process_executable(int *executable) {
         else {
             *executable = job->executable_fd;
             job->executable_fd = -1;
+            if (envp) *envp = (const char *const *)job->env;
             error = 0;
         }
     }

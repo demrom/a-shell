@@ -140,7 +140,8 @@ pid_t herdr_worker_logical_pid(void);
 int herdr_worker_duplicate_process_cwd(int *directory);
 // Take the optional executable once. The caller owns the CLOEXEC fd on
 // success; use positioned reads, since the open description may be shared.
-int herdr_worker_take_process_executable(int *executable);
+// If requested, envp borrows the exact input vector until this image exits.
+int herdr_worker_take_process_executable(int *executable, const char *const **envp);
 // Worker-side typed client. Inputs are borrowed; *job is owned after prepare.
 // Commit returns a logical PID only on success. EINPROGRESS permits retry on
 // the same job; never replay a potentially admitted launch as a new request.
@@ -150,6 +151,7 @@ int herdr_worker_prepare_registered_child(const char *image, const char *const *
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **job);
 int herdr_worker_commit_registered_child(void *job, pid_t *pid);
 int herdr_worker_reap_registered_child(void *job, int *status);
+int herdr_worker_peek_registered_child(void *job);
 void herdr_worker_release_registered_child(void *job);
 // Stage a replacement in the same lease. A zero return tells ios_system to
 // relinquish the old command thread. Failed preflight has no guest effects.
