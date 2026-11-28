@@ -2,10 +2,12 @@
 # Run in a fresh a-Shell mini working directory with the fixture modules.
 set -eu
 
-case ${1-bootstrap} in
+mode=${1-bootstrap}
+case $mode in
     bootstrap) fixtures=spawn:spawn-wait:0 ;;
     overlay) fixtures='spawn-c:posix-spawn:0 system:system:0 execvp:execvp:7 spawn-attributes:spawn-attributes:0' ;;
-    *) printf 'Usage: %s [bootstrap|overlay]\n' "$0" >&2; exit 2 ;;
+    fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork]\n' "$0" >&2; exit 2 ;;
 esac
 
 run() {
@@ -36,8 +38,13 @@ for engine in wasm wasmkit; do
         module=${fixture#*:}
         expected=${module#*:}
         run "$engine-$name" "$engine" "${module%:*}"
+        reference='expected-worker'
+        if [ "$mode" = fork ]; then
+            reference='expected-fork'
+            printf 'process-%s-ok\n' "$name" > "$reference"
+        fi
         if ! grep -qx "$expected" "$engine-$name.status" ||
-           ! diff expected-worker "$engine-$name.out" ||
+           ! diff "$reference" "$engine-$name.out" ||
            [ -s "$engine-$name.err" ]; then
             printf '%s: %s failed\n' "$engine" "$name" >&2
             failed=1
