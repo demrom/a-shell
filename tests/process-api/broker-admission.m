@@ -10,6 +10,7 @@
 // Foundation supplies both XPC connections. Only process allocation and
 // retirement (ExtensionFoundation in the app) are substituted on macOS.
 static NSXPCListenerEndpoint *workerEndpoint;
+static NSXPCListenerEndpoint *leasedEndpoint;
 static NSXPCConnection *workerConnection;
 static atomic_uint workerDisconnects;
 static atomic_uint workerObservations;
@@ -55,12 +56,13 @@ static NSXPCListener *listen(EndpointDelegate *delegate, id service, Protocol *w
     return listener;
 }
 
-static NSXPCConnection *connect_broker(NSXPCListener *listener) {
-    NSXPCConnection *connection = [[NSXPCConnection alloc] initWithListenerEndpoint:listener.endpoint];
+static NSXPCConnection *connect_endpoint(NSXPCListenerEndpoint *endpoint) {
+    NSXPCConnection *connection = [[NSXPCConnection alloc] initWithListenerEndpoint:endpoint];
     connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
     [connection resume];
     return connection;
 }
+static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect_endpoint(listener.endpoint); }
 
 static atomic_int writer = -1;
 __attribute__((used, visibility("default"))) int broker_admission_fixture(int argc, char **argv) {
@@ -101,6 +103,12 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     [self.worker preparePaneV1:request command:command cwd:cwd home:home documents:documents probe:probe env:env cols:cols rows:rows tty:tty separateStderr:separate reply:^(int result, NSFileHandle *output, NSFileHandle *errors, int pid) {
         reply(result, output, errors, self.wrongPeerPID ? pid + 1 : pid);
+    }];
+}
+- (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
+    [self.worker bindBrokerEndpointV1:request endpoint:endpoint reply:^(int error) {
+        if (!error) leasedEndpoint = endpoint;
+        reply(error);
     }];
 }
 - (void)terminate:(void (^)(void))reply {
@@ -157,7 +165,8 @@ int main(int argc, char **argv) {
         bool wrongPeerPID = argc == 3 && strcmp(argv[2], "wrong-peer-pid") == 0;
         bool missingDeathStatus = argc == 3 && strcmp(argv[2], "death-unobserved-status") == 0;
         bool simulateExecutorDeath = missingDeathStatus || (argc == 3 && strcmp(argv[2], "executor-death") == 0);
-        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath);
+        bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease);
         signal(SIGALRM, deadline);
         alarm(12);
         joinMainThread = false;
@@ -166,7 +175,7 @@ int main(int argc, char **argv) {
         NSString *marker = [cwd stringByAppendingPathComponent:@"worker-entered"];
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
-        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath) {
+        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease) {
             DropCommitReply *fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
@@ -235,6 +244,40 @@ int main(int argc, char **argv) {
             _Exit(0);
         }
         assert(code == 0 && output && errors);
+        if (reconnectLease) {
+            assert(leasedEndpoint);
+            NSXPCConnection *attached = connect_endpoint(leasedEndpoint);
+            NSUUID *nestedRequest = NSUUID.UUID;
+            [broker_proxy(attached) prepareChildV1:nestedRequest command:@"broker-admission-fixture" cwd:cwd
+                                         env:@[[NSString stringWithFormat:@"HOME=%@", missingHome]] cols:80 rows:24 tty:NO separateStderr:YES
+                                       reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                code = result; assert(!stream && !stderrStream);
+            }];
+            assert(code > 0 && code != ESRCH && code != EINPROGRESS);
+            int refusal = code;
+            [attached invalidate];
+            NSXPCConnection *replacement = connect_endpoint(leasedEndpoint);
+            [broker_proxy(replacement) childAdmissionV1:nestedRequest reply:^(int result, int state) { code = result; decision = state; }];
+            assert(code == refusal && decision == 0);
+            [initial childAdmissionV1:nestedRequest reply:^(int result, int state) { code = result; }];
+            assert(code == ESRCH);
+            dispatch_semaphore_t detached = dispatch_semaphore_create(0);
+            void (^closed)(void) = ^{ dispatch_semaphore_signal(detached); };
+            replacement.interruptionHandler = closed;
+            replacement.invalidationHandler = closed;
+            [initial releaseChild:request.UUIDString];
+            assert(dispatch_semaphore_wait(detached, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+            NSXPCConnection *stale = connect_endpoint(leasedEndpoint);
+            __block BOOL transportRefused = NO;
+            id<HerdrSpawnBrokerWire> staleProxy = [stale synchronousRemoteObjectProxyWithErrorHandler:^(NSError *error) { transportRefused = YES; }];
+            [staleProxy childAdmissionV1:nestedRequest reply:^(int result, int state) { assert(NO); }];
+            assert(transportRefused);
+            [stale invalidate];
+            assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            const char *line = "process-broker-lease-reconnect-ok\n";
+            assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+            _Exit(0);
+        }
         int fd = -1, err = -1;
         assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
         [initial childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];

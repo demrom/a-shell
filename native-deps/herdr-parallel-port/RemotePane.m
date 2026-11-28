@@ -35,6 +35,7 @@ static void log_host_library(const char *phase) {
 @property(nonatomic, strong) NSFileHandle *completionReader;
 @property(nonatomic, strong) NSFileHandle *completionWriter;
 @property(nonatomic, strong) NSData *completion;
+@property(nonatomic, copy) void (^retireBroker)(void);
 // Zero: not observed. -1: observed without status. Otherwise kernel status + 1.
 @property(atomic) int executorExit;
 @property(atomic) BOOL interrupted;
@@ -44,6 +45,7 @@ static void log_host_library(const char *phase) {
 @end
 @implementation RemotePane
 - (void)dealloc {
+    if (_retireBroker) _retireBroker();
     [_output closeAndReturnError:NULL];
     [_errorOutput closeAndReturnError:NULL];
     // Only remove our empty disposable directory, never a project tree.
@@ -80,19 +82,67 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, i
 - (void)dealloc { if (_job) { if (_host) ashell_host_pane_release(_job); else herdr_pane_release(_job); } }
 @end
 
-@interface SpawnBroker : NSObject <HerdrSpawnBrokerWire>
+@interface SpawnBroker : NSObject <HerdrSpawnBrokerWire, NSXPCListenerDelegate>
 @property(nonatomic, copy) void (^terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *));
 @property(nonatomic, strong) NSMutableDictionary<NSString *, BrokerChild *> *children;
 @property(nonatomic, weak) NSXPCConnection *leaseConnection;
 @property(atomic) pid_t leasePID;
 @property(nonatomic, strong) NSUUID *leaseRequest;
 @property(nonatomic, copy) int (^claimLease)(void);
+@property(nonatomic, strong) NSXPCListener *listener;
+@property(nonatomic, strong) NSMutableSet<NSXPCConnection *> *attachments;
+- (NSXPCListenerEndpoint *)openAttachments;
+- (void)closeAttachments;
 @end
 @implementation SpawnBroker
 - (void)terminal:(NSData *)request reply:(void (^)(NSInteger, NSData *, NSString *))reply { self.terminal(request, reply); }
 - (instancetype)init {
-    if ((self = [super init])) _children = [NSMutableDictionary new];
+    if ((self = [super init])) {
+        _children = [NSMutableDictionary new];
+        _attachments = [NSMutableSet new];
+    }
     return self;
+}
+- (NSXPCListenerEndpoint *)openAttachments {
+    NSXPCListener *listener = NSXPCListener.anonymousListener;
+    listener.delegate = self;
+    @synchronized (self) {
+        if (self.listener || self.leasePID <= 0) return nil;
+        self.listener = listener;
+        [listener resume];
+        return listener.endpoint;
+    }
+}
+- (void)closeAttachments {
+    NSXPCListener *listener;
+    NSArray<NSXPCConnection *> *connections;
+    @synchronized (self) {
+        listener = self.listener;
+        self.listener = nil;
+        connections = self.attachments.allObjects;
+        [self.attachments removeAllObjects];
+    }
+    [listener invalidate];
+    for (NSXPCConnection *connection in connections) [connection invalidate];
+}
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
+    // The endpoint is delivered over the verified primary channel. It is scoped
+    // to this lease and accepts only the same observed executor process.
+    @synchronized (self) {
+        if (listener != self.listener || connection.processIdentifier != self.leasePID) return NO;
+        [self.attachments addObject:connection];
+        connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+        connection.exportedObject = self;
+        __weak SpawnBroker *owner = self;
+        __weak NSXPCConnection *attached = connection;
+        connection.invalidationHandler = ^{
+            SpawnBroker *scope = owner;
+            NSXPCConnection *closed = attached;
+            if (scope && closed) @synchronized (scope) { [scope.attachments removeObject:closed]; }
+        };
+        [connection resume];
+    }
+    return YES;
 }
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply {
     [self spawn:command cwd:cwd env:env cols:cols rows:rows tty:tty separateStderr:separate host:NO reply:reply];
@@ -445,10 +495,20 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         if (!error && lease && pane.connection.processIdentifier != workerPid) error = EPROTO;
         if (!error) {
             void (^onExit)(int) = nil;
-            if (lease) onExit = ^(int status) { weak.executorExit = status < 0 ? -1 : status + 1; };
+            if (lease) onExit = ^(int status) {
+                RemotePane *ended = weak;
+                ended.executorExit = status < 0 ? -1 : status + 1;
+                if (ended.retireBroker) ended.retireBroker();
+            };
             error = herdr_extension_observe(pane.connection, workerPid, onExit);
         }
-        if (!error && lease) lease.leasePID = workerPid;
+        if (!error && lease) {
+            lease.leasePID = workerPid;
+            pane.retireBroker = ^{ [lease closeAttachments]; };
+            NSXPCListenerEndpoint *endpoint = [lease openAttachments];
+            error = EPIPE;
+            if (endpoint) [pane.proxy bindBrokerEndpointV1:pane.request endpoint:endpoint reply:^(int code) { error = code; }];
+        }
         NSLog(@"Herdr extension prepare: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
         if (error) {
             int spawnError = error;
@@ -598,6 +658,7 @@ int herdr_pane_cancel(void *job) {
 void herdr_pane_release(void *job) {
     if (!job) return;
     RemotePane *pane = (__bridge_transfer RemotePane *)job;
+    if (pane.retireBroker) pane.retireBroker();
     [pane.proxy releasePane];
     [pane.proxy terminate:^{}];
     herdr_extension_disconnect(pane.connection);
