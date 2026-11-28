@@ -7,6 +7,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef PROCESS_TEST_KILLPG
+// A missing overlay symbol must be observable on old runtimes, not a link error.
+extern int killpg(pid_t, int) __attribute__((weak));
+#endif
+
 int main(void) {
     int ready[2], hold[2];
     if (pipe(ready) || pipe(hold)) return 89;
@@ -32,7 +37,11 @@ int main(void) {
     int member = count == 1 && marker == 'R' && kill(-child, 0) == 0;
     close(ready[0]);
     const struct timespec delay = {0, 10000000};
+#ifdef PROCESS_TEST_KILLPG
+    int delivered = member && killpg && killpg(child, SIGTERM) == 0;
+#else
     int delivered = member && kill(-child, SIGTERM) == 0;
+#endif
     // Reap using the group selector. If a baseline failed earlier, cancel the
     // fixture's own child by PID, never an unrelated or host process group.
     if (!delivered) kill(child, SIGKILL);
@@ -50,5 +59,9 @@ int main(void) {
         return 93;
     }
     if (waitpid(-child, NULL, WNOHANG) != -1 || errno != ECHILD) return 94;
+#ifdef PROCESS_TEST_KILLPG
+    return puts("process-fork-killpg-ok") < 0;
+#else
     return puts("process-fork-exec-group-ok") < 0;
+#endif
 }
