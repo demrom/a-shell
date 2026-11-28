@@ -903,7 +903,8 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
     private var webAssemblyProcessDirectory: String?
     private var webAssemblyProcessGeneration: UInt64 = 0
     private var webAssemblyProcessDescriptors: [Int32: Int32] = [:]
-    private var webAssemblyNextProcessHandle: Int32 = 3
+    // Wasmer uses 3 and 4 as placeholders for path-only preopens, not as handles.
+    private var webAssemblyNextProcessHandle: Int32 = 1024
     private var webAssemblyDescriptorReply: (@MainActor (String?) -> Void)?
     // ExtensionKit, the native shell and a guest all share the App's kernel FD table.
     private static let webAssemblyProcessDescriptorLimit = 64
@@ -6535,9 +6536,9 @@ extension SceneDelegate: WKUIDelegate {
                 return nil
             }
         }
-        return fd
+        return webAssemblyProcessDescriptors[fd]
     }
-    
+
     private struct WebAssemblyProcessRequest: Decodable {
         let op: String
         let generation: String
@@ -6590,7 +6591,8 @@ extension SceneDelegate: WKUIDelegate {
         webAssemblyProcessDirectory = nil
         for fd in webAssemblyProcessDescriptors.values { _ = close(fd) }
         webAssemblyProcessDescriptors.removeAll()
-        webAssemblyNextProcessHandle = 3
+        // Do not recycle handles after an interrupted command. An old queued
+        // legacy message must not resolve to a new open description.
         let reply = webAssemblyDescriptorReply
         webAssemblyDescriptorReply = nil
         let children = webAssemblyChildren
@@ -6619,6 +6621,24 @@ extension SceneDelegate: WKUIDelegate {
         webAssemblyNextProcessHandle += 1
         webAssemblyProcessDescriptors[handle] = fd
         return handle
+    }
+
+    private func webAssemblyOpenFile(_ path: String, rights: Int32) -> Int32 {
+        guard webAssemblyProcessDirectory != nil else { return -EINTR }
+        guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
+              webAssemblyNextProcessHandle < Int32.max else { return -EMFILE }
+        let flags = rights | O_CLOEXEC
+        let fd = flags & O_CREAT != 0 ? open(path, flags, 0o644) : open(path, flags)
+        return fd < 0 ? -errno : allocateWebAssemblyProcessHandle(fd)
+    }
+
+    private func webAssemblyCloseFile(_ input: String) -> Int32 {
+        guard let handle = Int32(input) else { return -EBADF }
+        if (0...2).contains(handle) {
+            return fileDescriptor(input: input) == nil ? -EBADF : 0 // Borrowed stdio.
+        }
+        guard let fd = webAssemblyProcessDescriptors.removeValue(forKey: handle) else { return -EBADF }
+        return close(fd) == 0 ? 0 : -errno
     }
 
     private func webAssemblyDescriptorIO(_ request: WebAssemblyProcessRequest, reply: @escaping @MainActor (String?) -> Void) {
@@ -6868,6 +6888,11 @@ extension SceneDelegate: WKUIDelegate {
         // NSLog("thread_stdout_copy: \(thread_stdout_copy)")
         let title = arguments[0]
         if (title == "libc") {
+            guard webView === self.webView, frame.isMainFrame, frame.request.url == LocalServerPorts.wasmURL,
+                  webAssemblyProcessDirectory != nil, arguments.count >= 2 else {
+                completionHandler("\(-EINTR)")
+                return
+            }
             if (arguments[1] != "read") && (arguments[1] != "write") {
                 NSLog("prompt: \(prompt.replacingOccurrences(of: "\n", with: " "))")
             }
@@ -6877,7 +6902,6 @@ extension SceneDelegate: WKUIDelegate {
             if (arguments[1] == "open") {
                 // NSLog("opening file: \(arguments[2])")
                 let rights = Int32(arguments[3]) ?? 577;
-                var returnValue:Int32 = 0
                 var fileName = arguments[2]
                 // sometimes, wasm removes the leading "/":
                 if (!FileManager().fileExists(atPath: fileName)) {
@@ -6889,38 +6913,10 @@ extension SceneDelegate: WKUIDelegate {
                         fileName = "/" + arguments[2]
                     }
                 }
-                if (rights & O_CREAT != 0) {
-                    returnValue = open(fileName, rights, 0o644)
-                } else {
-                    returnValue = open(fileName, rights)
-                }
-                if (returnValue == -1) {
-                    completionHandler("\(-errno)")
-                    errno = 0
-                } else {
-                    completionHandler("\(returnValue)")
-                }
+                completionHandler("\(webAssemblyOpenFile(fileName, rights: rights))")
                 return
             } else if (arguments[1] == "close") {
-                var returnValue:Int32 = -1
-                if let fd = fileDescriptor(input: arguments[2]) {
-                    if (((thread_stdin_copy != nil) && (fd == fileno(thread_stdin_copy))) ||
-                        ((thread_stdout_copy != nil) && (fd == fileno(thread_stdout_copy))) ||
-                        ((thread_stderr_copy != nil) && (fd == fileno(thread_stderr_copy)))) {
-                        // don't close stdin/stdout/stderr
-                        returnValue = 0
-                    } else {
-                        returnValue = close(fd)
-                    }
-                    if (returnValue == -1) {
-                        completionHandler("\(-errno)")
-                        errno = 0
-                    } else {
-                        completionHandler("\(returnValue)")
-                    }
-                    return
-                }
-                completionHandler("\(-EBADF)") // invalid file descriptor
+                completionHandler("\(webAssemblyCloseFile(arguments[2]))")
                 return
             } else if (arguments[1] == "write") {
                 var returnValue = Int(-EBADF); // Number of bytes written
@@ -7287,7 +7283,7 @@ extension SceneDelegate: WKUIDelegate {
                 completionHandler("\(result)") // true or false
                 return
             } else if (arguments[1] == "fchdir") {
-                if let fd = Int32(arguments[2]) {
+                if let fd = fileDescriptor(input: arguments[2]) {
                     let result = fchdir(fd)
                     if (result != 0) {
                         completionHandler("\(-errno)")
@@ -7364,10 +7360,16 @@ extension SceneDelegate: WKUIDelegate {
                 }
                 return
             } else if (arguments[1] == "utimensat") {
-                var fd: Int32 = Int32(arguments[2]) ?? AT_FDCWD
-                // Several definitions of AT_FDCWD, but they're all negative
-                if (fd < 0) {
+                let input = Int32(arguments[2]) ?? AT_FDCWD
+                let fd: Int32
+                // Several definitions of AT_FDCWD, but they're all negative.
+                if input < 0 {
                     fd = AT_FDCWD
+                } else if let owned = fileDescriptor(input: arguments[2]) {
+                    fd = owned
+                } else {
+                    completionHandler("\(-EBADF)")
+                    return
                 }
                 var flag: Int32 = Int32(arguments[3]) ?? 0 // path flags
                 if ((flag & 0x1) != 0) {

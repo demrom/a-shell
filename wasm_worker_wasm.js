@@ -5,6 +5,7 @@ Tarp.require({expose: true});
 // Have a global variable:
 var global = self;
 var sharedArray;
+let commandGeneration;
 const decoder = new TextDecoder();
 // and a Buffer variable
 var Buffer = require('buffer').Buffer;
@@ -99,7 +100,7 @@ function prompt(string) {
 	// Send a request to the outside:
 	sharedArray[0] = 0;
 	Atomics.store(sharedArray, 0, 0);
-	postMessage(["prompt", string]);
+	postMessage(["prompt", string, commandGeneration]);
 	// Freeze ourselves until the response is ready:
 	Atomics.wait(sharedArray, 0, 0, 500);
 	result = '';
@@ -581,6 +582,7 @@ function runProcessModule(module, args, cwd, tty, env, generation) {
 // stdinBuffer: standard input
 // cwd: current working directory
 function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation) {
+	commandGeneration = generation;
 	// Input: base64 encoded binary wasm file
 	if (typeof window !== 'undefined') {
 		if (!('WebAssembly' in window)) {
@@ -618,7 +620,7 @@ function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation)
 			errorCode = 1; 
 		}
 	}
-	postMessage(["commandTerminated", errorCode, errorMessage]);
+	postMessage(["commandTerminated", errorCode, errorMessage, generation]);
 }
 
 onmessage = (e) => {
