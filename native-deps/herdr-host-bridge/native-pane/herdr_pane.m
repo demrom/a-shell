@@ -30,7 +30,19 @@ extern int ios_fchdir(int);
 typedef enum { PANE_IMMEDIATE, PANE_PARKED, PANE_COMMITTED, PANE_ABORTED } pane_admission;
 
 typedef int (*registered_root_fn)(pid_t *, const char *, char *const *, char *const *);
-typedef struct { pid_t pid; void *ticket; void (*decide)(void *, int); } prepared_exec;
+typedef struct {
+    pid_t pid;
+    void *ticket;
+    void (*decide)(void *, int);
+    herdr_process_descriptor *descriptors;
+    size_t count;
+    int has_live_table;
+} prepared_exec;
+
+static void close_process_descriptors(herdr_process_descriptor *descriptors, size_t count) {
+    for (size_t i = 0; i < count; i++) close(descriptors[i].fd);
+    free(descriptors);
+}
 
 static void free_launch_vector(char **vector) {
     if (vector) for (size_t i = 0; vector[i]; i++) free(vector[i]);
@@ -90,8 +102,8 @@ int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size
     else {
         *count = job->inherited_count;
         if (capacity < *count) error = ERANGE;
-        else if (*count) {
-            memcpy(output, job->inherited, *count * sizeof(*output));
+        else {
+            if (*count) memcpy(output, job->inherited, *count * sizeof(*output));
             job->inherited_count = 0;
             job->inherited_taken = 1;
         }
@@ -110,8 +122,10 @@ pid_t herdr_worker_logical_pid(void) {
     return pid;
 }
 
-__attribute__((used, visibility("default")))
-int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]) {
+static int prepare_worker_exec(const char *image, char *const argv[], char *const envp[],
+                               const herdr_process_descriptor *descriptors, size_t count, int has_live_table) {
+    if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
+    if (count && (!descriptors || descriptors[0].slot < 3)) return EINVAL;
     int (*prepare)(pid_t *, void **, const char *, char *const [], char *const []) =
         dlsym(RTLD_DEFAULT, "ios_prepare_registered_worker_exec");
     void (*decide)(void *, int) = dlsym(RTLD_DEFAULT, "ios_decide_registered_worker_exec");
@@ -121,18 +135,35 @@ int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const
     int error = 0;
     if (!job) error = ESRCH;
     else if (job->exec_preparing || job->replacement.ticket) error = EBUSY;
-    // A runtime that adopted descriptors must supply its current FD table.
-    else if (job->inherited_taken) error = ENOTSUP;
+    // Only the owner of the current table may replace it with a live snapshot.
+    else if (job->inherited_taken != has_live_table) error = ENOTSUP;
     else job->exec_preparing = 1;
     pthread_mutex_unlock(&descriptor_owner_lock);
     if (error) return error;
-    prepared_exec next = { .decide = decide };
-    error = prepare(&next.pid, &next.ticket, image, argv, envp);
+    prepared_exec next = { .decide = decide, .has_live_table = has_live_table };
+    if (count) {
+        next.descriptors = calloc(count, sizeof(*next.descriptors));
+        error = next.descriptors ? herdr_copy_process_descriptors(descriptors, count, next.descriptors) : ENOMEM;
+        if (!error) next.count = count;
+    }
+    if (!error) error = prepare(&next.pid, &next.ticket, image, argv, envp);
     pthread_mutex_lock(&descriptor_owner_lock);
     if (!error) job->replacement = next;
     job->exec_preparing = 0;
     pthread_mutex_unlock(&descriptor_owner_lock);
+    if (error) close_process_descriptors(next.descriptors, next.count);
     return error;
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]) {
+    return prepare_worker_exec(image, argv, envp, NULL, 0, 0);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_exec_with_descriptors(const char *image, char *const argv[], char *const envp[],
+                                               const herdr_process_descriptor *descriptors, size_t count) {
+    return prepare_worker_exec(image, argv, envp, descriptors, count, 1);
 }
 #endif
 // Dash publishes the synthetic child PID before dispatch and restores its
@@ -564,8 +595,7 @@ static void drop_reference(pane_job *job) {
     free_launch_vector(job->argv);
     free(job->command);
     if (job->directory_fd >= 0) close(job->directory_fd);
-    for (size_t i = 0; i < job->inherited_count; i++) close(job->inherited[i].fd);
-    free(job->inherited);
+    close_process_descriptors(job->inherited, job->inherited_count);
     free(job->cwd);
     free(job->previous_cwd);
     pthread_cond_destroy(&job->ready);
@@ -608,6 +638,14 @@ static int run_registered_images(pane_job *job) {
         prepared_exec next = job->replacement;
         job->replacement = (prepared_exec){0};
         if (next.ticket && !error) {
+            if (next.has_live_table) {
+                close_process_descriptors(job->inherited, job->inherited_count);
+                job->inherited = next.descriptors;
+                job->inherited_count = next.count;
+                job->inherited_taken = 0;
+                next.descriptors = NULL;
+                next.count = 0;
+            }
             size_t keep = 0;
             for (size_t i = 0; i < job->inherited_count; i++) {
                 herdr_process_descriptor entry = job->inherited[i];
@@ -620,6 +658,7 @@ static int run_registered_images(pane_job *job) {
         // Intermediate runtime PIDs never publish a completion. The worker
         // stays in its original lease and reports only the last image's exit.
         if (!next.ticket) break;
+        close_process_descriptors(next.descriptors, next.count);
         next.decide(next.ticket, !error);
         pid = next.pid;
         if (error) {
