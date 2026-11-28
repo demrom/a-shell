@@ -15,7 +15,7 @@ var process = require('process');
 // These should load a wasm program: http://andrewsweeney.net/post/llvm-to-wasm/
 /* Array of bytes to base64 string decoding */
 // Modules for @wasmer:
-const { WASI, WASIExitError } = require('@wasmer/wasi/lib');
+const { WASI, WASIError, WASIExitError } = require('@wasmer/wasi/lib');
 const { WASI_FILETYPE_SOCKET_STREAM, WASI_RIGHT_FD_READ, WASI_RIGHT_FD_WRITE } = require('@wasmer/wasi/lib/constants');
 const browserBindings = require('@wasmer/wasi/lib/bindings/browser').default;
 const WasmFs = require('@wasmer/wasmfs').WasmFs;
@@ -131,7 +131,7 @@ function prompt(string) {
 }
 
 // ashell_v1 process imports use the Preview 1 errno numbering.
-function processImports(wasi, memory, env, generation, prelude, closeOnExec) {
+function processImports(wasi, memory, env, generation, prelude, closeOnExec, ownedPreopens) {
 	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33, notSupported: 58 };
 	const ioLimit = 4096;
 	const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -158,6 +158,45 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec) {
 		const match = /^(-?\d+) (\d+)(?: ([A-Za-z0-9+/=]+))?$/.exec(exchange(message));
 		if (!match) return [-errno.io, 0];
 		return [Number(match[1]), Number(match[2]), match[3]];
+	}
+
+	function openPair(op) {
+		const reply = exchange({ op });
+		const failure = /^(-\d+) 0$/.exec(reply);
+		if (failure) throw Number(failure[1]);
+		const pair = /^0 (\d+) (\d+)$/.exec(reply);
+		const valid = part => /^\d+$/.test(part) && Number(part) >= 3 && Number(part) <= 0x7fffffff;
+		if (pair && valid(pair[1]) && valid(pair[2]) && Number(pair[1]) !== Number(pair[2])) {
+			return pair.slice(1).map(Number);
+		}
+		// Do not publish a partial pair; release recoverable host handles.
+		if (reply.startsWith('0 ')) {
+			for (const fd of new Set(reply.split(' ').slice(1, 3).filter(valid).map(Number))) request({ op: 'close', fd });
+		}
+		throw -errno.io;
+	}
+
+	if (ownedPreopens && !prelude) {
+		let pair;
+		try { pair = openPair('preopens'); }
+		catch (error) { throw new WASIError(Number.isInteger(error) ? -error : errno.io); }
+		for (const [index, handle] of pair.entries()) {
+			Object.assign(wasi.FD_MAP.get(index + 3), { real: handle, ownedDirectory: true });
+		}
+		wasi.pathCapabilities = {
+			openAt(fd, path, flags) {
+				const [status, handle] = request({ op: 'open-at', fd, path, flags });
+				if (status < 0) throw new WASIError(-status);
+				if (status !== 0 || handle < 3 || handle > 0x7fffffff) throw new WASIError(errno.io);
+				return handle;
+			},
+			statAt(fd, path, follow) {
+				const [status, , encoded] = request({ op: 'stat-at', fd, path, follow });
+				if (status < 0) throw new WASIError(-status);
+				if (status !== 0 || !encoded) throw new WASIError(errno.io);
+				return decoder.decode(base64DecToArr(encoded));
+			},
+		};
 	}
 
 	function decode(view, pointer, length) {
@@ -271,8 +310,9 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec) {
 	};
 
 	function closeForReplacement(fd) {
-		// Wasmer's preopen entries use placeholder raw numbers, not owned host FDs.
-		if (wasi.FD_MAP.get(fd)?.fakePath !== undefined) {
+		// Only legacy path-only preopens have no handle to close.
+		const entry = wasi.FD_MAP.get(fd);
+		if (entry?.fakePath !== undefined && !entry.ownedDirectory) {
 			wasi.FD_MAP.delete(fd);
 			closeOnExec.delete(fd);
 			return 0;
@@ -356,21 +396,9 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec) {
 				const output = viewAt(pair, 8);
 				const read = nextFD();
 				const write = nextFD(read);
-				const reply = exchange({ op: 'pipe' });
-				const failure = /^(-\d+) 0$/.exec(reply);
-				if (failure) return Number(failure[1]);
-				const pairReply = /^0 (\d+) (\d+)$/.exec(reply);
-				const validHandle = part => /^\d+$/.test(part) && Number(part) >= 3 && Number(part) <= 0x7fffffff;
-				if (!pairReply || !validHandle(pairReply[1]) || !validHandle(pairReply[2]) || Number(pairReply[1]) === Number(pairReply[2])) {
-					// Do not publish a partial pair; release the recoverable host handles.
-					if (reply.startsWith('0 ')) {
-						const candidates = reply.split(' ').slice(1, 3).filter(validHandle).map(Number);
-						for (const fd of new Set(candidates)) request({ op: 'close', fd });
-					}
-					return -errno.io;
-				}
-				install(read, Number(pairReply[1]), false);
-				install(write, Number(pairReply[2]), true);
+				const [readHandle, writeHandle] = openPair('pipe');
+				install(read, readHandle, false);
+				install(write, writeHandle, true);
 				output.setInt32(pair >>> 0, read, true);
 				output.setInt32((pair >>> 0) + 4, write, true);
 				return 0;
@@ -472,7 +500,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec) {
 
 // This is a private pre-exec continuation, not a second running process. Its
 // only external effect is admission of one executable on the existing broker.
-function runProcessModule(module, args, cwd, tty, env, generation) {
+function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens) {
 	const unsupported = -58;
 	const maxForkMemory = 32 * 1024 * 1024;
 	const readOnly = new Set(['args_get', 'args_sizes_get', 'environ_get', 'environ_sizes_get',
@@ -490,7 +518,7 @@ function runProcessModule(module, args, cwd, tty, env, generation) {
 		if (prelude) wasi.FD_MAP = new Map(prelude.fds);
 		const closeOnExec = new Set(prelude?.closeOnExec);
 		let instance, capture, result;
-		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude, closeOnExec);
+		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude, closeOnExec, ownedPreopens);
 		processes.process_fork = (data, length) => {
 			const exports = instance?.exports;
 			if (!exports) return unsupported;
@@ -581,7 +609,7 @@ function runProcessModule(module, args, cwd, tty, env, generation) {
 // args: arguments (argv[argc])
 // stdinBuffer: standard input
 // cwd: current working directory
-function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation) {
+function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation, ownedPreopens) {
 	commandGeneration = generation;
 	// Input: base64 encoded binary wasm file
 	if (typeof window !== 'undefined') {
@@ -598,7 +626,7 @@ function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation)
 	// TODO: link with other libraries/frameworks? impossible, I guess.
 	try {
 		const module = new WebAssembly.Module(loweredWasmBytes);
-		runProcessModule(module, args, cwd, tty, env, generation);
+		runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens);
 	}
 	catch (error) {
 		// WASI returns an error even in some cases where things went well. 
@@ -627,5 +655,5 @@ onmessage = (e) => {
 	if (typeof sharedArray === 'undefined') {
 		sharedArray = new Int32Array(e.data[5]);
 	}
-	executeWebAssemblyWorker(e.data[0], e.data[1], e.data[2], e.data[3], e.data[4], e.data[6]);
+	executeWebAssemblyWorker(e.data[0], e.data[1], e.data[2], e.data[3], e.data[4], e.data[6], e.data[7]);
 }
