@@ -204,6 +204,21 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         assert(close(witness) == 0 && close(directory) == 0);
         herdr_process_descriptor inherited[3];
         size_t count = 0;
+        if (ios_getenv("TYPED_EXACT_FDS")) {
+            void *metadata = NULL;
+            size_t size = 0;
+            const herdr_process_directory_slot exact = {-1, -2};
+            assert(herdr_worker_take_process_capabilities(inherited, 2, &count, &metadata, &size) == 0);
+            assert(count == 2 && size == sizeof(exact) && !memcmp(metadata, &exact, size));
+            free(metadata);
+            assert(inherited[0].slot == 1 && inherited[0].flags == 0);
+            assert(inherited[1].slot == 50 && inherited[1].flags == FD_CLOEXEC);
+            char bytes[2];
+            assert(read(inherited[0].fd, bytes, 1) == 1 && close(inherited[0].fd) == 0);
+            assert(read(inherited[1].fd, bytes + 1, 1) == 1 && close(inherited[1].fd) == 0 && !memcmp(bytes, "BC", 2));
+            int fd = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
+            return fd >= 0 && write(fd, "B", 1) == 1 && close(fd) == 0 ? 127 : 92;
+        }
         if (ios_getenv("TYPED_PREOPEN")) {
             assert(herdr_worker_take_process_descriptors(inherited, 3, &count) == ENOTSUP);
             void *metadata = NULL;
@@ -364,7 +379,8 @@ int main(int argc, char **argv) {
         bool preopenExec = preopenExecEmpty || (argc == 3 && strcmp(argv[2], "typed-exec-preopen") == 0);
         bool reexec = preopenExec || reexecLive || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
-        bool typed = preopen || reexec || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
+        bool exactFDs = argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0;
+        bool typed = preopen || reexec || exactFDs || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
         assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
         signal(SIGALRM, deadline);
         alarm(12);
@@ -523,6 +539,14 @@ int main(int argc, char **argv) {
                 environment = [environment arrayByAddingObject:@"TYPED_PREOPEN=1"];
                 slots = annotated;
             }
+            if (exactFDs) {
+                const herdr_process_slot base[] = {{1, 0}, {50, FD_CLOEXEC}};
+                const herdr_process_directory_slot exact = {-1, -2};
+                NSMutableData *annotated = [NSMutableData dataWithBytes:base length:sizeof(base)];
+                [annotated appendBytes:&exact length:sizeof(exact)];
+                slots = annotated;
+                environment = [environment arrayByAddingObject:@"TYPED_EXACT_FDS=1"];
+            }
             [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; output = stream; errors = stderrStream;
@@ -569,7 +593,7 @@ int main(int argc, char **argv) {
                 preopenExec ? "process-broker-typed-exec-preopen-ok\n" :
                 preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
-                reexec ? "process-broker-typed-exec-ok\n" : "process-broker-typed-root-ok\n";
+                reexec ? "process-broker-typed-exec-ok\n" : exactFDs ? "process-broker-typed-exact-fds-ok\n" : "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
         }
