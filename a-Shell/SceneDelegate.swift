@@ -6548,11 +6548,14 @@ extension SceneDelegate: WKUIDelegate {
         typealias Open = @convention(c) () -> UnsafeMutableRawPointer?
         typealias Prepare = @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>, Vector, CInt, CInt, Vector,
             UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
+        typealias PrepareFork = @convention(c) (UnsafeMutableRawPointer, Vector, CInt, CInt, CInt, Vector,
+            UnsafeRawPointer?, Int, UnsafeRawPointer?, Int, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> CInt
         typealias Wait = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<CInt>) -> CInt
         typealias Peek = @convention(c) (UnsafeMutableRawPointer) -> CInt
         typealias Release = @convention(c) (UnsafeMutableRawPointer) -> Void
         let handle: UnsafeMutableRawPointer
         let prepare: Prepare
+        let prepareFork: PrepareFork?
         let commit: Wait
         let reap: Wait
         let peek: Peek
@@ -6570,6 +6573,7 @@ extension SceneDelegate: WKUIDelegate {
             else { return nil }
             handle = scope
             self.prepare = unsafeBitCast(prepare, to: Prepare.self)
+            self.prepareFork = symbol("prepare_indexed_jsc_fork").map { unsafeBitCast($0, to: PrepareFork.self) }
             self.commit = unsafeBitCast(commit, to: Wait.self)
             self.reap = unsafeBitCast(reap, to: Wait.self)
             self.peek = unsafeBitCast(peek, to: Peek.self)
@@ -6602,6 +6606,7 @@ extension SceneDelegate: WKUIDelegate {
         let handle: Int32
         let directory: Bool
         let access: Int32
+        let cloexec: Bool?
         let label: String?
     }
 
@@ -6833,7 +6838,9 @@ extension SceneDelegate: WKUIDelegate {
 
     private func webAssemblySpawnRegistered(_ request: WebAssemblyProcessRequest, reply: @escaping @MainActor (String?) -> Void) {
         guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
-        guard let path = request.path, !path.isEmpty, !path.hasPrefix("/"), !path.utf8.contains(0),
+        let fork = request.op == "fork"
+        let path = request.path ?? ""
+        guard fork || (!path.isEmpty && !path.hasPrefix("/") && !path.utf8.contains(0)),
               let argv = request.argv, !argv.isEmpty, argv.count <= 1024, argv.allSatisfy({ !$0.utf8.contains(0) }),
               let env = request.env, env.count <= 1024,
               env.allSatisfy({ !$0.utf8.contains(0) && !$0.hasPrefix("=") && $0.contains("=") }),
@@ -6857,6 +6864,15 @@ extension SceneDelegate: WKUIDelegate {
         }
         let base = copy(directory)
         guard base >= 0 else { return reply(webAssemblyProcessError(errno)) }
+        var continuation: Int32?
+        if fork {
+            guard let fd = request.fd.flatMap({ webAssemblyProcessDescriptors[$0] }) else {
+                return reply(webAssemblyProcessError(EBADF))
+            }
+            let ownedFD = copy(fd)
+            guard ownedFD >= 0 else { return reply(webAssemblyProcessError(errno)) }
+            continuation = ownedFD
+        }
         let working = copy(cwd)
         guard working >= 0 else { return reply(webAssemblyProcessError(errno)) }
         var records: [Int32] = []
@@ -6897,15 +6913,15 @@ extension SceneDelegate: WKUIDelegate {
             }
             let fd = copy(source)
             guard fd >= 0 else { return reply(webAssemblyProcessError(errno)) }
-            records += [fd, entry.slot, entry.access]
+            records += [fd, entry.slot, entry.access | (fork && entry.cloexec == true ? FD_CLOEXEC : 0)]
         }
         let generation = webAssemblyProcessGeneration
         webAssemblyDescriptorReply = reply
         handedOff = true
-        DispatchQueue.global(qos: .userInitiated).async { [owned, records, metadata] in
+        DispatchQueue.global(qos: .userInitiated).async { [owned, records, metadata, continuation] in
             defer { owned.forEach { _ = close($0) } }
             let (error, job) = Self.prepareWebAssemblyRegistered(scope, path: path, base: base, cwd: working,
-                                                                argv: argv, env: env, records: records, metadata: metadata)
+                argv: argv, env: env, records: records, metadata: metadata, continuation: continuation)
             var status = error
             var pid: pid_t = 0
             if let job {
@@ -6931,16 +6947,23 @@ extension SceneDelegate: WKUIDelegate {
     }
 
     private nonisolated static func prepareWebAssemblyRegistered(_ scope: WebAssemblyRegisteredScope, path: String,
-        base: Int32, cwd: Int32, argv: [String], env: [String], records: [Int32], metadata: Data
+        base: Int32, cwd: Int32, argv: [String], env: [String], records: [Int32], metadata: Data, continuation: Int32?
     ) -> (Int32, WebAssemblyRegisteredChild?) {
-        var directory = stat()
-        guard fstat(base, &directory) == 0 && (directory.st_mode & S_IFMT) == S_IFDIR else { return (ENOTDIR, nil) }
-        let image = openat(base, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
-        guard image >= 0 else { return (errno, nil) }
-        defer { _ = close(image) }
+        let image: Int32
+        if continuation == nil {
+            var directory = stat()
+            guard fstat(base, &directory) == 0 && (directory.st_mode & S_IFMT) == S_IFDIR else { return (ENOTDIR, nil) }
+            image = openat(base, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+            guard image >= 0 else { return (errno, nil) }
+        } else {
+            image = base
+        }
+        defer { if continuation == nil { _ = close(image) } }
         var attributes = stat()
         guard fstat(image, &attributes) == 0 else { return (errno, nil) }
-        guard (attributes.st_mode & S_IFMT) == S_IFREG, attributes.st_mode & 0o111 != 0 else { return (EACCES, nil) }
+        guard (attributes.st_mode & S_IFMT) == S_IFREG, continuation != nil || attributes.st_mode & 0o111 != 0 else {
+            return (EACCES, nil)
+        }
         let args = argv.map { strdup($0) }, variables = env.map { strdup($0) }
         defer { args.forEach { free($0) }; variables.forEach { free($0) } }
         guard !args.contains(nil), !variables.contains(nil) else { return (ENOMEM, nil) }
@@ -6951,8 +6974,13 @@ extension SceneDelegate: WKUIDelegate {
             environment.withUnsafeBufferPointer { env in
                 records.withUnsafeBytes { fds in
                     metadata.withUnsafeBytes { trailer in
-                        scope.prepare(scope.handle, "wasm-jsc", args.baseAddress, cwd, image, env.baseAddress,
-                                      fds.baseAddress, records.count / 3, trailer.baseAddress, trailer.count, &handle)
+                        if let continuation {
+                            guard let prepare = scope.prepareFork else { return ENOTSUP }
+                            return prepare(scope.handle, args.baseAddress, cwd, image, continuation, env.baseAddress,
+                                fds.baseAddress, records.count / 3, trailer.baseAddress, trailer.count, &handle)
+                        }
+                        return scope.prepare(scope.handle, "wasm-jsc", args.baseAddress, cwd, image, env.baseAddress,
+                            fds.baseAddress, records.count / 3, trailer.baseAddress, trailer.count, &handle)
                     }
                 }
             }
@@ -7030,8 +7058,20 @@ extension SceneDelegate: WKUIDelegate {
             return reply(webAssemblyProcessError(EINTR))
         }
         switch request.op {
-        case "spawn-at":
+        case "spawn-at", "fork":
             return webAssemblySpawnRegistered(request, reply: reply)
+        case "fork-file":
+            guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
+                  webAssemblyNextProcessHandle < Int32.max else { return reply(webAssemblyProcessError(EMFILE)) }
+            var path = (NSTemporaryDirectory() + "/ashell-fork.XXXXXXXX").utf8.map { CChar(bitPattern: $0) } + [0]
+            let fd = mkstemp(&path)
+            guard fd >= 0 else { return reply(webAssemblyProcessError(errno)) }
+            guard unlink(&path) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+                let error = errno
+                _ = close(fd)
+                return reply(webAssemblyProcessError(error))
+            }
+            return reply("0 \(allocateWebAssemblyProcessHandle(fd))")
         case "preopens":
             let result = webAssemblyOpenPreopens()
             return reply(result.error == 0 ? "0 \(result.cwd) \(result.root)" : webAssemblyProcessError(result.error))

@@ -316,7 +316,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		});
 	}
 
-	function childCapabilities(view, actions, count) {
+	function childCapabilities(view, actions, count, fork = false) {
 		count >>>= 0;
 		actions >>>= 0;
 		if (count > 256) throw -errno.tooBig;
@@ -342,7 +342,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		}
 		const slots = [];
 		for (const [slot, entry] of fds) {
-			if (closedOnExec.has(slot)) continue;
+			if (!fork && closedOnExec.has(slot)) continue;
 			if (slots.length === 256) throw -errno.tooBig;
 			const handle = nativeHandle(entry) ?? streams.get(entry);
 			if (handle === undefined) throw -errno.notSupported;
@@ -351,7 +351,8 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				((entry.rights.base & WASI_RIGHT_FD_READ) !== 0n ? 0x100 : 0) |
 				((entry.rights.base & WASI_RIGHT_FD_WRITE) !== 0n ? 0x200 : 0));
 			if (!directory && access === 0) throw -errno.notSupported;
-			slots.push({ slot, handle, directory, access, label: noPreopen.has(slot) ? undefined : entry.fakePath });
+			slots.push({ slot, handle, directory, access, cloexec: fork && closedOnExec.has(slot),
+				label: noPreopen.has(slot) ? undefined : entry.fakePath });
 		}
 		return slots.sort((a, b) => a.slot - b.slot);
 	}
@@ -493,6 +494,33 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 	}
 
 	return {
+		forkIndexed(image, checkpoint, argv) {
+			if (registeredCwd === undefined) return -errno.notSupported;
+			const opened = [];
+			try {
+				const slots = childCapabilities(new DataView(checkpoint.buffer), 0, 0, true);
+				for (const bytes of [image, checkpoint]) {
+					const [status, fd] = request({ op: 'fork-file' });
+					if (status !== 0) return status;
+					if (fd < 3 || fd > 0x7fffffff) return -errno.io;
+					opened.push(fd);
+					for (let offset = 0; offset < bytes.length;) {
+						const data = bytes.subarray(offset, offset + ioLimit);
+						const [error, moved] = request({ op: 'write', fd, offset: String(offset), data: bytesToBase64(data) });
+						if (error !== 0) return error;
+						if (moved < 1 || moved > data.length) return -errno.io;
+						offset += moved;
+					}
+				}
+				const [status, pid] = request({ op: 'fork', directory: opened[0], fd: opened[1], cwd: registeredCwd,
+					argv, env: Object.entries(env).map(([name, value]) => name + '=' + value), slots });
+				return status !== 0 ? status : pid >= 128 && pid <= 0x7fffffff ? pid : -errno.io;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			} finally {
+				for (const fd of opened) request({ op: 'close', fd });
+			}
+		},
 		process_pipe(pair) {
 			if (prelude) return -errno.notSupported;
 			try {
@@ -643,12 +671,91 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 	};
 }
 
-// This is a private pre-exec continuation, not a second running process. Its
-// only external effect is admission of one executable on the existing broker.
-function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens) {
+// The module is already compiled. Read only the vector sizes of the two
+// segment sections; the registered receiver checks the no-passive profile.
+function indexedSegmentCounts(bytes) {
+	let pos = 8;
+	const count = end => {
+		let result = 0;
+		for (let shift = 0; shift <= 28 && pos < end; shift += 7) {
+			const byte = bytes[pos++];
+			if (shift === 28 && byte > 15) break;
+			result += (byte & 127) * 2 ** shift;
+			if (!(byte & 128)) return result;
+		}
+		throw new Error('Invalid indexed fork section size');
+	};
+	let data = 0, elements = 0;
+	while (pos < bytes.length) {
+		const section = bytes[pos++];
+		const length = count(bytes.length), end = pos + length;
+		if (end > bytes.length) throw new Error('Truncated indexed fork image');
+		if (section === 9) elements = count(end);
+		if (section === 11) data = count(end);
+		pos = end;
+	}
+	return { data, elements };
+}
+
+// ASJ1 frame + ASFK v1 store, matching the registered receiver. Functions
+// cross realms only as indices into the exact image, never as references.
+function indexedForkCheckpoint(exports, saved, indexed) {
+	const prefix = '__ashell_fork_v1_', budget = 65536;
+	const keys = Object.keys(exports);
+	const names = tag => keys.filter(key => key.startsWith(prefix + tag) && /^\d+$/.test(key.slice(prefix.length + 1)))
+		.sort((a, b) => Number(a.slice(prefix.length + 1)) - Number(b.slice(prefix.length + 1)));
+	const functionIndices = new Map();
+	for (const name of names('f')) {
+		const fn = exports[name], index = Number(name.slice(prefix.length + 1));
+		if (index >= budget || typeof fn !== 'function') throw -58;
+		functionIndices.set(fn, functionIndices.has(fn) ? -1 : index);
+	}
+	const globals = names('g').map(name => exports[name].value);
+	const tables = names('t').map(name => exports[name]);
+	const memory = new Uint8Array(exports.memory.buffer);
+	const entries = tables.reduce((count, table) => count + table.length, 0);
+	if ([globals.length, tables.length, entries, indexed.data, indexed.elements].some(count => count > budget)) throw -48;
+	const globalSize = globals.reduce((size, value) => size + (typeof value === 'bigint' ? 9 : 5), 0);
+	const bytes = new Uint8Array(76 + globalSize + 4 * (tables.length + entries) + indexed.data + indexed.elements + memory.length);
+	const view = new DataView(bytes.buffer);
+	let pos = 4;
+	const word = value => { view.setUint32(pos, value, true); pos += 4; };
+	bytes.set([65, 83, 74, 49]); // ASJ1
+	for (const value of [saved.data, saved.length, saved.stack]) word(value);
+	bytes.set([65, 83, 70, 75], pos); // ASFK
+	pos += 4;
+	word(1);
+	bytes.set(indexed.digest, pos);
+	pos += 32;
+	for (const value of [memory.length, globals.length, tables.length, indexed.data, indexed.elements]) word(value);
+	for (const value of globals) {
+		if (typeof value === 'bigint') {
+			bytes[pos++] = 2;
+			view.setBigUint64(pos, BigInt.asUintN(64, value), true);
+			pos += 8;
+		} else {
+			bytes[pos++] = 1;
+			word(value);
+		}
+	}
+	for (const table of tables) {
+		word(table.length);
+		for (let slot = 0; slot < table.length; slot++) {
+			const fn = table.get(slot);
+			const index = fn === null ? 0xffffffff : functionIndices.get(fn);
+			if (index === undefined || index < 0) throw -58;
+			word(index);
+		}
+	}
+	bytes.fill(1, pos, pos + indexed.data + indexed.elements);
+	bytes.set(memory, pos + indexed.data + indexed.elements);
+	return bytes;
+}
+
+function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens, indexed) {
 	const unsupported = -58;
 	const maxForkMemory = 32 * 1024 * 1024;
-	const registeredSpawn = WebAssembly.Module.imports(module).some(({ module, name }) =>
+	const registeredSpawn = Boolean(indexed) || WebAssembly.Module.imports(module).some(({ module, name }) =>
 		module === 'ashell_v1' && name === 'process_spawn_at');
 	const readOnly = new Set(['args_get', 'args_sizes_get', 'environ_get', 'environ_sizes_get',
 		'clock_time_get', 'clock_res_get', 'fd_fdstat_get', 'fd_filestat_get', 'proc_exit']);
@@ -729,6 +836,10 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 				if (cursor < saved.data + 8 || cursor > saved.data + saved.length ||
 					view.getUint32(saved.data + 4, true) !== saved.data + saved.length) return -28;
 				if (view.byteLength > maxForkMemory) return -48;
+				if (indexed) {
+					try { return processes.forkIndexed(indexed.image, indexedForkCheckpoint(exports, saved, indexed), args); }
+					catch (error) { return Number.isInteger(error) ? error : unsupported; }
+				}
 				const childPrelude = {fds: wasi.FD_MAP, streams, closeOnExec, admitted: 0, execError: unsupported};
 				try {
 					const child = makeRun(childPrelude);
@@ -757,7 +868,7 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 // args: arguments (argv[argc])
 // stdinBuffer: standard input
 // cwd: current working directory
-function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation, ownedPreopens) {
+async function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation, ownedPreopens) {
 	commandGeneration = generation;
 	// Input: base64 encoded binary wasm file
 	if (typeof window !== 'undefined') {
@@ -774,7 +885,13 @@ function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, generation,
 	// TODO: link with other libraries/frameworks? impossible, I guess.
 	try {
 		const module = new WebAssembly.Module(loweredWasmBytes);
-		runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens);
+		let indexed;
+		if (WebAssembly.Module.exports(module).some(({name}) => name === '__ashell_fork_v1_memory')) {
+			const image = new Uint8Array(loweredWasmBytes);
+			const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', image));
+			indexed = { image, digest, ...indexedSegmentCounts(image) };
+		}
+		runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens, indexed);
 	}
 	catch (error) {
 		// WASI returns an error even in some cases where things went well. 
