@@ -228,6 +228,14 @@ int kill(pid_t child, int signal) {
     return 0;
 }
 
+int killpg(pid_t group, int signal) {
+    if (group < 0 || group == 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    return kill(-group, signal);
+}
+
 extern char **environ;
 
 static int wait_for_child(pid_t child) {

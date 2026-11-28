@@ -9,20 +9,22 @@
 #include <errno.h>
 #include <unistd.h>
 
-static int child_prelude;
+static int fork_child;
 
-// WASI does not have an OS process identity. These instance-local identities
-// stay outside the broker PID space and let the sandboxed prelude identify
-// its parent; they are not signalable and the prelude is not an admitted PID.
-pid_t getpid(void) { return child_prelude ? INT32_MAX - 1 : INT32_MAX; }
-pid_t getppid(void) { return child_prelude ? INT32_MAX : 0; }
-
-int setpgid(pid_t process, pid_t group) {
-    (void)process;
-    (void)group;
-    errno = ENOTSUP;
+static pid_t process_control(int operation, pid_t target, int value) {
+    int32_t result = ashell_process_control(operation, target, value);
+    if (result >= 0) return result;
+    errno = -result;
     return -1;
 }
+
+pid_t getpid(void) { return process_control(ASHELL_PROCESS_GETPID, 0, 0); }
+pid_t getppid(void) { return process_control(ASHELL_PROCESS_GETPPID, 0, 0); }
+pid_t getpgid(pid_t pid) { return process_control(ASHELL_PROCESS_GETPGID, pid, 0); }
+pid_t getpgrp(void) { return getpgid(0); }
+int setpgid(pid_t pid, pid_t group) { return process_control(ASHELL_PROCESS_SETPGID, pid, group); }
+pid_t getsid(pid_t pid) { return process_control(ASHELL_PROCESS_GETSID, pid, 0); }
+pid_t setsid(void) { return process_control(ASHELL_PROCESS_SETSID, 0, 0); }
 
 // WasmKit can copy an exported memory but does not expose host-side growth
 // for a non-shared instance. Run this before copying the child's snapshot.
@@ -32,22 +34,18 @@ uint32_t ashell_fork_grow(uint32_t pages) {
 }
 
 uint32_t ashell_fork_exec_flags(void) {
-    return child_prelude ? ASHELL_SPAWN_FORK_EXEC : 0;
+    return fork_child ? ASHELL_SPAWN_FORK_EXEC : 0;
 }
 
 pid_t fork(void) {
     // Binaryen Asyncify stores its cursor and limit ahead of the saved frames.
     static _Alignas(16) unsigned char capture[64 * 1024 + 8];
-    if (child_prelude) {
-        errno = ENOTSUP;
-        return -1;
-    }
     int32_t result = ashell_process_fork(capture, (uint32_t)sizeof(capture));
     if (result < 0) {
         errno = -result;
         return -1;
     }
-    child_prelude = result == 0;
+    if (result == 0) fork_child = 1;
     return result;
 }
 

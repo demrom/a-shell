@@ -135,6 +135,12 @@ int herdr_worker_take_process_capabilities(herdr_process_descriptor *output, siz
 // Access the authenticated broker identity from the active typed worker root.
 // The worker's Darwin PID and private ios_system wait slot are not exposed here.
 pid_t herdr_worker_logical_pid(void);
+// Broker process control. Success is a nonnegative result, errors are -errno.
+// PID selectors are logical IDs in the caller's authenticated process domain.
+enum { HERDR_PROCESS_GETPID, HERDR_PROCESS_GETPPID, HERDR_PROCESS_GETPGID,
+       HERDR_PROCESS_SETPGID, HERDR_PROCESS_GETSID, HERDR_PROCESS_SETSID, HERDR_PROCESS_SIGNAL };
+int herdr_worker_process_control(int operation, pid_t target, int value);
+int herdr_host_process_control(void *scope, int operation, pid_t target, int value);
 // Duplicate the typed root's admitted cwd, not the executor's ambient cwd.
 // The caller owns the CLOEXEC result; ESRCH means no active typed root.
 int herdr_worker_duplicate_process_cwd(int *directory);

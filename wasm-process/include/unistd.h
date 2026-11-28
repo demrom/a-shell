@@ -15,6 +15,10 @@ pid_t fork(void) __attribute__((returns_twice));
 pid_t vfork(void) __attribute__((returns_twice));
 pid_t getppid(void);
 int setpgid(pid_t, pid_t);
+pid_t getpgid(pid_t);
+pid_t getpgrp(void);
+pid_t getsid(pid_t);
+pid_t setsid(void);
 
 #ifdef __cplusplus
 }

@@ -642,6 +642,17 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				return Number.isInteger(error) ? error : -errno.io;
 			}
 		},
+		// Indexed children use the restored executor's descriptor-relative exec.
+		process_exec_at() { return -errno.notSupported; },
+		process_control(operation, target, value) {
+			if (prelude) return -errno.notSupported;
+			try {
+				const [result, output] = request({ op: 'control', flags: operation, child: target, signal: value });
+				return result === 0 ? output : result;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
 		process_kill(child, signal) {
 			if (prelude) return -errno.notSupported;
 			try {

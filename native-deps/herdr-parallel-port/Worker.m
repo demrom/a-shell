@@ -120,6 +120,17 @@ int herdr_worker_prepare_registered_child(const char *image, const char *const *
     }
 }
 
+__attribute__((used, visibility("default"))) int herdr_worker_process_control(int operation, pid_t target, int value) {
+    @autoreleasepool {
+        BrokerAttachment *attachment;
+        @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
+        if (!attachment) return -ENOTSUP;
+        __block int result = -EPIPE;
+        [[attachment proxy] processControlV1:operation target:target value:value reply:^(int status) { result = status; }];
+        return result;
+    }
+}
+
 __attribute__((used, visibility("default"))) int herdr_worker_commit_registered_child(void *handle, pid_t *pid) {
     @autoreleasepool { return handle ? [(__bridge HerdrRegisteredChild *)handle commit:pid] : EINVAL; }
 }
@@ -559,6 +570,14 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     [attachment close];
     if (pane) herdr_pane_release(pane);
     for (NSURL *directory in directories) [directory stopAccessingSecurityScopedResource];
+}
+- (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply {
+    if (!_pane || ![_request isEqual:request]) { reply(ESRCH); return; }
+    if (signal < 0 || signal >= NSIG) { reply(EINVAL); return; }
+    // The broker selected this exact lease. The extension signals itself, so
+    // no Darwin PID or group from the guest ever becomes a kill target.
+    reply(0);
+    if (signal) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ kill(getpid(), signal); });
 }
 - (void)terminate:(void (^)(void))reply {
     // AppExtensionProcess.invalidate releases the host's assertion but permits

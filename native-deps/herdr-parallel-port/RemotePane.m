@@ -49,6 +49,7 @@ static void log_host_library(const char *phase) {
 @property(nonatomic, copy) void (^retireBroker)(void);
 // Zero: not observed. -1: observed without status. Otherwise kernel status + 1.
 @property(atomic) int executorExit;
+@property(atomic) BOOL signalSent;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
@@ -70,7 +71,8 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, NSFileHandle *, NSFileHandle *, int (^)(void));
+@class SpawnBroker;
+static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, NSFileHandle *, NSFileHandle *, int (^)(void), void (^)(SpawnBroker *));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
 
@@ -92,7 +94,9 @@ static pid_t reserve_broker_pid(void) {
 @property(nonatomic) BOOL host;
 @property(nonatomic) BOOL parked;
 @property(nonatomic) BOOL dispatchRequested;
-@property(nonatomic) pid_t pid;
+@property(nonatomic) pid_t pid, parentPID, pgid, session;
+@property(atomic) BOOL processAdmitted;
+@property(atomic, weak) RemotePane *executor;
 @property(nonatomic, strong) NSUUID *generation;
 @property(nonatomic) int decision;
 @property(nonatomic) int admissionError;
@@ -106,7 +110,22 @@ static pid_t reserve_broker_pid(void) {
 - (void)dealloc { if (_job) { if (_host) ashell_host_pane_release(_job); else herdr_pane_release(_job); } }
 @end
 
+// One domain spans the root and all descendant leases. Records remain owned
+// by the existing admission/reap lifecycle, not by the weak PID index.
+@interface ProcessDomain : NSObject
+@property(nonatomic, strong, readonly) NSMapTable<NSNumber *, BrokerChild *> *processes;
+@end
+@implementation ProcessDomain
+- (instancetype)init {
+    if ((self = [super init])) _processes = [NSMapTable strongToWeakObjectsMapTable];
+    return self;
+}
+@end
+
 @interface SpawnBroker : NSObject <HerdrSpawnBrokerWire, NSXPCListenerDelegate>
+@property(nonatomic, strong) ProcessDomain *processDomain;
+@property(nonatomic, strong) BrokerChild *rootProcess;
+@property(nonatomic, weak) BrokerChild *process;
 @property(nonatomic, copy) void (^terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *));
 @property(nonatomic, strong) NSMutableDictionary<NSString *, BrokerChild *> *children;
 @property(nonatomic) BOOL retired; // Synchronized with request reservation and executor claim.
@@ -119,6 +138,7 @@ static pid_t reserve_broker_pid(void) {
 - (NSXPCListenerEndpoint *)openAttachments;
 - (void)closeAttachments;
 - (void)retireRegisteredScope;
+- (int)processControl:(int)operation target:(pid_t)target value:(int)value;
 @end
 @implementation SpawnBroker
 - (void)terminal:(NSData *)request reply:(void (^)(NSInteger, NSData *, NSString *))reply { self.terminal(request, reply); }
@@ -128,6 +148,92 @@ static pid_t reserve_broker_pid(void) {
         _attachments = [NSMutableSet new];
     }
     return self;
+}
+- (void)ensureProcessDomain {
+    @synchronized (self) {
+        if (self.processDomain) return;
+        pid_t pid = reserve_broker_pid();
+        if (!pid) return;
+        ProcessDomain *domain = [ProcessDomain new];
+        BrokerChild *root = [BrokerChild new];
+        root.pid = root.pgid = root.session = pid;
+        root.processAdmitted = YES;
+        [domain.processes setObject:root forKey:@(pid)];
+        self.rootProcess = root;
+        self.process = root;
+        self.processDomain = domain;
+    }
+}
+- (int)processControl:(int)operation target:(pid_t)target value:(int)value {
+    [self ensureProcessDomain];
+    ProcessDomain *domain = self.processDomain;
+    BrokerChild *caller = self.process;
+    if (!caller) return -EAGAIN;
+    if (operation == HERDR_PROCESS_GETPID) return caller.pid;
+    if (operation == HERDR_PROCESS_GETPPID) return caller.parentPID;
+    if (operation != HERDR_PROCESS_SIGNAL && target < 0) return -EINVAL;
+    if (operation == HERDR_PROCESS_SIGNAL && (value < 0 || value >= NSIG)) return -EINVAL;
+    NSMutableArray<RemotePane *> *targets = [NSMutableArray new];
+    BOOL selfSignal = NO;
+    @synchronized (domain) {
+        BrokerChild *subject = target ? [domain.processes objectForKey:@(target)] : caller;
+        if (operation != HERDR_PROCESS_SIGNAL && !subject.processAdmitted) return -ESRCH;
+        switch (operation) {
+            case HERDR_PROCESS_GETPGID: return subject.pgid;
+            case HERDR_PROCESS_GETSID: return subject.session;
+            case HERDR_PROCESS_SETPGID: {
+                if (value < 0) return -EINVAL;
+                if (subject != caller && subject.parentPID != caller.pid) return -ESRCH;
+                if (subject.session != caller.session || subject.session == subject.pid) return -EPERM;
+                pid_t group = value ?: subject.pid;
+                if (group != subject.pid) {
+                    BOOL found = NO;
+                    for (BrokerChild *member in domain.processes.objectEnumerator) {
+                        if (member.processAdmitted && member.pgid == group && member.session == subject.session) { found = YES; break; }
+                    }
+                    if (!found) return -EPERM;
+                }
+                subject.pgid = group;
+                return 0;
+            }
+            case HERDR_PROCESS_SETSID:
+                for (BrokerChild *member in domain.processes.objectEnumerator)
+                    if (member.processAdmitted && member.pgid == caller.pid) return -EPERM;
+                caller.pgid = caller.session = caller.pid;
+                return caller.session;
+            case HERDR_PROCESS_SIGNAL:
+                if (target == INT32_MIN || target == -1) return -EINVAL;
+                for (BrokerChild *member in domain.processes.objectEnumerator) {
+                    if (!member.processAdmitted || (target > 0 ? member.pid != target : member.pgid != (target ? -target : caller.pgid))) continue;
+                    RemotePane *pane = member.executor;
+                    if (pane && !pane.executorExit && !pane.interrupted) [targets addObject:pane];
+                    else if (member == caller && !pane) selfSignal = YES;
+                }
+                break;
+            default: return -EINVAL;
+        }
+    }
+    // Do not hold the membership lock while messaging a worker. The executor
+    // checks its generation again; a retired XPC lease cannot signal a reuse.
+    int failure = selfSignal ? (value ? ENOTSUP : 0) : ESRCH;
+    for (RemotePane *pane in targets) {
+        __block int error = ESRCH;
+        [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
+        if (!error) {
+            if (value) pane.signalSent = YES;
+            failure = 0;
+        } else if (failure == ESRCH) failure = error;
+    }
+    return -failure;
+}
+- (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply {
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    BOOL authorized;
+    @synchronized (self) {
+        authorized = connection && connection.processIdentifier == self.leasePID &&
+            (connection == self.leaseConnection || [self.attachments containsObject:connection]);
+    }
+    reply(authorized ? [self processControl:operation target:target value:value] : -ESRCH);
 }
 - (NSXPCListenerEndpoint *)openAttachments {
     NSXPCListener *listener = NSXPCListener.anonymousListener;
@@ -157,6 +263,7 @@ static pid_t reserve_broker_pid(void) {
         if (self.retired) return;
         self.retired = YES;
         retired = self.children;
+        for (BrokerChild *child in retired.objectEnumerator) child.processAdmitted = NO;
         self.children = [NSMutableDictionary new];
     }
     // Releasing a worker sends synchronous XPC. Drop the detached records
@@ -236,6 +343,8 @@ static pid_t reserve_broker_pid(void) {
 }
 - (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (!request || !command.length || !cwd.isAbsolutePath || !cols || !rows) { reply(EINVAL, nil, nil); return; }
+    [self ensureProcessDomain];
+    if (!self.process) { reply(EAGAIN, nil, nil); return; }
     NSString *token = request.UUIDString;
     BrokerChild *child = [BrokerChild new];
     child.parked = YES;
@@ -252,6 +361,13 @@ static pid_t reserve_broker_pid(void) {
         }
     }
     if (reservation) { reply(reservation, nil, nil); return; }
+    ProcessDomain *domain = self.processDomain;
+    @synchronized (domain) {
+        child.parentPID = self.process.pid;
+        child.pgid = self.process.pgid;
+        child.session = self.process.session;
+        [domain.processes setObject:child forKey:@(child.pid)];
+    }
 
     const char **values = calloc(env.count + 1, sizeof(*values));
     int error = ENOMEM;
@@ -272,8 +388,12 @@ static pid_t reserve_broker_pid(void) {
                 // This is the broker's decision, not a worker's transport ack.
                 record.decision = HerdrChildCommitted;
                 record.admissionError = 0;
+                record.processAdmitted = YES;
                 return 0;
             }
+        }, ^(SpawnBroker *lease) {
+            lease.processDomain = domain;
+            lease.process = child;
         });
         free(values);
     }
@@ -283,6 +403,7 @@ static pid_t reserve_broker_pid(void) {
     NSFileHandle *errors = !error && options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
     @synchronized (self) {
         child.job = job;
+        child.executor = (__bridge RemotePane *)job;
         if (self.children[token] != child) error = ECANCELED;
         child.admissionError = error;
         if (!error) child.decision = HerdrChildPrepared;
@@ -385,6 +506,7 @@ static pid_t reserve_broker_pid(void) {
                 status = consume ? child.waitStatus : child.status;
                 usageData = child.usage;
                 child.reaped = consume;
+                if (consume) child.processAdmitted = NO;
             }
         }
     }
@@ -439,6 +561,7 @@ static pid_t reserve_broker_pid(void) {
     __attribute__((objc_precise_lifetime)) BrokerChild *released;
     @synchronized (self) {
         released = self.children[token];
+        released.processAdmitted = NO;
         [self.children removeObjectForKey:token];
     }
     (void)released;
@@ -452,7 +575,7 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols, unsign
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
-    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, 0, nil, nil, nil, nil, nil, nil, nil, nil);
+    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, 0, nil, nil, nil, nil, nil, nil, nil, nil, nil);
     if (error) return error;
     BOOL acknowledged;
     error = remote_pane_commit((__bridge RemotePane *)*job_out, NO, &acknowledged);
@@ -466,7 +589,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
     return error;
 }
 
-static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, pid_t logicalPID, NSUUID *generation, NSArray<NSString *> *argv, NSFileHandle *directory, NSArray<NSFileHandle *> *handles, NSData *slots, NSFileHandle *executable, NSFileHandle *continuation, int (^claim)(void)) {
+static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, pid_t logicalPID, NSUUID *generation, NSArray<NSString *> *argv, NSFileHandle *directory, NSArray<NSFileHandle *> *handles, NSData *slots, NSFileHandle *executable, NSFileHandle *continuation, int (^claim)(void), void (^configureLease)(SpawnBroker *)) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -556,6 +679,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             lease.leaseConnection = pane.connection;
             lease.leaseRequest = pane.request;
             lease.claimLease = claim;
+            if (configureLease) configureLease(lease);
         }
         pane.connection.remoteObjectInterface = herdr_pane_wire_interface();
         [pane.connection resume];
@@ -642,6 +766,7 @@ static int remote_pane_completion(RemotePane *pane, int *status, struct rusage *
             unsigned char bytes[sizeof(record) + 1];
             ssize_t count = recv(pane.completionReader.fileDescriptor, bytes, sizeof(bytes), MSG_DONTWAIT);
             if (count < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -errno;
+            if (!count) return 0; // Death may precede a completion frame.
             if (count != sizeof(record)) return -EPROTO;
             pane.completion = [NSData dataWithBytes:bytes length:sizeof(record)];
         }
@@ -663,8 +788,8 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
     // completion socket so a report sent before death is already observable.
     int executorExit = pane.executorExit;
     int completion = remote_pane_completion(pane, status_out, usage_out, usage_available);
-    if (completion) {
-        if (completion == 1 && waitStatus) *waitStatus = W_EXITCODE(*status_out, 0);
+    if (completion == 1) {
+        if (waitStatus) *waitStatus = W_EXITCODE(*status_out, 0);
         return completion;
     }
     if (executorExit > 0) {
@@ -676,8 +801,9 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
         return 1;
     }
     if (executorExit < 0) return -EPIPE;
+    if (completion < 0 && !(waitStatus && pane.signalSent)) return completion;
     if (pane.cancelled && !waitStatus) { *status_out = 137; return 1; }
-    if (pane.interrupted) return -EPIPE;
+    if (pane.interrupted) return waitStatus && pane.signalSent ? 0 : -EPIPE;
     // The worker closes its socket streams before publishing completion. A
     // hangup is observable even with unread output; keep polling local until
     // then instead of waking the worker with an XPC request on every poll.
@@ -700,6 +826,9 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
             if (usage_available) *usage_available = 1;
         }
     }];
+    // XPC can notice the dead process before the kernel exit event. A
+    // registered wait must not replace its pending POSIX status with EPIPE.
+    if (result == -EPIPE && waitStatus && pane.signalSent) return 0;
     if (result == -EPIPE) pane.interrupted = YES;
     return result;
 }
@@ -766,6 +895,11 @@ __attribute__((used, visibility("default"))) void *herdr_host_registered_scope(v
     return (__bridge_retained void *)herdr_spawn_broker(^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) {
         reply(ENOTSUP, [NSData data], @"");
     });
+}
+__attribute__((used, visibility("default"))) int herdr_host_process_control(void *scope, int operation, pid_t target, int value) {
+    @autoreleasepool {
+        return scope ? [(__bridge SpawnBroker *)scope processControl:operation target:target value:value] : -EINVAL;
+    }
 }
 __attribute__((used, visibility("default"))) void herdr_host_retire_registered_scope(void *scope) {
     [(__bridge SpawnBroker *)scope retireRegisteredScope];
