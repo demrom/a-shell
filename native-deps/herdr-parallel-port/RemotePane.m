@@ -109,6 +109,7 @@ static pid_t reserve_broker_pid(void) {
 @interface SpawnBroker : NSObject <HerdrSpawnBrokerWire, NSXPCListenerDelegate>
 @property(nonatomic, copy) void (^terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *));
 @property(nonatomic, strong) NSMutableDictionary<NSString *, BrokerChild *> *children;
+@property(nonatomic) BOOL retired; // Synchronized with request reservation and executor claim.
 @property(nonatomic, weak) NSXPCConnection *leaseConnection;
 @property(atomic) pid_t leasePID;
 @property(nonatomic, strong) NSUUID *leaseRequest;
@@ -117,6 +118,7 @@ static pid_t reserve_broker_pid(void) {
 @property(nonatomic, strong) NSMutableSet<NSXPCConnection *> *attachments;
 - (NSXPCListenerEndpoint *)openAttachments;
 - (void)closeAttachments;
+- (void)retireRegisteredScope;
 @end
 @implementation SpawnBroker
 - (void)terminal:(NSData *)request reply:(void (^)(NSInteger, NSData *, NSString *))reply { self.terminal(request, reply); }
@@ -148,6 +150,18 @@ static pid_t reserve_broker_pid(void) {
     }
     [listener invalidate];
     for (NSXPCConnection *connection in connections) [connection invalidate];
+}
+- (void)retireRegisteredScope {
+    NSMutableDictionary<NSString *, BrokerChild *> *retired;
+    @synchronized (self) {
+        if (self.retired) return;
+        self.retired = YES;
+        retired = self.children;
+        self.children = [NSMutableDictionary new];
+    }
+    // Releasing a worker sends synchronous XPC. Drop the detached records
+    // off the UI thread and never while holding the admission lock.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ [retired removeAllObjects]; });
 }
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
     // The endpoint is delivered over the verified primary channel. It is scoped
@@ -224,7 +238,8 @@ static pid_t reserve_broker_pid(void) {
     child.admissionError = EINPROGRESS;
     int reservation = 0;
     @synchronized (self) {
-        if (self.children[token]) reservation = EALREADY;
+        if (self.retired) reservation = ECANCELED;
+        else if (self.children[token]) reservation = EALREADY;
         // Failed receipts also occupy a request slot until released.
         else if (self.children.count >= HERDR_BROKER_REQUEST_LIMIT || !(child.pid = reserve_broker_pid())) reservation = EAGAIN;
         else {
@@ -747,6 +762,9 @@ __attribute__((used, visibility("default"))) void *herdr_host_registered_scope(v
     return (__bridge_retained void *)herdr_spawn_broker(^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) {
         reply(ENOTSUP, [NSData data], @"");
     });
+}
+__attribute__((used, visibility("default"))) void herdr_host_retire_registered_scope(void *scope) {
+    [(__bridge SpawnBroker *)scope retireRegisteredScope];
 }
 __attribute__((used, visibility("default"))) void herdr_host_release_registered_scope(void *scope) {
     @autoreleasepool { (void)(__bridge_transfer SpawnBroker *)scope; }

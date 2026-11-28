@@ -472,7 +472,8 @@ int main(int argc, char **argv) {
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
         bool guestProducer = argc == 3 && strcmp(argv[2], "typed-guest-wasmkit") == 0;
-        bool hostClient = argc == 3 && strcmp(argv[2], "typed-host-wasmkit") == 0;
+        bool hostRetired = argc == 3 && strcmp(argv[2], "typed-host-retired") == 0;
+        bool hostClient = hostRetired || (argc == 3 && strcmp(argv[2], "typed-host-wasmkit") == 0);
         bool wasmkitImage = hostClient || (argc == 3 && strcmp(argv[2], "typed-client-wasmkit") == 0);
         bool heldImage = wasmkitImage || (argc == 3 && strcmp(argv[2], "typed-client-image") == 0);
         bool exactFDs = heldImage || dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
@@ -741,6 +742,20 @@ int main(int argc, char **argv) {
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                         error = herdr_host_prepare_registered_child(scope, "wasmkit", arguments, cwdFD, imageFD, environment,
                             slots, 2, &exact, sizeof(exact), &lease);
+                        if (hostRetired) {
+                            assert(error == 0 && lease);
+                            unsigned observations = atomic_load(&workerObservations);
+                            assert(observations == 1);
+                            herdr_host_retire_registered_scope(scope);
+                            herdr_host_retire_registered_scope(scope);
+                            pid_t rejected = -1;
+                            assert(herdr_host_commit_registered_child(lease, &rejected) == ESRCH && rejected == 0);
+                            assert(herdr_host_reap_registered_child(lease, &rejected) == -ECHILD);
+                            void *late = NULL;
+                            assert(herdr_host_prepare_registered_child(scope, "wasmkit", arguments, cwdFD, imageFD, environment,
+                                slots, 2, &exact, sizeof(exact), &late) == ECANCELED && !late);
+                            assert(atomic_load(&workerObservations) == observations);
+                        }
                         dispatch_semaphore_signal(prepared);
                     });
                     dispatch_semaphore_wait(prepared, DISPATCH_TIME_FOREVER);
@@ -774,6 +789,12 @@ int main(int argc, char **argv) {
                 assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
             }
             assert(access(movedMarker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            if (hostRetired) {
+                herdr_host_release_registered_child(hostJob);
+                const char *line = "process-broker-typed-host-retired-ok\n";
+                assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+                _Exit(0);
+            }
             if (hostJob) {
                 pid_t admitted = 0, repeated = 0;
                 assert(herdr_host_commit_registered_child(hostJob, &admitted) == 0 && admitted >= 128);

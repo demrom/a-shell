@@ -18,6 +18,9 @@ HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^
 // Host lane: call off the UI actor. The job retains its broker scope; each
 // handle must have a single serialized owner until release.
 void *herdr_host_registered_scope(void);
+// Prevent new preparation and revoke any unclaimed job synchronously. Executor
+// teardown is asynchronous, so the app may retire a generation from the UI.
+void herdr_host_retire_registered_scope(void *scope);
 void herdr_host_release_registered_scope(void *scope);
 int herdr_host_prepare_registered_child(void *scope, const char *image, const char *const *argv, int cwd, int executable,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
