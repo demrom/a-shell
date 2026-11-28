@@ -99,6 +99,16 @@ To check `sigset_t` through the public `<pthread.h>` and `<signal.h>` headers ev
     -fsyntax-only tests/process-api/sigset-include.c
 ```
 
+## Worker-backed fork acceptance
+
+The `fork-copy.c`, `fork-server.c`, and `fork-exec-group.c` fixtures specify behavior that the restricted prelude above does not implement. The source is shared by native and WASM builds; keep the private worker's normal command entry point and run its registered fixture from the terminal. A macOS C build is only a control, not a worker qualification; the group fixture needs `dash` on PATH.
+
+- `fork-copy` requires a real child with copied global, stack and heap values, an inherited pipe, exit 3, and unchanged parent state.
+- `fork-server` requires two independent children to progress after the parent has returned from both forks. Each serves a pipe request and returns its own status. Parent suspension cannot pass this row.
+- `fork-exec-group` requires the child to become a process group leader, perform child-only FD setup and exec Dash, then be signaled and reaped by negative PGID. A second reap must report `ECHILD`.
+
+Build the baseline payloads with the restricted-fork compilation commands above, substituting these fixture names and adding `-D_WASI_EMULATED_SIGNAL`. This intentionally does not enable a new fork implementation. Copy the three resulting modules, `control.wasm`, and `check.sh` to a fresh Documents subdirectory and run `dash check.sh fork` there under an outer timeout. The same runner checks future worker-backed payloads: each engine must print exactly `process-<fixture>-ok` with no stderr and status 0. The pre-change baseline instead writes its first fork failure with `errno=58` and exits 90 on each engine. Do not count this as acceptance.
+
 ## Interrupt a guest with a live worker
 
 Build `cancel-spawn.wasm` with `wasm-tools parse tests/process-api/cancel-spawn.wat -o cancel-spawn.wasm`. Copy it to a fresh Documents subdirectory, `cd` there in the mini terminal, and run `wasmkit ./cancel-spawn.wasm`. Without interruption, confirm the worker writes `ready` to `process-cancel-started` and then `leaked` to `process-cancel-leaked` after 10 seconds. This is the delivery control, not a failure.
