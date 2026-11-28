@@ -11,6 +11,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef ASHELL_WASI_IMAGE_EXEC
+#include <wasi/libc-find-relpath.h>
+#endif
+
 #include "process-signals.h"
 
 _Static_assert(sizeof(uintptr_t) == 4, "The process ABI requires wasm32");
@@ -174,6 +178,66 @@ int system(const char *command) {
     return wait_for_child(child);
 }
 
+#ifdef ASHELL_WASI_IMAGE_EXEC
+static int exec_image(const char *path, const ashell_process_slice *args, uint32_t argc,
+                      const ashell_process_slice *env, uint32_t envc) {
+    if (!*path) return ENOENT;
+    int directory = ASHELL_PROCESS_CWD;
+    const char *relative = path;
+    if (*path == '/') {
+        const char *prefix;
+        directory = __wasilibc_find_abspath(path, &prefix, &relative);
+        if (directory < 0) return errno;
+    }
+    int result = ashell_process_exec_at(directory, relative, strlen(relative), args, argc, env, envc);
+    return result < 0 ? -result : EIO; // Success must not return.
+}
+
+static int search_image(const char *file, const ashell_process_slice *args, uint32_t argc,
+                        const ashell_process_slice *env, uint32_t envc) {
+    const char *path = getenv("PATH");
+    if (!path) path = "/bin:/usr/bin";
+    size_t length = strlen(file), pathLength = strlen(path);
+    if (SIZE_MAX - pathLength < length || SIZE_MAX - pathLength - length < 2) return ENAMETOOLONG;
+    char *candidate = malloc(pathLength + 1 + length + 1);
+    if (!candidate) return ENOMEM;
+    int denied = 0, error;
+    for (;;) {
+        size_t prefix = strcspn(path, ":");
+        if (prefix) {
+            memcpy(candidate, path, prefix);
+            candidate[prefix] = '/';
+        }
+        memcpy(candidate + prefix + (prefix != 0), file, length + 1);
+        error = exec_image(candidate, args, argc, env, envc);
+        if (error == EACCES) denied = 1;
+        else if (error != ENOENT && error != ENOTDIR) break;
+        if (!path[prefix]) {
+            error = denied ? EACCES : ENOENT;
+            break;
+        }
+        path += prefix + 1;
+    }
+    free(candidate);
+    return error;
+}
+
+static int exec_worker(const char *path, char *const argv[], char *const envp[], uint32_t flags) {
+    ashell_process_slice *args = NULL, *env = NULL;
+    uint32_t argc, envc;
+    int error = pack_vector(argv, &args, &argc);
+    if (!error && !argc) error = EINVAL;
+    if (!error) error = pack_vector(envp, &env, &envc);
+    if (!error) {
+        error = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')
+            ? search_image(path, args, argc, env, envc) : exec_image(path, args, argc, env, envc);
+    }
+    free(env);
+    free(args);
+    errno = error;
+    return -1;
+}
+#else
 __attribute__((weak)) uint32_t ashell_fork_exec_flags(void);
 
 static int exec_worker(const char *path, char *const argv[], char *const envp[], uint32_t flags) {
@@ -192,6 +256,7 @@ static int exec_worker(const char *path, char *const argv[], char *const envp[],
     if (WIFSIGNALED(status)) _Exit(128 + WTERMSIG(status));
     _Exit(125);
 }
+#endif
 
 int execve(const char *path, char *const argv[], char *const envp[]) {
     return exec_worker(path, argv, envp, 0);
