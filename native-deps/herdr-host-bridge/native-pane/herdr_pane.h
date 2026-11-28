@@ -49,7 +49,8 @@ int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned col
 // Exact registered image with copied argument and environment vectors. This
 // uses the same parked lifecycle without a shell or PATH lookup.
 int herdr_worker_pane_prepare_registered(const char *image, const char *const *argv, const char *cwd,
-                                        const char *const *envp, int *output, int *error_output, void **job);
+                                        int directory_fd, const char *const *envp,
+                                        int *output, int *error_output, void **job);
 int herdr_worker_pane_commit(void *job);
 
 // A tracked worker sends one terminal record on a dedicated connected Unix

@@ -225,11 +225,13 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         }];
     }
 }
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     int error = request && cwd && image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
+    struct stat inherited;
+    if (!error) error = herdr_directory_identity(handle, &inherited);
     if (error) { reply(error, nil, nil, getpid()); return; }
     BOOL stale = NO;
     NSError *failure = nil;
@@ -241,6 +243,14 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         return;
     }
     BOOL scoped = [directory startAccessingSecurityScopedResource];
+    struct stat granted;
+    if (stat(directory.fileSystemRepresentation, &granted)) error = errno;
+    else if (granted.st_dev != inherited.st_dev || granted.st_ino != inherited.st_ino) error = ESTALE;
+    if (error) {
+        if (scoped) [directory stopAccessingSecurityScopedResource];
+        reply(error, nil, nil, getpid());
+        return;
+    }
     const char **args = calloc(argv.count + 1, sizeof(*args));
     const char **values = calloc(env.count + 1, sizeof(*values));
     int fd = -1, errfd = -1;
@@ -250,7 +260,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
         for (NSUInteger i = 0; i < argv.count; i++) args[i] = argv[i].UTF8String;
         for (NSUInteger i = 0; i < env.count; i++) values[i] = env[i].UTF8String;
         initializeEnvironment();
-        error = herdr_worker_pane_prepare_registered(image.UTF8String, args, directory.fileSystemRepresentation, values, &fd, &errfd, &_pane);
+        error = herdr_worker_pane_prepare_registered(image.UTF8String, args, directory.fileSystemRepresentation, handle.fileDescriptor, values, &fd, &errfd, &_pane);
     }
     free(args);
     free(values);

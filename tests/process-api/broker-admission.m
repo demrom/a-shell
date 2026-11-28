@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 // Foundation supplies both XPC connections. Only process allocation and
@@ -100,6 +101,7 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(nonatomic) BOOL dropReply;
 @property(nonatomic) BOOL invalidCompletion;
 @property(nonatomic) BOOL wrongPeerPID;
+@property(atomic, strong) NSFileHandle *substituteDirectory;
 @property(nonatomic) BOOL simulateExecutorDeath;
 @property(nonatomic) int executorStatus;
 @end
@@ -111,6 +113,9 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
     [self.worker preparePaneV1:request command:command cwd:cwd home:home documents:documents probe:probe env:env cols:cols rows:rows tty:tty separateStderr:separate reply:^(int result, NSFileHandle *output, NSFileHandle *errors, int pid) {
         reply(result, output, errors, self.wrongPeerPID ? pid + 1 : pid);
     }];
+}
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    [self.worker prepareRegisteredPaneV1:request image:image argv:argv cwd:cwd directory:self.substituteDirectory ?: directory env:env reply:reply];
 }
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
     [self.worker bindBrokerEndpointV1:request endpoint:endpoint reply:^(int error) {
@@ -187,8 +192,9 @@ int main(int argc, char **argv) {
         NSString *marker = [cwd stringByAppendingPathComponent:@"worker-entered"];
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
+        DropCommitReply *fault = nil;
         if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed) {
-            DropCommitReply *fault = [DropCommitReply new];
+            fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
             fault.beforeClaim = dropBeforeClaim;
@@ -230,21 +236,44 @@ int main(int argc, char **argv) {
         if (typed) {
             NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
             NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
-            [initial prepareRegisteredChildV1:refused image:@"absent-broker-image" argv:arguments cwd:cwd env:environment
+            int cwdFD = open(cwd.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int fileFD = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            assert(cwdFD >= 0 && fileFD >= 0);
+            NSFileHandle *directory = [[NSFileHandle alloc] initWithFileDescriptor:cwdFD closeOnDealloc:YES];
+            NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fileFD closeOnDealloc:YES];
+            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:file env:environment
+                                         reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                code = result; assert(!stream && !stderrStream);
+            }];
+            assert(code == ENOTDIR && atomic_load(&workerObservations) == 0);
+            NSString *moved = [home stringByAppendingPathComponent:@"moved"];
+            NSString *movedMarker = [moved stringByAppendingPathComponent:@"worker-entered"];
+            assert(rename(cwd.fileSystemRepresentation, moved.fileSystemRepresentation) == 0);
+            assert(mkdir(cwd.fileSystemRepresentation, 0700) == 0);
+            int replacedFD = open(cwd.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            assert(replacedFD >= 0);
+            fault.substituteDirectory = [[NSFileHandle alloc] initWithFileDescriptor:replacedFD closeOnDealloc:YES];
+            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment
+                                         reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                code = result; assert(!stream && !stderrStream);
+            }];
+            assert(code == ESTALE && atomic_load(&workerObservations) == 0);
+            fault.substituteDirectory = nil;
+            [initial prepareRegisteredChildV1:refused image:@"absent-broker-image" argv:arguments cwd:directory env:environment
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; assert(!stream && !stderrStream);
             }];
             assert(code == ENOENT && access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             [initial childAdmissionV1:refused reply:^(int result, int state, pid_t pid) { code = result; assert(state == 0 && pid == 0); }];
             assert(code == ENOENT);
-            [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:cwd env:environment
+            [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; output = stream; errors = stderrStream;
             }];
             assert(code == 0 && output && errors);
             int fd = -1, err = -1;
             assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
-            assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            assert(access(movedMarker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             [initial commitChildV1:request reply:^(int result) { code = result; }];
             assert(code == 0);
             [initial childAdmissionV1:request reply:^(int result, int state, pid_t pid) {
@@ -261,7 +290,8 @@ int main(int argc, char **argv) {
             assert(code == 1);
             [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
-            assert([[NSData dataWithContentsOfFile:marker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
+            assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
             close(fd); close(err);
             const char *line = "process-broker-typed-root-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
