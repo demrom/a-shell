@@ -67,8 +67,21 @@ static inline int herdr_copy_pane_channels(NSFileHandle *output, NSFileHandle *e
 
 NSObject<HerdrPaneWire> *herdr_worker_service(void);
 
+enum { HerdrChildPrepared = 1, HerdrChildCommitted = 2 };
+enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
+
 // A worker asks its owning host to allocate another isolated process.
 @protocol HerdrSpawnBrokerWire
+// Request IDs are single-use within this broker scope and are not credentials.
+// Only the host may bind a replacement connection to an existing scope. It
+// retains the receipt until releaseChild or destruction of the scope.
+- (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
+- (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
+// A zero error identifies a prepared or committed request; EINPROGRESS never
+// means rejected. Status and receipt are separate from stream EOF.
+- (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int))reply;
+// Nonblocking consume: 1 with a status, 0 while running, -errno on failure.
+- (void)reapChildV1:(NSUUID *)request reply:(void (^)(int, int))reply;
 - (void)terminal:(NSData * _Nonnull)request reply:(void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull))reply;
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply;
 - (void)pollChild:(NSString *)token reply:(void (^)(int, int))reply;
