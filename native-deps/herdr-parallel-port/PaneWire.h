@@ -82,11 +82,11 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Only the worker connection associated with the parked pane may claim.
 - (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply;
-// A zero error identifies a prepared or committed request; EINPROGRESS never
-// means rejected. Status and receipt are separate from stream EOF.
-- (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int))reply;
-// Nonblocking consume: 1 with a POSIX wait status, 0 while running, or -errno.
-- (void)reapChildV1:(NSUUID *)request reply:(void (^)(int, int))reply;
+// A zero error identifies a prepared or committed request. Only a committed
+// request returns a logical PID; preparation and failure return 0 for PID.
+- (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int, pid_t))reply;
+// Nonblocking consume of a logical child: 1 with POSIX status, 0 running, or -errno.
+- (void)reapPidV1:(pid_t)pid reply:(void (^)(int, int))reply;
 - (void)terminal:(NSData * _Nonnull)request reply:(void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull))reply;
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply;
 - (void)pollChild:(NSString *)token reply:(void (^)(int, int))reply;

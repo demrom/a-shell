@@ -198,6 +198,7 @@ int main(int argc, char **argv) {
         id<HerdrSpawnBrokerWire> initial = broker_proxy(first);
         __block int code = -1;
         __block int decision = -1;
+        __block pid_t logicalPID = -1;
         __block NSFileHandle *output;
         __block NSFileHandle *errors;
         if (legacy) {
@@ -223,7 +224,7 @@ int main(int argc, char **argv) {
         int refusal = code;
         [initial commitChildV1:refused reply:^(int result) { code = result; }];
         assert(code == refusal);
-        [initial childAdmissionV1:refused reply:^(int result, int state) { code = result; decision = state; }];
+        [initial childAdmissionV1:refused reply:^(int result, int state, pid_t pid) { code = result; decision = state; assert(pid == 0); }];
         assert(code == refusal && decision == 0);
         [initial releaseChild:refused.UUIDString];
         assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
@@ -257,9 +258,9 @@ int main(int argc, char **argv) {
             int refusal = code;
             [attached invalidate];
             NSXPCConnection *replacement = connect_endpoint(leasedEndpoint);
-            [broker_proxy(replacement) childAdmissionV1:nestedRequest reply:^(int result, int state) { code = result; decision = state; }];
+            [broker_proxy(replacement) childAdmissionV1:nestedRequest reply:^(int result, int state, pid_t pid) { code = result; decision = state; assert(pid == 0); }];
             assert(code == refusal && decision == 0);
-            [initial childAdmissionV1:nestedRequest reply:^(int result, int state) { code = result; }];
+            [initial childAdmissionV1:nestedRequest reply:^(int result, int state, pid_t pid) { code = result; assert(pid == 0); }];
             assert(code == ESRCH);
             dispatch_semaphore_t detached = dispatch_semaphore_create(0);
             void (^closed)(void) = ^{ dispatch_semaphore_signal(detached); };
@@ -270,7 +271,7 @@ int main(int argc, char **argv) {
             NSXPCConnection *stale = connect_endpoint(leasedEndpoint);
             __block BOOL transportRefused = NO;
             id<HerdrSpawnBrokerWire> staleProxy = [stale synchronousRemoteObjectProxyWithErrorHandler:^(NSError *error) { transportRefused = YES; }];
-            [staleProxy childAdmissionV1:nestedRequest reply:^(int result, int state) { assert(NO); }];
+            [staleProxy childAdmissionV1:nestedRequest reply:^(int result, int state, pid_t pid) { assert(NO); }];
             assert(transportRefused);
             [stale invalidate];
             assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
@@ -280,7 +281,7 @@ int main(int argc, char **argv) {
         }
         int fd = -1, err = -1;
         assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
-        [initial childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];
+        [initial childAdmissionV1:request reply:^(int result, int state, pid_t pid) { code = result; decision = state; assert(pid == 0); }];
         assert(code == 0 && decision == HerdrChildPrepared);
         [initial prepareChildV1:request command:@"different-command" cwd:cwd env:@[] cols:80 rows:24 tty:NO separateStderr:YES
                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
@@ -301,9 +302,9 @@ int main(int argc, char **argv) {
             [first invalidate];
             NSXPCConnection *second = connect_broker(listener);
             id<HerdrSpawnBrokerWire> recovered = broker_proxy(second);
-            [recovered childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];
+            [recovered childAdmissionV1:request reply:^(int result, int state, pid_t pid) { code = result; decision = state; assert(pid == 0); }];
             assert(code == refusal && decision == 0);
-            [recovered reapChildV1:request reply:^(int result, int status) { code = result; }];
+            [recovered reapPidV1:0 reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
             assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             close(fd); close(err);
@@ -317,18 +318,18 @@ int main(int argc, char **argv) {
             [first invalidate];
             NSXPCConnection *second = connect_broker(listener);
             id<HerdrSpawnBrokerWire> recovered = broker_proxy(second);
-            [recovered childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];
-            assert(code == 0 && decision == HerdrChildCommitted);
+            [recovered childAdmissionV1:request reply:^(int result, int state, pid_t pid) { code = result; decision = state; logicalPID = pid; }];
+            assert(code == 0 && decision == HerdrChildCommitted && logicalPID > 0);
             [recovered commitChildV1:request reply:^(int result) { code = result; }];
             assert(code == 0);
             struct pollfd pending = { .fd = fd, .events = POLLIN };
             assert(poll(&pending, 1, 0) == 0); // The extra writer still suppresses EOF.
-            [recovered reapChildV1:request reply:^(int result, int status) {
+            [recovered reapPidV1:logicalPID reply:^(int result, int status) {
                 code = result;
                 if (result == 1) assert(status == (simulateExecutorDeath ? SIGKILL : W_EXITCODE(3, 0)));
             }];
             assert(code == (missingDeathStatus ? -EPIPE : 1));
-            [recovered reapChildV1:request reply:^(int result, int status) { code = result; }];
+            [recovered reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == (missingDeathStatus ? -EPIPE : -ECHILD));
             assert([[NSData dataWithContentsOfFile:marker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
             const char *line = simulateExecutorDeath ? "process-broker-executor-death-ok\n" : "process-broker-final-hop-status-ok\n";
@@ -345,11 +346,13 @@ int main(int argc, char **argv) {
         NSXPCConnection *second = connect_broker(listener);
         id<HerdrSpawnBrokerWire> recovered = broker_proxy(second);
         for (unsigned i = 0; i < 100; i++) {
-            [recovered childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];
+            [recovered childAdmissionV1:request reply:^(int result, int state, pid_t pid) { code = result; decision = state; logicalPID = pid; }];
             if (code != EINPROGRESS) break;
             usleep(10000);
         }
-        assert(code == 0 && decision == HerdrChildCommitted);
+        assert(code == 0 && decision == HerdrChildCommitted && logicalPID > 0);
+        [broker_proxy(outsider) reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
+        assert(code == -ECHILD);
         [recovered commitChildV1:request reply:^(int result) { code = result; }];
         assert(code == 0);
         __block int status = -1;
@@ -368,18 +371,22 @@ int main(int argc, char **argv) {
         dispatch_group_t reaps = dispatch_group_create();
         __block int firstReap = -1, secondReap = -1;
         dispatch_group_async(reaps, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            [recovered reapChildV1:request reply:^(int result, int value) { firstReap = result; if (result == 1) assert(value == W_EXITCODE(3, 0)); }];
+            [recovered reapPidV1:logicalPID reply:^(int result, int value) { firstReap = result; if (result == 1) assert(value == W_EXITCODE(3, 0)); }];
         });
         dispatch_group_async(reaps, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            [racing reapChildV1:request reply:^(int result, int value) { secondReap = result; if (result == 1) assert(value == W_EXITCODE(3, 0)); }];
+            [racing reapPidV1:logicalPID reply:^(int result, int value) { secondReap = result; if (result == 1) assert(value == W_EXITCODE(3, 0)); }];
         });
         assert(dispatch_group_wait(reaps, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
         assert((firstReap == 1 && secondReap == -ECHILD) || (firstReap == -ECHILD && secondReap == 1));
-        [racing reapChildV1:request reply:^(int result, int value) { code = result; }];
+        [racing reapPidV1:logicalPID reply:^(int result, int value) { code = result; }];
         assert(code == -ECHILD);
         [racing pollChild:request.UUIDString reply:^(int result, int value) { code = result; }];
         assert(code == -ESRCH);
         [racing commitChildV1:request reply:^(int result) { code = result; }];
+        assert(code == 0);
+        [racing childAdmissionV1:request reply:^(int result, int state, pid_t pid) {
+            code = result; assert(state == HerdrChildCommitted && pid == logicalPID);
+        }];
         assert(code == 0);
         struct pollfd pending = { .fd = fd, .events = POLLIN };
         assert(poll(&pending, 1, 0) == 0);
