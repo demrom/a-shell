@@ -80,6 +80,7 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
 @property(nonatomic, copy) void (^terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *));
 @property(nonatomic, strong) NSMutableDictionary<NSString *, BrokerChild *> *children;
 @property(nonatomic, weak) NSXPCConnection *leaseConnection;
+@property(atomic) pid_t leasePID;
 @property(nonatomic, strong) NSUUID *leaseRequest;
 @property(nonatomic, copy) int (^claimLease)(void);
 @end
@@ -181,7 +182,9 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
 - (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply {
     NSXPCConnection *incoming = NSXPCConnection.currentConnection;
     int (^claim)(void) = self.claimLease;
-    if (!incoming || incoming != self.leaseConnection || ![self.leaseRequest isEqual:request] || !claim) { reply(ESRCH); return; }
+    pid_t pid = self.leasePID;
+    if (!incoming || incoming != self.leaseConnection || pid <= 0 || incoming.processIdentifier != pid ||
+        ![self.leaseRequest isEqual:request] || !claim) { reply(ESRCH); return; }
     reply(claim());
 }
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply {
@@ -400,8 +403,9 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         pane.connection.interruptionHandler = ^{ weak.interrupted = YES; };
         pane.connection.invalidationHandler = ^{ weak.interrupted = YES; };
         pane.request = NSUUID.UUID;
+        SpawnBroker *lease = nil;
         if (claim) {
-            SpawnBroker *lease = pane.connection.exportedObject;
+            lease = pane.connection.exportedObject;
             if (![lease isKindOfClass:SpawnBroker.class]) {
                 herdr_extension_disconnect(pane.connection);
                 return EPROTO;
@@ -432,7 +436,10 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         }];
         if (rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;
+        // A claimed PID is not authority to observe a different OS process.
+        if (!error && lease && pane.connection.processIdentifier != workerPid) error = EPROTO;
         if (!error) error = herdr_extension_observe(pane.connection, workerPid);
+        if (!error && lease) lease.leasePID = workerPid;
         NSLog(@"Herdr extension prepare: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
         if (error) {
             int spawnError = error;
