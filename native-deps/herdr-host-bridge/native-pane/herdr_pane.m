@@ -75,6 +75,7 @@ typedef struct {
     void *directory_metadata;
     size_t directory_metadata_size;
     int inherited_taken;
+    bool inherited_complete;
     pid_t logical_pid;
     prepared_exec replacement;
     int exec_preparing;
@@ -104,6 +105,7 @@ static int take_process_capabilities(herdr_process_descriptor *output, size_t ca
     int error = 0;
     if (!job) error = ESRCH;
     else if (job->exec_preparing || job->replacement.ticket) error = EBUSY;
+    else if (job->inherited_complete && job->inherited_taken) error = EALREADY;
     else if (job->directory_metadata && !metadata) error = ENOTSUP;
     else {
         *count = job->inherited_count;
@@ -166,8 +168,9 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
                                const herdr_process_descriptor *descriptors, size_t count,
                                const void *metadata, size_t metadata_size, exec_snapshot snapshot) {
     if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT || metadata_size > HERDR_PROCESS_DIRECTORY_METADATA_LIMIT) return E2BIG;
-    if (count && (!descriptors || descriptors[0].slot < 3)) return EINVAL;
     if (metadata_size && !metadata) return EINVAL;
+    bool complete = snapshot == EXEC_CAPABILITIES && herdr_process_table_is_exact(metadata, metadata_size);
+    if (count && (!descriptors || (!complete && descriptors[0].slot < 3))) return EINVAL;
     int has_live_table = snapshot != EXEC_INHERIT;
     int (*prepare)(pid_t *, void **, const char *, char *const [], char *const []) =
         dlsym(RTLD_DEFAULT, "ios_prepare_registered_worker_exec");
@@ -181,6 +184,8 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
     // These exec entry points have no directory metadata argument. Do not
     // let them silently replace a directory-aware table with a lossy one.
     else if ((job->directory_metadata_size && snapshot != EXEC_CAPABILITIES) || job->inherited_taken != has_live_table) error = ENOTSUP;
+    // Downgrading a consumed exact table would revive omitted slots as defaults.
+    else if (job->inherited_complete && !complete) error = EINVAL;
     else job->exec_preparing = 1;
     pthread_mutex_unlock(&descriptor_owner_lock);
     if (error) return error;
@@ -713,6 +718,7 @@ static int run_registered_images(pane_job *job) {
                 free(job->directory_metadata);
                 job->directory_metadata = next.directory_metadata;
                 job->directory_metadata_size = next.directory_metadata_size;
+                job->inherited_complete = herdr_process_table_is_exact(next.directory_metadata, next.directory_metadata_size);
                 next.descriptors = NULL;
                 next.count = 0;
                 next.directory_metadata = NULL;
@@ -978,6 +984,7 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
             if (!job->directory_metadata) { error = ENOMEM; goto failed; }
             memcpy(job->directory_metadata, directory_metadata, metadata_size);
             job->directory_metadata_size = metadata_size;
+            job->inherited_complete = herdr_process_table_is_exact(directory_metadata, metadata_size);
         }
         int fds[2];
         int wants_pty = 0;

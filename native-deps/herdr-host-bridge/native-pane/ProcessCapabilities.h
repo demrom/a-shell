@@ -14,6 +14,13 @@ static inline int herdr_check_unannotated_descriptor(int fd) {
     return S_ISDIR(attributes.st_mode) ? EINVAL : 0;
 }
 
+static inline bool herdr_process_table_is_exact(const void *metadata, size_t size) {
+    herdr_process_directory_slot marker;
+    if (!metadata || size < sizeof(marker)) return false;
+    memcpy(&marker, metadata, sizeof(marker));
+    return marker.slot == -1 && marker.name_size == HERDR_PROCESS_EXACT_FDS;
+}
+
 // Both inputs are ordered by guest slot. The label is metadata, never a grant
 // to reopen a host path. If requested, also stage the records which survive exec.
 static inline int herdr_validate_directory_metadata(const herdr_process_descriptor *descriptors, size_t count,

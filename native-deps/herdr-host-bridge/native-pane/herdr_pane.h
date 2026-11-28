@@ -129,6 +129,7 @@ int herdr_worker_pane_prepare_registered_with_capabilities(const char *image, pi
 int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size_t capacity, size_t *count);
 // Atomically transfers the descriptors and optional malloc-owned directory trailer.
 // The legacy descriptor-only API refuses annotated tables without consuming them.
+// A second take of a whole-table receipt returns EALREADY, not legacy empty.
 int herdr_worker_take_process_capabilities(herdr_process_descriptor *output, size_t capacity, size_t *count,
                                             void **metadata, size_t *metadata_size);
 // Access the authenticated broker identity from the active typed worker root.
