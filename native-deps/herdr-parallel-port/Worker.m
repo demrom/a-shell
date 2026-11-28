@@ -216,8 +216,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     NSMutableArray<NSURL *> *_directories;
     BrokerAttachment *_attachment;
 }
-- (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
-    if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
+- (void)installBrokerConnection {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
     connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
     @synchronized (BrokerAttachment.class) {
@@ -225,6 +224,48 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
             NSLog(@"Herdr worker spawn broker disconnected: %@", failure);
         }];
     }
+}
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
+    int error = request && cwd && image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
+    if (!error) error = herdr_check_process_vector(argv, NO);
+    if (!error) error = herdr_check_process_vector(env, YES);
+    if (error) { reply(error, nil, nil, getpid()); return; }
+    BOOL stale = NO;
+    NSError *failure = nil;
+    NSURL *directory = [NSURL URLByResolvingBookmarkData:cwd
+        options:NSURLBookmarkResolutionWithoutUI | NSURLBookmarkResolutionWithoutImplicitStartAccessing
+        relativeToURL:nil bookmarkDataIsStale:&stale error:&failure];
+    if (!directory || stale) {
+        reply(stale ? ESTALE : [failure.domain isEqualToString:NSPOSIXErrorDomain] ? (int)failure.code : EIO, nil, nil, getpid());
+        return;
+    }
+    BOOL scoped = [directory startAccessingSecurityScopedResource];
+    const char **args = calloc(argv.count + 1, sizeof(*args));
+    const char **values = calloc(env.count + 1, sizeof(*values));
+    int fd = -1, errfd = -1;
+    if (!args || !values) error = ENOMEM;
+    else {
+        [self installBrokerConnection];
+        for (NSUInteger i = 0; i < argv.count; i++) args[i] = argv[i].UTF8String;
+        for (NSUInteger i = 0; i < env.count; i++) values[i] = env[i].UTF8String;
+        initializeEnvironment();
+        error = herdr_worker_pane_prepare_registered(image.UTF8String, args, directory.fileSystemRepresentation, values, &fd, &errfd, &_pane);
+    }
+    free(args);
+    free(values);
+    if (error) { if (scoped) [directory stopAccessingSecurityScopedResource]; }
+    else {
+        if (scoped) _directories = [NSMutableArray arrayWithObject:directory];
+        _request = request;
+    }
+    NSFileHandle *output = error ? nil : [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    NSFileHandle *errors = error ? nil : [[NSFileHandle alloc] initWithFileDescriptor:errfd closeOnDealloc:YES];
+    reply(error, output, errors, getpid());
+}
+- (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
+    [self installBrokerConnection];
     if (!request || !cwd || !home || !documents || !probe) { reply(EINVAL, nil, nil, getpid()); return; }
     // Resolve the host's ephemeral grants explicitly and retain them for this
     // pane, including HOME for shared command configuration and authentication.

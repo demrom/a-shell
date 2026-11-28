@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <unistd.h>
 
 // These are borrowed descriptors on input and owned transport duplicates on
@@ -48,11 +49,29 @@ static inline int herdr_copy_pane_channels(NSFileHandle *output, NSFileHandle *e
     return 0;
 }
 
+// The registered-image lane accepts bounded UTF-8 vectors without embedded NULs.
+static inline int herdr_check_process_vector(NSArray<NSString *> *values, BOOL environment) {
+    if (!values || (!environment && !values.count)) return EINVAL;
+    if (values.count > 1024) return E2BIG;
+    size_t total = 0;
+    for (id entry in values) {
+        if (![entry isKindOfClass:NSString.class]) return EPROTO;
+        const char *bytes = [entry UTF8String];
+        if (!bytes) return EILSEQ;
+        size_t length = strlen(bytes);
+        if (length != [entry lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return EINVAL;
+        if (length >= 256 * 1024 || (total += length + 1) > 256 * 1024) return E2BIG;
+        if (environment && (!strchr(bytes, '=') || bytes[0] == '=')) return EINVAL;
+    }
+    return 0;
+}
+
 // One connection owns one real process and one existing native pane handle.
 @protocol HerdrPaneWire
 // The reply transfers the pane streams but does not start guest code. A commit
 // is scoped to this connection and request; invalidation releases the pane.
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Tracked dispatch requires the broker to record permission before guest code.
@@ -79,6 +98,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 // Only the host may bind a replacement connection to an existing scope. It
 // retains the receipt until releaseChild or destruction of the scope.
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
+- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Only the worker connection associated with the parked pane may claim.
 - (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply;

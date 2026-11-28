@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/event.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <util.h>
@@ -26,6 +27,8 @@ extern int ashell_owned_command_name(FILE *, char *, size_t);
 extern int ios_setenv_pid(const char *, const char *, int, int);
 
 typedef enum { PANE_IMMEDIATE, PANE_PARKED, PANE_COMMITTED, PANE_ABORTED } pane_admission;
+
+typedef int (*registered_root_fn)(pid_t *, const char *, char *const *, char *const *);
 
 typedef struct {
     pthread_mutex_t mutex;
@@ -44,7 +47,8 @@ typedef struct {
     void *registration;
     char key[64];
     char *command, *cwd, *previous_cwd;
-    char **env;
+    char **env, **argv;
+    registered_root_fn registered_root;
     unsigned cols, rows;
     struct pane_input_relay *input_relay;
 } pane_job;
@@ -481,6 +485,10 @@ static void drop_reference(pane_job *job) {
         for (size_t i = 0; job->env[i]; i++) free(job->env[i]);
         free(job->env);
     }
+    if (job->argv) {
+        for (size_t i = 0; job->argv[i]; i++) free(job->argv[i]);
+        free(job->argv);
+    }
     free(job->command);
     free(job->cwd);
     free(job->previous_cwd);
@@ -546,11 +554,24 @@ static void *run_pane(void *cookie) {
             }
             pthread_mutex_unlock(&job->mutex);
         }
-        if (!error) {
+        if (!error && job->registered_root) {
+            atomic_store(&foreground_pane, job);
+            error = job->registered_root(&pid, job->command, job->argv, job->env);
+            if (!error) {
+                int status;
+                if (ios_full_waitpid(pid, &status, 0) != pid) error = errno ?: ECHILD;
+                else if (!WIFEXITED(status)) error = EPROTO;
+                else job->status = WEXITSTATUS(status);
+                ios_releaseThreadId(pid);
+            }
+            ashell_wait_owned_streams(job->registration);
+            atomic_store(&foreground_pane, NULL);
+        }
+        if (!error && !job->registered_root) {
             pid = ios_fork();
             if (pid < 0) error = errno;
         }
-        if (!error) {
+        if (!error && !job->registered_root) {
             // ios_fork allocates a private environment and holds stock pid_mtx until
             // command registration. Do not abort between allocation and ios_system.
             for (size_t i = 0; job->env && job->env[i]; i++) {
@@ -635,8 +656,8 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols,
 }
 
 static int create_pane(const char *command, const char *cwd, unsigned cols, unsigned rows,
-                       const char *const *envp, herdr_pane_options *options,
-                       pane_admission admission, int *fd_out, void **job_out) {
+                       const char *const *envp, herdr_pane_options *options, pane_admission admission,
+                       const char *const *argv, int *fd_out, void **job_out) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -656,6 +677,17 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
             const char *equals = strchr(envp[env_count], '=');
             if (!equals || equals == envp[env_count]) return EINVAL;
             if (![@(envp[env_count]) length]) return EILSEQ;
+        }
+        registered_root_fn registered_root = NULL;
+        size_t arg_count = 0;
+        if (argv) {
+            if (!argv[0]) return EINVAL;
+            for (; argv[arg_count]; arg_count++) {}
+            int (*check)(const char *) = dlsym(RTLD_DEFAULT, "ios_check_registered_worker_image");
+            registered_root = dlsym(RTLD_DEFAULT, "ios_spawn_registered_worker_root");
+            if (!check || !registered_root) return ENOTSUP;
+            int error = check(command);
+            if (error) return error;
         }
         int expected = 0;
         if (!atomic_compare_exchange_strong(&ashell_exec_in_flight, &expected, 1)) return EBUSY;
@@ -689,9 +721,18 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
             job->env[i] = strdup(envp[i]);
             if (!job->env[i]) goto failed;
         }
+        if (argv) {
+            job->registered_root = registered_root;
+            job->argv = calloc(arg_count + 1, sizeof(char *));
+            if (!job->argv) goto failed;
+            for (size_t i = 0; i < arg_count; i++) {
+                job->argv[i] = strdup(argv[i]);
+                if (!job->argv[i]) goto failed;
+            }
+        }
         int fds[2];
         int wants_pty = 0;
-        for (size_t i = 0; i < env_count; i++)
+        if (!argv) for (size_t i = 0; i < env_count; i++)
             if (!strcmp(envp[i], "HERDR_IOS_PTY=1")) wants_pty = 1;
         if (wants_pty) {
             struct winsize size = {.ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows};
@@ -792,13 +833,22 @@ failed:
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
                         const char *const *envp, herdr_pane_options *options,
                         int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_IMMEDIATE, NULL, fd_out, job_out);
 }
 
 int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows,
                               const char *const *envp, herdr_pane_options *options,
                               int *fd_out, void **job_out) {
-    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, fd_out, job_out);
+    return create_pane(command, cwd, cols, rows, envp, options, PANE_PARKED, NULL, fd_out, job_out);
+}
+
+int herdr_worker_pane_prepare_registered(const char *image, const char *const *argv, const char *cwd,
+                                        const char *const *envp, int *output, int *error_output, void **job) {
+    if (!argv || !error_output) return EINVAL;
+    herdr_pane_options options = { .size = sizeof(options), .separate_stderr = 1 };
+    int error = create_pane(image, cwd, 80, 24, envp, &options, PANE_PARKED, argv, output, job);
+    *error_output = options.stderr_fd;
+    return error;
 }
 
 int herdr_worker_pane_commit(void *handle) {

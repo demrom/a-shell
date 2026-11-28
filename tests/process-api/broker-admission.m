@@ -66,7 +66,13 @@ static NSXPCConnection *connect_broker(NSXPCListener *listener) { return connect
 
 static atomic_int writer = -1;
 __attribute__((used, visibility("default"))) int broker_admission_fixture(int argc, char **argv) {
-    (void)argc; (void)argv;
+    if (argc == 3) {
+        const char *value = ios_getenv("TYPED_ARGUMENT");
+        assert(!strcmp(argv[0], "literal 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
+        assert(value && !strcmp(value, "value 'with quotes'") && !ios_getenv("ASHELL_IOS_SOCKET_INPUT"));
+        int fd = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        return fd >= 0 && write(fd, "B", 1) == 1 && close(fd) == 0 ? 127 : 92;
+    }
     int inherited = dup(fileno(thread_stdout));
     if (inherited < 0) return 90;
     atomic_store(&writer, inherited);
@@ -91,6 +97,7 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(nonatomic, strong) NSObject<HerdrPaneWire> *worker;
 @property(nonatomic, copy) NSString *marker;
 @property(nonatomic) BOOL beforeClaim;
+@property(nonatomic) BOOL dropReply;
 @property(nonatomic) BOOL invalidCompletion;
 @property(nonatomic) BOOL wrongPeerPID;
 @property(nonatomic) BOOL simulateExecutorDeath;
@@ -125,6 +132,10 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
         assert(fd >= 0);
         NSFileHandle *device = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
         [self.worker commitTrackedPaneV1:request completion:device reply:reply];
+        return;
+    }
+    if (!self.dropReply && !self.simulateExecutorDeath) {
+        [self.worker commitTrackedPaneV1:request completion:writer reply:reply];
         return;
     }
     [self.worker commitTrackedPaneV1:request completion:writer reply:^(int error) {
@@ -166,7 +177,8 @@ int main(int argc, char **argv) {
         bool missingDeathStatus = argc == 3 && strcmp(argv[2], "death-unobserved-status") == 0;
         bool simulateExecutorDeath = missingDeathStatus || (argc == 3 && strcmp(argv[2], "executor-death") == 0);
         bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
-        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease);
+        bool typed = argc == 3 && strcmp(argv[2], "typed-root") == 0;
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed);
         signal(SIGALRM, deadline);
         alarm(12);
         joinMainThread = false;
@@ -175,11 +187,12 @@ int main(int argc, char **argv) {
         NSString *marker = [cwd stringByAppendingPathComponent:@"worker-entered"];
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
-        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease) {
+        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath || reconnectLease || typed) {
             DropCommitReply *fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
             fault.beforeClaim = dropBeforeClaim;
+            fault.dropReply = dropWorkerReply;
             fault.invalidCompletion = invalidCompletion;
             fault.wrongPeerPID = wrongPeerPID;
             fault.simulateExecutorDeath = simulateExecutorDeath;
@@ -214,6 +227,46 @@ int main(int argc, char **argv) {
             _Exit(0);
         }
         NSUUID *refused = NSUUID.UUID;
+        if (typed) {
+            NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
+            NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
+            [initial prepareRegisteredChildV1:refused image:@"absent-broker-image" argv:arguments cwd:cwd env:environment
+                                         reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                code = result; assert(!stream && !stderrStream);
+            }];
+            assert(code == ENOENT && access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            [initial childAdmissionV1:refused reply:^(int result, int state, pid_t pid) { code = result; assert(state == 0 && pid == 0); }];
+            assert(code == ENOENT);
+            [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:cwd env:environment
+                                         reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                code = result; output = stream; errors = stderrStream;
+            }];
+            assert(code == 0 && output && errors);
+            int fd = -1, err = -1;
+            assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
+            assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            [initial commitChildV1:request reply:^(int result) { code = result; }];
+            assert(code == 0);
+            [initial childAdmissionV1:request reply:^(int result, int state, pid_t pid) {
+                code = result; assert(state == HerdrChildCommitted); logicalPID = pid;
+            }];
+            assert(code == 0 && logicalPID > 0);
+            code = 0;
+            for (unsigned i = 0; i < 100 && code == 0; i++) {
+                [initial reapPidV1:logicalPID reply:^(int result, int status) {
+                    code = result; if (result == 1) assert(status == W_EXITCODE(127, 0));
+                }];
+                if (code == 0) usleep(10000);
+            }
+            assert(code == 1);
+            [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
+            assert(code == -ECHILD);
+            assert([[NSData dataWithContentsOfFile:marker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
+            close(fd); close(err);
+            const char *line = "process-broker-typed-root-ok\n";
+            assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+            _Exit(0);
+        }
         NSString *missingHome = [home stringByAppendingPathComponent:@"missing-home"];
         [initial prepareChildV1:refused command:@"broker-admission-fixture" cwd:cwd
                             env:@[[NSString stringWithFormat:@"HOME=%@", missingHome]] cols:80 rows:24 tty:NO separateStderr:YES

@@ -60,7 +60,7 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, NSUUID *, int (^)(void));
+static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, NSUUID *, NSArray<NSString *> *, int (^)(void));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
 
@@ -190,6 +190,16 @@ static pid_t reserve_broker_pid(void) {
     reply(0, token, output, errors);
 }
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    [self prepareChild:request command:command argv:nil cwd:cwd env:env cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
+}
+- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
+    if (!error) error = herdr_check_process_vector(argv, NO);
+    if (!error) error = herdr_check_process_vector(env, YES);
+    if (error) { reply(error, nil, nil); return; }
+    [self prepareChild:request command:image argv:argv cwd:cwd env:env cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
+}
+- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (!request || !command.length || !cwd.isAbsolutePath || !cols || !rows) { reply(EINVAL, nil, nil); return; }
     NSString *token = request.UUIDString;
     BrokerChild *child = [BrokerChild new];
@@ -217,7 +227,7 @@ static pid_t reserve_broker_pid(void) {
         __weak SpawnBroker *owner = self;
         __weak BrokerChild *pending = child;
         NSUUID *generation = child.generation;
-        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, generation, ^int {
+        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, generation, argv, ^int {
             SpawnBroker *broker = owner;
             BrokerChild *record = pending;
             if (!broker || !record) return ESRCH;
@@ -406,7 +416,7 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols, unsign
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
-    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, nil, nil);
+    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, nil, nil, nil);
     if (error) return error;
     BOOL acknowledged;
     error = remote_pane_commit((__bridge RemotePane *)*job_out, NO, &acknowledged);
@@ -420,7 +430,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
     return error;
 }
 
-static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, NSUUID *generation, int (^claim)(void)) {
+static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, NSUUID *generation, NSArray<NSString *> *argv, int (^claim)(void)) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -429,7 +439,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
     if (NSThread.isMainThread) return EDEADLK;
     @autoreleasepool {
         NSString *home = NSHomeDirectory();
-        for (size_t i = 0; envp && envp[i]; i++)
+        if (!argv) for (size_t i = 0; envp && envp[i]; i++)
             if (!strncmp(envp[i], "HOME=", 5)) home = @(envp[i] + 5);
         RemotePane *pane = [RemotePane new];
         pane.directories = [NSMutableArray array];
@@ -439,7 +449,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         log_host_library("before_scope_acquire");
         NSString *container = NSHomeDirectory().stringByResolvingSymlinksInPath;
         NSString *containerPrefix = [container stringByAppendingString:@"/"];
-        for (NSURL *url in @[homeURL, documentsURL, cwdURL]) {
+        for (NSURL *url in argv ? @[cwdURL] : @[homeURL, documentsURL, cwdURL]) {
             NSString *path = url.path.stringByResolvingSymlinksInPath;
             // The host's own container needs no dynamic grant. Only external
             // bookmarked folders belong to this pane's scope lifetime.
@@ -454,23 +464,25 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         // A pathname alone grants no access to the containing app's private files.
         NSData *cwdBookmark = [cwdURL
             bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&bookmarkFailure];
-        NSData *homeBookmark = cwdBookmark ? [homeURL
+        NSData *homeBookmark = cwdBookmark && !argv ? [homeURL
             bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&bookmarkFailure] : nil;
         NSData *documentsBookmark = homeBookmark ? [documentsURL
             bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&bookmarkFailure] : nil;
-        if (!cwdBookmark || !homeBookmark || !documentsBookmark) {
+        if (!cwdBookmark || (!argv && (!homeBookmark || !documentsBookmark))) {
             NSLog(@"Herdr pane directory bookmark failed: %@", bookmarkFailure);
             if (thread_stderr) fprintf(thread_stderr, "herdr worker bookmark failed: %s %ld: %s\n", bookmarkFailure.domain.UTF8String, (long)bookmarkFailure.code, bookmarkFailure.localizedDescription.UTF8String);
             return [bookmarkFailure.domain isEqualToString:NSPOSIXErrorDomain] ? (int)bookmarkFailure.code : EIO;
         }
-        // A real create/read/unlink in this host-owned disposable directory proves
-        // the worker capability; bookmark resolution or access(W_OK) alone does not.
-        NSString *template = [documentsURL.path stringByAppendingPathComponent:@".herdr-pane-access.XXXXXX"];
-        char *probe = strdup(template.fileSystemRepresentation);
-        if (!probe) return ENOMEM;
-        if (!mkdtemp(probe)) { int code = errno; if (thread_stderr) fprintf(thread_stderr, "herdr worker probe %s: %s\n", probe, strerror(code)); free(probe); return code; }
-        pane.probeDirectory = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:probe length:strlen(probe)];
-        free(probe);
+        if (!argv) {
+            // A real create/read/unlink in this host-owned disposable directory proves
+            // the worker capability; bookmark resolution or access(W_OK) alone does not.
+            NSString *template = [documentsURL.path stringByAppendingPathComponent:@".herdr-pane-access.XXXXXX"];
+            char *probe = strdup(template.fileSystemRepresentation);
+            if (!probe) return ENOMEM;
+            if (!mkdtemp(probe)) { int code = errno; if (thread_stderr) fprintf(thread_stderr, "herdr worker probe %s: %s\n", probe, strerror(code)); free(probe); return code; }
+            pane.probeDirectory = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:probe length:strlen(probe)];
+            free(probe);
+        }
         if (claim) {
             int pair[2];
             if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return errno;
@@ -518,7 +530,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         BOOL separate = options->separate_stderr != 0;
         __block pid_t workerPid = 0;
         error = EPIPE;
-        [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
+        void (^prepared)(int, NSFileHandle *, NSFileHandle *, int) = ^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
             workerPid = pid;
             error = code ?: (pid > 0 ? 0 : EPROTO);
             NSFileHandle *retainedErrors = separate ? errorHandle : nil;
@@ -528,8 +540,10 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
                 pane.errorOutput = retainedErrors;
             }
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
-        }];
-        if (rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
+        };
+        if (argv) [pane.proxy prepareRegisteredPaneV1:pane.request image:@(command) argv:argv cwd:cwdBookmark env:env reply:prepared];
+        else [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:prepared];
+        if (pane.probeDirectory && rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;
         // A claimed PID is not authority to observe a different OS process.
         if (!error && lease && pane.connection.processIdentifier != workerPid) error = EPROTO;
