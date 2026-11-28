@@ -50,8 +50,8 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **);
-static int remote_pane_commit(RemotePane *, BOOL *);
+static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, int (^)(void));
+static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
 
 // The host owns this scope; a caller-supplied UUID selects a record, not a scope.
@@ -60,6 +60,7 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
 @property(nonatomic) void *job;
 @property(nonatomic) BOOL host;
 @property(nonatomic) BOOL parked;
+@property(nonatomic) BOOL dispatchRequested;
 @property(nonatomic) int decision;
 @property(nonatomic) int admissionError;
 @property(nonatomic) BOOL reaped;
@@ -74,6 +75,9 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
 @interface SpawnBroker : NSObject <HerdrSpawnBrokerWire>
 @property(nonatomic, copy) void (^terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *));
 @property(nonatomic, strong) NSMutableDictionary<NSString *, BrokerChild *> *children;
+@property(nonatomic, weak) NSXPCConnection *leaseConnection;
+@property(nonatomic, strong) NSUUID *leaseRequest;
+@property(nonatomic, copy) int (^claimLease)(void);
 @end
 @implementation SpawnBroker
 - (void)terminal:(NSData *)request reply:(void (^)(NSInteger, NSData *, NSString *))reply { self.terminal(request, reply); }
@@ -121,7 +125,7 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
     int reservation = 0;
     @synchronized (self) {
         if (self.children[token]) reservation = EALREADY;
-        // Failed or uncertain receipts also occupy a slot until released.
+        // Failed receipts also occupy a request slot until released.
         else if (self.children.count >= HERDR_BROKER_REQUEST_LIMIT) reservation = EAGAIN;
         else self.children[token] = child;
     }
@@ -134,7 +138,20 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
     herdr_pane_options options = { .size = sizeof(options), .tty = tty, .separate_stderr = separate };
     if (values) {
         for (NSUInteger i = 0; i < env.count; i++) values[i] = env[i].UTF8String;
-        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job);
+        __weak SpawnBroker *owner = self;
+        __weak BrokerChild *pending = child;
+        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, ^int {
+            SpawnBroker *broker = owner;
+            BrokerChild *record = pending;
+            if (!broker || !record) return ESRCH;
+            @synchronized (broker) {
+                if (broker.children[token] != record || !record.dispatchRequested) return ESRCH;
+                // This is the broker's decision, not a worker's transport ack.
+                record.decision = HerdrChildCommitted;
+                record.admissionError = 0;
+                return 0;
+            }
+        });
         free(values);
     }
     // Pin the result in child before publishing the receipt. A concurrent release
@@ -157,6 +174,12 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
     }
     reply(error, decision);
 }
+- (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply {
+    NSXPCConnection *incoming = NSXPCConnection.currentConnection;
+    int (^claim)(void) = self.claimLease;
+    if (!incoming || incoming != self.leaseConnection || ![self.leaseRequest isEqual:request] || !claim) { reply(ESRCH); return; }
+    reply(claim());
+}
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply {
     if (!request) { reply(EINVAL); return; }
     BrokerChild *child;
@@ -170,18 +193,27 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
             if (dispatch) {
                 child.decision = 0;
                 child.admissionError = EINPROGRESS;
+                child.dispatchRequested = YES;
             }
         }
     }
     if (dispatch) {
         BOOL acknowledged = NO;
-        error = remote_pane_commit((__bridge RemotePane *)child.job, &acknowledged);
+        error = remote_pane_commit((__bridge RemotePane *)child.job, YES, &acknowledged);
+        void *abandoned = NULL;
         @synchronized (self) {
-            // A missing final-hop reply does not prove the command did not run.
-            // Keep the record pending rather than reporting a safe-to-retry error.
-            child.admissionError = error = acknowledged ? error : EINPROGRESS;
-            if (!error) child.decision = HerdrChildCommitted;
+            // The claim and revocation race under the same lock. Without a claim
+            // the guest cannot have run, and a late claim must no longer succeed.
+            if (child.decision == HerdrChildCommitted) error = 0;
+            else {
+                child.dispatchRequested = NO;
+                if (!acknowledged || !error) error = EPIPE;
+                abandoned = child.job;
+                child.job = NULL;
+            }
+            child.admissionError = error;
         }
+        if (abandoned) herdr_pane_release(abandoned);
     }
     reply(error);
 }
@@ -272,10 +304,10 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols, unsign
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
-    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out);
+    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, nil);
     if (error) return error;
     BOOL acknowledged;
-    error = remote_pane_commit((__bridge RemotePane *)*job_out, &acknowledged);
+    error = remote_pane_commit((__bridge RemotePane *)*job_out, NO, &acknowledged);
     if (error) {
         close(*fd_out);
         if (options->stderr_fd >= 0) close(options->stderr_fd);
@@ -286,7 +318,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
     return error;
 }
 
-static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
+static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, int (^claim)(void)) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -356,6 +388,17 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         __weak RemotePane *weak = pane;
         pane.connection.interruptionHandler = ^{ weak.interrupted = YES; };
         pane.connection.invalidationHandler = ^{ weak.interrupted = YES; };
+        pane.request = NSUUID.UUID;
+        if (claim) {
+            SpawnBroker *lease = pane.connection.exportedObject;
+            if (![lease isKindOfClass:SpawnBroker.class]) {
+                herdr_extension_disconnect(pane.connection);
+                return EPROTO;
+            }
+            lease.leaseConnection = pane.connection;
+            lease.leaseRequest = pane.request;
+            lease.claimLease = claim;
+        }
         pane.connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
         [pane.connection resume];
         pane.proxy = [pane.connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
@@ -363,7 +406,6 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         for (size_t i = 0; envp && envp[i]; i++) [env addObject:@(envp[i])];
         __block int fd = -1, err_fd = -1;
         BOOL separate = options->separate_stderr != 0;
-        pane.request = NSUUID.UUID;
         __block pid_t workerPid = 0;
         error = EPIPE;
         [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
@@ -395,10 +437,12 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         return 0;
     }
 }
-static int remote_pane_commit(RemotePane *pane, BOOL *acknowledged) {
+static int remote_pane_commit(RemotePane *pane, BOOL tracked, BOOL *acknowledged) {
     __block int result = EPIPE;
     __block BOOL replied = NO;
-    [pane.proxy commitPaneV1:pane.request reply:^(int error) { result = error; replied = YES; }];
+    void (^reply)(int) = ^(int error) { result = error; replied = YES; };
+    if (tracked) [pane.proxy commitTrackedPaneV1:pane.request reply:reply];
+    else [pane.proxy commitPaneV1:pane.request reply:reply];
     *acknowledged = replied;
     return result;
 }

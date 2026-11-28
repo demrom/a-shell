@@ -54,6 +54,8 @@ static inline int herdr_copy_pane_channels(NSFileHandle *output, NSFileHandle *e
 // is scoped to this connection and request; invalidation releases the pane.
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
+// Tracked dispatch requires the broker to record permission before guest code.
+- (void)commitTrackedPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
 - (void)poll:(void (^)(int, int))reply;
 - (void)pollUsage:(void (^)(int, int, NSData *))reply;
 - (void)resize:(unsigned)cols rows:(unsigned)rows reply:(void (^)(int))reply;
@@ -77,6 +79,8 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 // retains the receipt until releaseChild or destruction of the scope.
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
+// Only the worker connection associated with the parked pane may claim.
+- (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply;
 // A zero error identifies a prepared or committed request; EINPROGRESS never
 // means rejected. Status and receipt are separate from stream EOF.
 - (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int))reply;

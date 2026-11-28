@@ -10,14 +10,21 @@
 // retirement (ExtensionFoundation in the app) are substituted on macOS.
 static NSXPCListenerEndpoint *workerEndpoint;
 static NSXPCConnection *workerConnection;
+static atomic_uint workerDisconnects;
+static void (^unused_terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *)) = ^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) { abort(); };
 void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
     workerConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:workerEndpoint];
+    workerConnection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+    workerConnection.exportedObject = herdr_spawn_broker(unused_terminal);
     reply(workerConnection, nil);
 }
 int herdr_extension_observe(NSXPCConnection *connection, pid_t pid) {
     return connection && pid == getpid() ? 0 : ESRCH;
 }
-void herdr_extension_disconnect(NSXPCConnection *connection) { [connection invalidate]; }
+void herdr_extension_disconnect(NSXPCConnection *connection) {
+    atomic_fetch_add(&workerDisconnects, 1);
+    [connection invalidate];
+}
 
 @interface EndpointDelegate : NSObject <NSXPCListenerDelegate>
 @property(nonatomic, strong) id service;
@@ -71,15 +78,22 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @interface DropCommitReply : NSObject
 @property(nonatomic, strong) NSObject<HerdrPaneWire> *worker;
 @property(nonatomic, copy) NSString *marker;
+@property(nonatomic) BOOL beforeClaim;
 @end
 @implementation DropCommitReply
 - (id)forwardingTargetForSelector:(SEL)selector {
     return [self.worker respondsToSelector:selector] ? self.worker : [super forwardingTargetForSelector:selector];
 }
-- (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
+- (void)terminate:(void (^)(void))reply {
+    // Termination is the ExtensionFoundation boundary here: the service and
+    // fixture share a process. releasePane still runs on the real service.
+    reply();
+}
+- (void)commitTrackedPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
     assert(connection);
-    [self.worker commitPaneV1:request reply:^(int error) {
+    if (self.beforeClaim) { [connection invalidate]; return; }
+    [self.worker commitTrackedPaneV1:request reply:^(int error) {
         if (error) { reply(error); return; }
         for (unsigned i = 0; i < 100 && access(self.marker.fileSystemRepresentation, F_OK); i++) usleep(10000);
         assert(access(self.marker.fileSystemRepresentation, F_OK) == 0);
@@ -93,7 +107,8 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         bool legacy = argc == 3 && strcmp(argv[2], "legacy") == 0;
         bool dropWorkerReply = argc == 3 && strcmp(argv[2], "drop-worker-reply") == 0;
-        assert(argc == 2 || legacy || dropWorkerReply);
+        bool dropBeforeClaim = argc == 3 && strcmp(argv[2], "drop-before-claim") == 0;
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim);
         signal(SIGALRM, deadline);
         alarm(12);
         joinMainThread = false;
@@ -102,10 +117,11 @@ int main(int argc, char **argv) {
         NSString *marker = [cwd stringByAppendingPathComponent:@"worker-entered"];
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
-        if (dropWorkerReply) {
+        if (dropWorkerReply || dropBeforeClaim) {
             DropCommitReply *fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
+            fault.beforeClaim = dropBeforeClaim;
             workerService = fault;
         }
         EndpointDelegate *worker __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
@@ -113,9 +129,8 @@ int main(int argc, char **argv) {
         workerEndpoint = workerListener.endpoint;
         EndpointDelegate *owned __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
         EndpointDelegate *foreign __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
-        void (^unused)(NSData *, void (^)(NSInteger, NSData *, NSString *)) = ^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) { abort(); };
-        NSXPCListener *listener = listen(owned, herdr_spawn_broker(unused), @protocol(HerdrSpawnBrokerWire));
-        NSXPCListener *other = listen(foreign, herdr_spawn_broker(unused), @protocol(HerdrSpawnBrokerWire));
+        NSXPCListener *listener = listen(owned, herdr_spawn_broker(unused_terminal), @protocol(HerdrSpawnBrokerWire));
+        NSXPCListener *other = listen(foreign, herdr_spawn_broker(unused_terminal), @protocol(HerdrSpawnBrokerWire));
         NSUUID *request = NSUUID.UUID;
         NSXPCConnection *first = connect_broker(listener);
         id<HerdrSpawnBrokerWire> initial = broker_proxy(first);
@@ -169,22 +184,40 @@ int main(int argc, char **argv) {
         NSXPCConnection *outsider = connect_broker(other);
         [broker_proxy(outsider) commitChildV1:request reply:^(int result) { code = result; }];
         assert(code == ESRCH);
-        if (dropWorkerReply) {
+        [initial claimPaneCommitV1:request reply:^(int result) { code = result; }];
+        assert(code == ESRCH); // Knowing a request does not own the final hop.
+        if (dropBeforeClaim) {
             [initial commitChildV1:request reply:^(int result) { code = result; }];
-            assert(code == EINPROGRESS);
+            assert(code == EPIPE && atomic_load(&workerDisconnects) == 1);
             [first invalidate];
             NSXPCConnection *second = connect_broker(listener);
             id<HerdrSpawnBrokerWire> recovered = broker_proxy(second);
             [recovered childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];
-            assert(code == EINPROGRESS && decision == 0);
-            [recovered commitChildV1:request reply:^(int result) { code = result; }];
-            assert(code == EINPROGRESS);
+            assert(code == EPIPE && decision == 0);
             [recovered reapChildV1:request reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
+            assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
+            close(fd); close(err);
+            const char *line = "process-broker-preclaim-release-ok\n";
+            assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+            _Exit(0);
+        }
+        if (dropWorkerReply) {
+            [initial commitChildV1:request reply:^(int result) { code = result; }];
+            assert(code == 0);
+            [first invalidate];
+            NSXPCConnection *second = connect_broker(listener);
+            id<HerdrSpawnBrokerWire> recovered = broker_proxy(second);
+            [recovered childAdmissionV1:request reply:^(int result, int state) { code = result; decision = state; }];
+            assert(code == 0 && decision == HerdrChildCommitted);
+            [recovered commitChildV1:request reply:^(int result) { code = result; }];
+            assert(code == 0);
+            [recovered reapChildV1:request reply:^(int result, int status) { code = result; }];
+            assert(code == -EPIPE); // No terminal status reached the host.
             assert([[NSData dataWithContentsOfFile:marker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
-            const char *line = "process-broker-final-hop-red: marker=B receipt=EINPROGRESS reap=ECHILD\n";
-            assert(write(STDERR_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
-            _Exit(10);
+            const char *line = "process-broker-final-hop-receipt-ok\n";
+            assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
+            _Exit(0);
         }
         // Ignore the receipt. Independent observation of the file proves the
         // guest entered, while the extra writer holds the socket open.
