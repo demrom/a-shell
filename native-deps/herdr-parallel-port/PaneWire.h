@@ -84,7 +84,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 // A zero error identifies a prepared or committed request; EINPROGRESS never
 // means rejected. Status and receipt are separate from stream EOF.
 - (void)childAdmissionV1:(NSUUID *)request reply:(void (^)(int, int))reply;
-// Nonblocking consume: 1 with a status, 0 while running, -errno on failure.
+// Nonblocking consume: 1 with a POSIX wait status, 0 while running, or -errno.
 - (void)reapChildV1:(NSUUID *)request reply:(void (^)(int, int))reply;
 - (void)terminal:(NSData * _Nonnull)request reply:(void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull))reply;
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply;
