@@ -76,7 +76,8 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 3);
         bool drop = strcmp(argv[2], "drop") == 0;
-        assert(drop || strcmp(argv[2], "commit") == 0);
+        bool reconnect = strcmp(argv[2], "reconnect") == 0;
+        assert(drop || reconnect || strcmp(argv[2], "commit") == 0);
         joinMainThread = false;
         signal(SIGALRM, timeout_handler);
         alarm(15);
@@ -125,9 +126,16 @@ int main(int argc, char **argv) {
             puts("process-worker-wire-drop-ok");
             return 0;
         }
-        code = -1;
-        [service commitPaneV1:request reply:^(int result) { code = result; }];
-        if (code) return 5;
+        if (reconnect) {
+            // Model a client that lost the receipt without faking a process or
+            // changing the worker protocol. Read the external effect first.
+            id<HerdrPaneWire> unobserved = [connection remoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
+            [unobserved commitPaneV1:request reply:^(int result) { (void)result; }];
+        } else {
+            code = -1;
+            [service commitPaneV1:request reply:^(int result) { code = result; }];
+            if (code) return 5;
+        }
         NSMutableData *output = [NSMutableData data];
         __block int status = -1;
         for (;;) {
@@ -137,6 +145,22 @@ int main(int argc, char **argv) {
             if (count < 0) return 8;
             if (!count) break;
             [output appendBytes:bytes length:(NSUInteger)count];
+        }
+        if (reconnect) {
+            // The second connection cannot infer a failed launch from a lost
+            // receipt: there is already an entry marker and complete output.
+            if (access(marker.fileSystemRepresentation, F_OK) || output.length == 0) return 9;
+            [connection invalidate];
+            if (dispatch_semaphore_wait(delegate.released, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return 3;
+            NSXPCConnection *again = [[NSXPCConnection alloc] initWithListenerEndpoint:listener.endpoint];
+            again.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
+            [again resume];
+            id<HerdrPaneWire> recovery = [again synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
+            code = EPIPE;
+            [recovery commitPaneV1:request reply:^(int result) { code = result; }];
+            [again invalidate];
+            fprintf(stderr, "process-worker-wire-reconnect: marker=present output=%lu recovery=%d\n", (unsigned long)output.length, code);
+            return code ? 10 : 11; // A commit acknowledgement alone is not a wait status.
         }
         for (int attempt = 0; attempt < 100 && status < 0; attempt++) {
             [service poll:^(int done, int result) { if (done == 1) status = result; }];
