@@ -163,16 +163,17 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
 
 @implementation PaneService {
     void *_pane;
+    NSUUID *_request;
     NSMutableArray<NSURL *> *_directories;
 }
-- (void)spawn:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+- (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
     connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
     spawnBroker = [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
         NSLog(@"Herdr worker spawn broker disconnected: %@", failure);
     }];
-    if (!cwd || !home || !documents || !probe) { reply(EINVAL, nil, nil, getpid()); return; }
+    if (!request || !cwd || !home || !documents || !probe) { reply(EINVAL, nil, nil, getpid()); return; }
     // Resolve the host's ephemeral grants explicitly and retain them for this
     // pane, including HOME for shared command configuration and authentication.
     _directories = [NSMutableArray array];
@@ -261,12 +262,17 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     values[env.count + 3] = spawnIdentity.UTF8String;
     int fd = -1;
     herdr_pane_options options = {.size = sizeof(options), .tty = tty, .separate_stderr = separateStderr};
-    int error = herdr_pane_spawn_ex(command.UTF8String, directory.path.UTF8String, cols, rows, values, &options, &fd, &_pane);
+    int error = herdr_worker_pane_prepare(command.UTF8String, directory.path.UTF8String, cols, rows, values, &options, &fd, &_pane);
     free(values);
     if (error) [self releasePane];
+    else _request = request;
     NSFileHandle *handle = error ? nil : [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
     NSFileHandle *errorHandle = !error && options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
     reply(error, handle, errorHandle, getpid());
+}
+- (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
+    if (!_pane || ![_request isEqual:request]) { reply(ESRCH); return; }
+    reply(herdr_worker_pane_commit(_pane));
 }
 - (void)poll:(void (^)(int, int))reply {
     [self pollUsage:^(int result, int status, NSData *usage) { reply(result, status); }];
@@ -297,6 +303,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
 - (void)releasePane {
     if (_pane) herdr_pane_release(_pane);
     _pane = NULL;
+    _request = nil;
     for (NSURL *directory in _directories) [directory stopAccessingSecurityScopedResource];
     _directories = nil;
 }

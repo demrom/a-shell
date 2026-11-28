@@ -213,22 +213,33 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
         for (size_t i = 0; envp && envp[i]; i++) [env addObject:@(envp[i])];
         __block int fd = -1, err_fd = -1;
         BOOL separate = options->separate_stderr != 0;
-        [pane.proxy spawn:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
-            herdr_extension_observe(pane.connection, pid);
-            error = code;
+        NSUUID *request = NSUUID.UUID;
+        __block pid_t workerPid = 0;
+        [pane.proxy preparePaneV1:request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:^(int code, NSFileHandle *handle, NSFileHandle *errorHandle, int pid) {
+            workerPid = pid;
+            error = code ?: (pid > 0 ? 0 : EPROTO);
             NSFileHandle *retainedErrors = separate ? errorHandle : nil;
             if (!error) error = herdr_copy_pane_channels(handle, retainedErrors, separate, &fd, &err_fd);
             if (!error) {
                 pane.output = handle;
                 pane.errorOutput = retainedErrors;
             }
-            NSLog(@"Herdr extension spawn: real_pid=%d error=%d startup_ms=%.3f", pid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
         }];
         if (rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
+        if (workerPid > 0) herdr_extension_observe(pane.connection, workerPid);
         if (!error && fd < 0) error = EPROTO;
+        if (!error) {
+            // The streams and exit observation precede dispatch, even for a
+            // command that exits as soon as the worker receives the commit.
+            error = EPIPE;
+            [pane.proxy commitPaneV1:request reply:^(int code) { error = code; }];
+        }
+        NSLog(@"Herdr extension spawn: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
         if (error) {
             int spawnError = error;
+            if (fd >= 0) close(fd);
+            if (err_fd >= 0) close(err_fd);
             [pane.proxy terminate:^{}];
             herdr_extension_disconnect(pane.connection);
             return spawnError;
