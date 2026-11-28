@@ -40,7 +40,15 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
                          const char *const *envp, herdr_pane_options *options,
                          int *fd_out, void **job_out);
 
-// Returns 0 running, 1 exited (writes final command status), or -errno.
+// Worker-local prepare: validate cwd and streams, then park before guest dispatch
+// or ios_fork. The caller owns the handles as for spawn_ex. Commit is idempotent
+// even after exit; cancellation or release before commit prevents guest effects.
+int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned cols,
+                              unsigned rows, const char *const *envp, herdr_pane_options *options,
+                              int *fd_out, void **job_out);
+int herdr_worker_pane_commit(void *job);
+
+// Returns 0 running (or parked), 1 exited (writes final command status), or -errno.
 // Repeated polling after exit preserves status. Drain the returned fd to EOF independently.
 // A cleanup/restore error returns -errno after completion instead of hiding the failure.
 int herdr_pane_poll(void *job, int *status_out);
@@ -53,7 +61,8 @@ int herdr_pane_resize(void *job, unsigned cols, unsigned rows);
 // Half-close socket stdin while keeping output open. Repeated calls are harmless.
 int herdr_pane_close_stdin(void *job);
 // Host cancellation terminates the entire worker process. The worker-local
-// adapter returns ENOTSUP while running; interrupt targets only its foreground command.
+// adapter aborts an uncommitted pane but returns ENOTSUP after startup;
+// interrupt targets only its foreground command.
 int herdr_pane_cancel(void *job);
 // Interrupt a cooked foreground command; ENOTSUP means forward ETX to the TUI/editor.
 int herdr_pane_interrupt(void *job);
