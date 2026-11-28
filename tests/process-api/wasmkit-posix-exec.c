@@ -2,7 +2,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -21,8 +23,12 @@ int main(void) {
     int input = open("input", O_RDONLY);
     char byte;
     if (input < 0 || read(input, &byte, 1) != 1 || byte != 'R' || close(input)) return 124;
-    // Until pinned mkdir is implemented it must not target the host cwd.
-    if (mkdir("must-not-touch-host", 0700) != -1 || errno != ENOTSUP) return 125;
+    if (mkdir("relative-dir", 0700) || symlink("../input", "relative-dir/link")) return 125;
+    char link[16];
+    if (readlink("relative-dir/link", link, sizeof(link)) != 8 || memcmp(link, "../input", 8)) return 126;
+    if (rename("relative-dir/link", "relative-dir/moved") || unlink("relative-dir/moved") ||
+        rmdir("relative-dir")) return 128;
+    if (mkdir("../must-not-touch-host", 0700) != -1 || errno != EPERM) return 129;
 #else
     if (chdir_at(3, ".", 1)) return 123;
 #endif
