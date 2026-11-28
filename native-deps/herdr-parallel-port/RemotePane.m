@@ -11,7 +11,7 @@
 
 extern void herdr_extension_connect(void (^)(NSXPCConnection *, NSError *));
 extern void herdr_extension_disconnect(NSXPCConnection *);
-extern void herdr_extension_observe(NSXPCConnection *, pid_t);
+extern int herdr_extension_observe(NSXPCConnection *, pid_t);
 
 
 static void log_host_library(const char *phase) {
@@ -227,8 +227,8 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
         }];
         if (rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
-        if (workerPid > 0) herdr_extension_observe(pane.connection, workerPid);
         if (!error && fd < 0) error = EPROTO;
+        if (!error) error = herdr_extension_observe(pane.connection, workerPid);
         if (!error) {
             // The streams and exit observation precede dispatch, even for a
             // command that exits as soon as the worker receives the commit.

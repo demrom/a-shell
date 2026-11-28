@@ -1,5 +1,6 @@
 import ExtensionFoundation
 import Foundation
+import os
 
 extension AppExtensionPoint {
     @Definition
@@ -71,7 +72,7 @@ final class HerdrWorkerPool {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT), userInfo: [NSLocalizedDescriptionKey: "Herdr shell worker discovery timed out"])
     }
 
-    func observe(_ connection: NSXPCConnection, pid: pid_t, registered: @escaping () -> Void) {
+    func observe(_ connection: NSXPCConnection, pid: pid_t, registered: @escaping @Sendable (Int32) -> Void) {
         for (key, slot) in slots {
             guard case .connected(let generation, let process, let stored, nil) = slot, stored === connection else { continue }
             let exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
@@ -91,11 +92,11 @@ final class HerdrWorkerPool {
                 }
             }
             // Arm observation while the admitted process is still alive.
-            exit.setRegistrationHandler(handler: registered)
+            exit.setRegistrationHandler { registered(0) }
             exit.resume()
             return
         }
-        registered()
+        registered(ESRCH)
     }
 
     func disconnect(_ connection: NSXPCConnection) {
@@ -123,14 +124,21 @@ final class HerdrWorkerPool {
 }
 
 @_cdecl("herdr_extension_observe")
-func herdrExtensionObserve(_ connection: NSXPCConnection, _ pid: pid_t) {
-    if #available(iOS 26.0, *), pid > 0 {
-        let registered = DispatchSemaphore(value: 0)
-        Task { @MainActor in
-            HerdrWorkerPool.shared.observe(connection, pid: pid) { registered.signal() }
+func herdrExtensionObserve(_ connection: NSXPCConnection, _ pid: pid_t) -> Int32 {
+    guard #available(iOS 26.0, *) else { return ENOTSUP }
+    guard pid > 0 else { return EINVAL }
+    guard !Thread.isMainThread else { return EDEADLK }
+    let registered = DispatchSemaphore(value: 0)
+    let status = OSAllocatedUnfairLock(initialState: EPIPE)
+    Task { @MainActor in
+        HerdrWorkerPool.shared.observe(connection, pid: pid) { result in
+            status.withLock { $0 = result }
+            registered.signal()
         }
-        _ = registered.wait(timeout: .now() + 1)
     }
+    // A registration arriving after the deadline cannot commit the worker.
+    guard registered.wait(timeout: .now() + 1) == .success else { return ETIMEDOUT }
+    return status.withLock { $0 }
 }
 
 @_cdecl("herdr_extension_disconnect")
