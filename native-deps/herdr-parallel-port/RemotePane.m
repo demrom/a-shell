@@ -60,7 +60,7 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, NSUUID *, NSArray<NSString *> *, NSFileHandle *, int (^)(void));
+static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, int (^)(void));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
 
@@ -145,7 +145,7 @@ static pid_t reserve_broker_pid(void) {
     @synchronized (self) {
         if (listener != self.listener || connection.processIdentifier != self.leasePID) return NO;
         [self.attachments addObject:connection];
-        connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+        connection.exportedInterface = herdr_spawn_broker_wire_interface();
         connection.exportedObject = self;
         __weak SpawnBroker *owner = self;
         __weak NSXPCConnection *attached = connection;
@@ -190,21 +190,22 @@ static pid_t reserve_broker_pid(void) {
     reply(0, token, output, errors);
 }
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
-    [self prepareChild:request command:command argv:nil cwd:cwd directory:nil env:env cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
+    [self prepareChild:request command:command argv:nil cwd:cwd directory:nil env:env handles:nil slots:nil cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
 }
-- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+- (void)prepareRegisteredChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
+    if (!error) error = herdr_decode_process_descriptors(handles, slots, NULL);
     struct stat identity;
     if (!error) error = herdr_directory_identity(cwd, &identity);
     char path[PATH_MAX];
     if (!error && fcntl(cwd.fileDescriptor, F_GETPATH, path) == -1) error = errno;
     if (error) { reply(error, nil, nil); return; }
     NSString *pathname = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
-    [self prepareChild:request command:image argv:argv cwd:pathname directory:cwd env:env cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
+    [self prepareChild:request command:image argv:argv cwd:pathname directory:cwd env:env handles:handles slots:slots cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
 }
-- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (!request || !command.length || !cwd.isAbsolutePath || !cols || !rows) { reply(EINVAL, nil, nil); return; }
     NSString *token = request.UUIDString;
     BrokerChild *child = [BrokerChild new];
@@ -232,7 +233,7 @@ static pid_t reserve_broker_pid(void) {
         __weak SpawnBroker *owner = self;
         __weak BrokerChild *pending = child;
         NSUUID *generation = child.generation;
-        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, generation, argv, directory, ^int {
+        error = remote_pane_prepare(command.UTF8String, cwd.fileSystemRepresentation, cols, rows, values, &options, &fd, &job, generation, argv, directory, handles, slots, ^int {
             SpawnBroker *broker = owner;
             BrokerChild *record = pending;
             if (!broker || !record) return ESRCH;
@@ -421,7 +422,7 @@ int herdr_pane_spawn(const char *command, const char *cwd, unsigned cols, unsign
     return herdr_pane_spawn_ex(command, cwd, cols, rows, envp, &options, fd_out, job_out);
 }
 int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out) {
-    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, nil, nil, nil, nil);
+    int error = remote_pane_prepare(command, cwd, cols, rows, envp, options, fd_out, job_out, nil, nil, nil, nil, nil, nil);
     if (error) return error;
     BOOL acknowledged;
     error = remote_pane_commit((__bridge RemotePane *)*job_out, NO, &acknowledged);
@@ -435,7 +436,7 @@ int herdr_pane_spawn_ex(const char *command, const char *cwd, unsigned cols, uns
     return error;
 }
 
-static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, NSUUID *generation, NSArray<NSString *> *argv, NSFileHandle *directory, int (^claim)(void)) {
+static int remote_pane_prepare(const char *command, const char *cwd, unsigned cols, unsigned rows, const char *const *envp, herdr_pane_options *options, int *fd_out, void **job_out, NSUUID *generation, NSArray<NSString *> *argv, NSFileHandle *directory, NSArray<NSFileHandle *> *handles, NSData *slots, int (^claim)(void)) {
     if (fd_out) *fd_out = -1;
     if (job_out) *job_out = NULL;
     if (!options || options->size < sizeof(*options)) return EINVAL;
@@ -526,7 +527,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             lease.leaseRequest = pane.request;
             lease.claimLease = claim;
         }
-        pane.connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrPaneWire)];
+        pane.connection.remoteObjectInterface = herdr_pane_wire_interface();
         [pane.connection resume];
         pane.proxy = [pane.connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) { (void)failure; }];
         NSMutableArray *env = [NSMutableArray array];
@@ -546,7 +547,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             }
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
         };
-        if (argv) [pane.proxy prepareRegisteredPaneV1:pane.request image:@(command) argv:argv cwd:cwdBookmark directory:directory env:env reply:prepared];
+        if (argv) [pane.proxy prepareRegisteredPaneV1:pane.request image:@(command) argv:argv cwd:cwdBookmark directory:directory env:env handles:handles slots:slots reply:prepared];
         else [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:prepared];
         if (pane.probeDirectory && rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;

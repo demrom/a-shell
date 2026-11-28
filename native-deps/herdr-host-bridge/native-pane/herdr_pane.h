@@ -1,8 +1,12 @@
 #ifndef HERDR_NATIVE_PANE_H
 #define HERDR_NATIVE_PANE_H
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,6 +14,41 @@ extern "C" {
 
 // Keep the public C ABI discoverable in Release builds with hidden visibility.
 #pragma GCC visibility push(default)
+
+// These are borrowed descriptors on input and owned transport duplicates on
+// success. The guest slot and close-on-exec bit are not host descriptor state.
+typedef struct { int fd, slot, flags; } herdr_process_descriptor;
+
+enum { HERDR_PROCESS_DESCRIPTOR_LIMIT = 256 };
+
+static inline int herdr_copy_process_descriptors(const herdr_process_descriptor *source, size_t count,
+                                                  herdr_process_descriptor *destination) {
+    if (count > HERDR_PROCESS_DESCRIPTOR_LIMIT) return E2BIG;
+    for (size_t i = 0; i < count; ++i) {
+        if (source[i].slot < 0 || (i && source[i - 1].slot >= source[i].slot) ||
+            (source[i].flags & ~FD_CLOEXEC)) return EINVAL;
+        // Check all sources first. A duplicate must not accidentally turn a
+        // closed source number in a later entry into a different open file.
+        if (fcntl(source[i].fd, F_GETFD) == -1) return errno;
+    }
+    int copies[HERDR_PROCESS_DESCRIPTOR_LIMIT];
+    for (size_t i = 0; i < count; ++i) {
+        copies[i] = fcntl(source[i].fd, F_DUPFD_CLOEXEC, 0);
+        if (copies[i] == -1) {
+            int error = errno;
+            while (i) close(copies[--i]);
+            return error;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        destination[i] = source[i];
+        destination[i].fd = copies[i];
+    }
+    return 0;
+}
+
+// Serialized guest metadata, never a raw descriptor from a different process.
+typedef struct { int32_t slot, flags; } herdr_process_slot;
 
 // command/cwd must be nonempty UTF-8; cwd must be an absolute accessible directory.
 // envp is NULL or a NULL-terminated list of UTF-8 key=value overrides, copied before return.
@@ -50,7 +89,12 @@ int herdr_worker_pane_prepare(const char *command, const char *cwd, unsigned col
 // uses the same parked lifecycle without a shell or PATH lookup.
 int herdr_worker_pane_prepare_registered(const char *image, const char *const *argv, const char *cwd,
                                         int directory_fd, const char *const *envp,
+                                        const herdr_process_descriptor *descriptors, size_t count,
                                         int *output, int *error_output, void **job);
+// The running typed image transfers its initial FD table to its runtime once.
+// Descriptors are owned by the consumer on success; ERANGE reports capacity
+// without consuming anything. No native host descriptor numbers are replaced.
+int herdr_worker_take_process_descriptors(herdr_process_descriptor *output, size_t capacity, size_t *count);
 int herdr_worker_pane_commit(void *job);
 
 // A tracked worker sends one terminal record on a dedicated connected Unix

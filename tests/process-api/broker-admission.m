@@ -19,7 +19,7 @@ static void (^executorExit)(int);
 static void (^unused_terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *)) = ^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) { abort(); };
 void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
     workerConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:workerEndpoint];
-    workerConnection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+    workerConnection.exportedInterface = herdr_spawn_broker_wire_interface();
     workerConnection.exportedObject = herdr_spawn_broker(unused_terminal);
     reply(workerConnection, nil);
 }
@@ -41,7 +41,7 @@ void herdr_extension_disconnect(NSXPCConnection *connection) {
 @implementation EndpointDelegate
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
     (void)listener;
-    connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:self.wire];
+    connection.exportedInterface = self.wire == @protocol(HerdrPaneWire) ? herdr_pane_wire_interface() : herdr_spawn_broker_wire_interface();
     connection.exportedObject = self.service;
     [connection resume];
     return YES;
@@ -59,7 +59,7 @@ static NSXPCListener *listen(EndpointDelegate *delegate, id service, Protocol *w
 
 static NSXPCConnection *connect_endpoint(NSXPCListenerEndpoint *endpoint) {
     NSXPCConnection *connection = [[NSXPCConnection alloc] initWithListenerEndpoint:endpoint];
-    connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
+    connection.remoteObjectInterface = herdr_spawn_broker_wire_interface();
     [connection resume];
     return connection;
 }
@@ -71,6 +71,19 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         const char *value = ios_getenv("TYPED_ARGUMENT");
         assert(!strcmp(argv[0], "literal 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
         assert(value && !strcmp(value, "value 'with quotes'") && !ios_getenv("ASHELL_IOS_SOCKET_INPUT"));
+        herdr_process_descriptor inherited[2];
+        size_t count = 0;
+        assert(herdr_worker_take_process_descriptors(inherited, 1, &count) == ERANGE && count == 2);
+        assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 2);
+        assert(inherited[0].slot == 50 && inherited[0].flags == 0);
+        assert(inherited[1].slot == 51 && inherited[1].flags == FD_CLOEXEC);
+        char bytes[2];
+        struct stat file;
+        assert(fstat(inherited[0].fd, &file) == 0 && file.st_nlink == 0);
+        assert(fcntl(inherited[0].fd, F_GETFD) == FD_CLOEXEC && (fcntl(inherited[1].fd, F_GETFL) & O_NONBLOCK));
+        assert(read(inherited[0].fd, bytes, 1) == 1 && close(inherited[0].fd) == 0);
+        assert(read(inherited[1].fd, bytes + 1, 1) == 1 && close(inherited[1].fd) == 0 && !memcmp(bytes, "BC", 2));
+        assert(herdr_worker_take_process_descriptors(inherited, 2, &count) == 0 && count == 0);
         int fd = open("worker-entered", O_WRONLY | O_CREAT | O_EXCL, 0600);
         return fd >= 0 && write(fd, "B", 1) == 1 && close(fd) == 0 ? 127 : 92;
     }
@@ -114,8 +127,8 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
         reply(result, output, errors, self.wrongPeerPID ? pid + 1 : pid);
     }];
 }
-- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
-    [self.worker prepareRegisteredPaneV1:request image:image argv:argv cwd:cwd directory:self.substituteDirectory ?: directory env:env reply:reply];
+- (void)prepareRegisteredPaneV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    [self.worker prepareRegisteredPaneV1:request image:image argv:argv cwd:cwd directory:self.substituteDirectory ?: directory env:env handles:handles slots:slots reply:reply];
 }
 - (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
     [self.worker bindBrokerEndpointV1:request endpoint:endpoint reply:^(int error) {
@@ -145,8 +158,11 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
     }
     [self.worker commitTrackedPaneV1:request completion:writer reply:^(int error) {
         if (error) { reply(error); return; }
-        for (unsigned i = 0; i < 100 && access(self.marker.fileSystemRepresentation, F_OK); i++) usleep(10000);
-        assert(access(self.marker.fileSystemRepresentation, F_OK) == 0);
+        // O_CREAT publishes the path before the write. Cut only after the
+        // effect, not in the window where a newly created file is empty.
+        NSData *expected = [NSData dataWithBytes:"B" length:1];
+        for (unsigned i = 0; i < 100 && ![[NSData dataWithContentsOfFile:self.marker] isEqualToData:expected]; i++) usleep(10000);
+        assert([[NSData dataWithContentsOfFile:self.marker] isEqualToData:expected]);
         if (self.simulateExecutorDeath) {
             // The co-process fixture cannot kill just the worker. The real
             // kqueue source is tested independently by worker-observer.swift.
@@ -236,12 +252,24 @@ int main(int argc, char **argv) {
         if (typed) {
             NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
             NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
+            char *template = strdup([home stringByAppendingPathComponent:@"inherit.XXXXXXXX"].fileSystemRepresentation);
+            assert(template);
+            int inherited = mkstemp(template);
+            assert(inherited >= 0 && unlink(template) == 0 && write(inherited, "ABCD", 4) == 4);
+            free(template);
+            assert(lseek(inherited, 1, SEEK_SET) == 1 && fcntl(inherited, F_SETFL, O_NONBLOCK) == 0);
+            int alias = dup(inherited);
+            assert(alias >= 0);
+            NSArray<NSFileHandle *> *handles = @[[[NSFileHandle alloc] initWithFileDescriptor:inherited closeOnDealloc:YES],
+                                                [[NSFileHandle alloc] initWithFileDescriptor:alias closeOnDealloc:YES]];
+            const herdr_process_slot description[] = {{50, 0}, {51, FD_CLOEXEC}};
+            NSData *slots = [NSData dataWithBytes:description length:sizeof(description)];
             int cwdFD = open(cwd.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             int fileFD = open("/dev/null", O_RDONLY | O_CLOEXEC);
             assert(cwdFD >= 0 && fileFD >= 0);
             NSFileHandle *directory = [[NSFileHandle alloc] initWithFileDescriptor:cwdFD closeOnDealloc:YES];
             NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fileFD closeOnDealloc:YES];
-            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:file env:environment
+            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:file env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; assert(!stream && !stderrStream);
             }];
@@ -253,20 +281,26 @@ int main(int argc, char **argv) {
             int replacedFD = open(cwd.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             assert(replacedFD >= 0);
             fault.substituteDirectory = [[NSFileHandle alloc] initWithFileDescriptor:replacedFD closeOnDealloc:YES];
-            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment
+            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; assert(!stream && !stderrStream);
             }];
             assert(code == ESTALE && atomic_load(&workerObservations) == 0);
             fault.substituteDirectory = nil;
-            [initial prepareRegisteredChildV1:refused image:@"absent-broker-image" argv:arguments cwd:directory env:environment
+            [initial prepareRegisteredChildV1:refused image:@"absent-broker-image" argv:arguments cwd:directory env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; assert(!stream && !stderrStream);
             }];
             assert(code == ENOENT && access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             [initial childAdmissionV1:refused reply:^(int result, int state, pid_t pid) { code = result; assert(state == 0 && pid == 0); }];
             assert(code == ENOENT);
-            [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment
+            const herdr_process_slot repeated[] = {{50, 0}, {50, FD_CLOEXEC}};
+            [initial prepareRegisteredChildV1:NSUUID.UUID image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles
+                                        slots:[NSData dataWithBytes:repeated length:sizeof(repeated)] reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
+                code = result; assert(!stream && !stderrStream);
+            }];
+            assert(code == EINVAL && atomic_load(&workerObservations) == 0);
+            [initial prepareRegisteredChildV1:request image:@"broker-admission-fixture" argv:arguments cwd:directory env:environment handles:handles slots:slots
                                          reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
                 code = result; output = stream; errors = stderrStream;
             }];
@@ -290,6 +324,7 @@ int main(int argc, char **argv) {
             assert(code == 1);
             [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
+            assert(lseek(inherited, 0, SEEK_CUR) == 3);
             assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
             close(fd); close(err);
