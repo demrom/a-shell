@@ -101,6 +101,12 @@ pid_t herdr_worker_logical_pid(void);
 // Stage a replacement in the same lease. A zero return tells ios_system to
 // relinquish the old command thread. Failed preflight has no guest effects.
 int herdr_worker_prepare_exec(const char *image, char *const argv[], char *const envp[]);
+// For a runtime that took ownership of the original snapshot. The entries
+// describe the complete live extra-FD table (slots >= 3); an empty table is
+// valid. The runtime retains its handles. On success it must relinquish the
+// old guest, keeping cancellation disabled through the handoff.
+int herdr_worker_prepare_exec_with_descriptors(const char *image, char *const argv[], char *const envp[],
+                                               const herdr_process_descriptor *descriptors, size_t count);
 int herdr_worker_pane_commit(void *job);
 
 // A tracked worker sends one terminal record on a dedicated connected Unix
