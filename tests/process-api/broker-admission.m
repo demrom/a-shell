@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: 0BSD
-#import "PaneWire.h"
+#import "RegisteredChild.h"
 #import "ios_system.h"
 #include <assert.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <poll.h>
 #include <pthread.h>
@@ -471,7 +472,8 @@ int main(int argc, char **argv) {
         bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
         bool guestProducer = argc == 3 && strcmp(argv[2], "typed-guest-wasmkit") == 0;
-        bool wasmkitImage = argc == 3 && strcmp(argv[2], "typed-client-wasmkit") == 0;
+        bool hostClient = argc == 3 && strcmp(argv[2], "typed-host-wasmkit") == 0;
+        bool wasmkitImage = hostClient || (argc == 3 && strcmp(argv[2], "typed-client-wasmkit") == 0);
         bool heldImage = wasmkitImage || (argc == 3 && strcmp(argv[2], "typed-client-image") == 0);
         bool exactFDs = heldImage || dropClientCommit || (argc == 3 && strcmp(argv[2], "typed-exact-fds") == 0);
         bool typed = preopen || reexec || exactFDs || (argc == 3 && strcmp(argv[2], "typed-root") == 0);
@@ -694,6 +696,7 @@ int main(int argc, char **argv) {
             }
             int fd = -1, err = -1;
             HerdrRegisteredChild *client = nil;
+            void *hostJob = NULL;
             if (exactFDs) {
                 const char *args[] = {arguments[0].UTF8String, arguments[1].UTF8String, arguments[2].UTF8String, NULL};
                 const char *envp[] = {environment[0].UTF8String, environment[1].UTF8String,
@@ -727,19 +730,39 @@ int main(int argc, char **argv) {
                 __block NSXPCConnection *clientConnection;
                 NSXPCListenerEndpoint *clientEndpoint = clientListener.endpoint;
                 __block atomic_bool lostFirstHop = false;
-                client = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> {
-                    if (!clientEndpoint) return initial;
-                    if (atomic_exchange(&lostFirstHop, false)) {
-                        clientConnection = nil;
-                        return nil; // No receipt yet. The caller must keep the same request.
-                    }
-                    if (!clientConnection) clientConnection = connect_endpoint(clientEndpoint);
-                    return [clientConnection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
-                        atomic_store(&lostFirstHop, true);
-                    }];
-                }, wasmkitImage ? "wasmkit" : "broker-admission-fixture", args, cwdFD, imageFD, envp,
-                   descriptors, 2, &exact, sizeof(exact), &prepareError);
-                assert(client && prepareError == 0);
+                if (hostClient) {
+                    void *scope = herdr_host_registered_scope();
+                    assert(scope);
+                    dispatch_semaphore_t prepared = dispatch_semaphore_create(0);
+                    __block void *lease = NULL;
+                    __block int error = -1;
+                    const char *const *arguments = args, *const *environment = envp;
+                    const herdr_process_descriptor *slots = descriptors;
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        error = herdr_host_prepare_registered_child(scope, "wasmkit", arguments, cwdFD, imageFD, environment,
+                            slots, 2, &exact, sizeof(exact), &lease);
+                        dispatch_semaphore_signal(prepared);
+                    });
+                    dispatch_semaphore_wait(prepared, DISPATCH_TIME_FOREVER);
+                    hostJob = lease;
+                    herdr_host_release_registered_scope(scope);
+                    if (error) fprintf(stderr, "host registered prepare: %d\n", error);
+                    assert(hostJob && error == 0);
+                } else {
+                    client = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> {
+                        if (!clientEndpoint) return initial;
+                        if (atomic_exchange(&lostFirstHop, false)) {
+                            clientConnection = nil;
+                            return nil; // No receipt yet. The caller must keep the same request.
+                        }
+                        if (!clientConnection) clientConnection = connect_endpoint(clientEndpoint);
+                        return [clientConnection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
+                            atomic_store(&lostFirstHop, true);
+                        }];
+                    }, wasmkitImage ? "wasmkit" : "broker-admission-fixture", args, cwdFD, imageFD, envp,
+                       descriptors, 2, &exact, sizeof(exact), &prepareError);
+                    assert(client && prepareError == 0);
+                }
                 assert(fcntl(inherited, F_GETFD) >= 0 && fcntl(cwdFD, F_GETFD) >= 0);
                 if (heldImage) assert(lseek(imageFD, 0, SEEK_CUR) == 3 && close(imageFD) == 0);
             } else {
@@ -751,7 +774,12 @@ int main(int argc, char **argv) {
                 assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
             }
             assert(access(movedMarker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
-            if (client) {
+            if (hostJob) {
+                pid_t admitted = 0, repeated = 0;
+                assert(herdr_host_commit_registered_child(hostJob, &admitted) == 0 && admitted >= 128);
+                assert(herdr_host_commit_registered_child(hostJob, &repeated) == 0 && repeated == admitted);
+                logicalPID = admitted;
+            } else if (client) {
                 pid_t admitted = 0, repeated = 0;
                 if (dropClientCommit) assert([client commit:&admitted] == EINPROGRESS && admitted == 0);
                 assert([client commit:&admitted] == 0 && admitted >= 128);
@@ -765,16 +793,16 @@ int main(int argc, char **argv) {
                 }];
                 assert(code == 0 && logicalPID > 0);
             }
-            if (client) {
+            if (client || hostJob) {
                 int ready = 0;
-                while ((ready = [client peek]) == 0) usleep(10000); // Bound by the fixture's alarm.
-                assert(ready == 1 && [client peek] == 1);
+                while ((ready = hostJob ? herdr_host_peek_registered_child(hostJob) : [client peek]) == 0) usleep(10000);
+                assert(ready == 1 && (hostJob ? herdr_host_peek_registered_child(hostJob) : [client peek]) == 1);
             }
             code = 0;
             while (code == 0) { // A slow receiver may still be on its way to a terminal receipt.
-                if (client) {
+                if (client || hostJob) {
                     int status = -1;
-                    code = [client reap:&status];
+                    code = hostJob ? herdr_host_reap_registered_child(hostJob, &status) : [client reap:&status];
                     if (code == 1) assert(status == W_EXITCODE(127, 0));
                 } else {
                     [initial reapPidV1:logicalPID reply:^(int result, int status) {
@@ -784,10 +812,11 @@ int main(int argc, char **argv) {
                 if (code == 0) usleep(10000);
             }
             assert(code == 1);
-            if (client) {
+            if (client || hostJob) {
                 int status = -1;
-                code = [client reap:&status];
+                code = hostJob ? herdr_host_reap_registered_child(hostJob, &status) : [client reap:&status];
                 assert(status == -1);
+                if (hostJob) herdr_host_release_registered_child(hostJob);
             } else [initial reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
             assert(code == -ECHILD);
             assert(lseek(inherited, 0, SEEK_CUR) == (reexec && !reexecLive && !exactExec ? 2 : 3));
@@ -817,6 +846,7 @@ int main(int argc, char **argv) {
                 preopen ? "process-broker-typed-preopen-ok\n" :
                 reexecLive ? "process-broker-typed-exec-live-fds-ok\n" :
                 exactExec ? "process-broker-typed-exec-exact-fds-ok\n" : reexec ? "process-broker-typed-exec-ok\n" :
+                hostClient ? "process-broker-typed-host-wasmkit-ok\n" :
                 wasmkitImage ? "process-broker-typed-client-wasmkit-ok\n" :
                 heldImage ? "process-broker-typed-client-image-ok\n" :
                 dropClientCommit ? "process-broker-typed-client-reconnect-ok\n" :
