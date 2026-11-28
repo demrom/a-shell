@@ -78,6 +78,11 @@ int32_t ashell_process_pipe(int32_t pair[2]);
 ASHELL_PROCESS_IMPORT("process_dup2")
 int32_t ashell_process_dup2(int32_t source, int32_t target);
 
+/* Query (-1) or set (0 or 1) the guest slot's FD_CLOEXEC metadata. Host
+ * transport flags and status flags belong to a different namespace. */
+ASHELL_PROCESS_IMPORT("process_fd_flags")
+int32_t ashell_process_fd_flags(int32_t fd, int32_t value);
+
 /* Asyncify continuation boundary. Data contains the 8-byte Binaryen cursor
  * and limit followed by the capture area. Returns 0 to the child prelude,
  * the admitted worker PID to the parent, or a negative errno to the parent. */
