@@ -8,11 +8,12 @@
 #include <poll.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern void herdr_extension_connect(void (^)(NSXPCConnection *, NSError *));
 extern void herdr_extension_disconnect(NSXPCConnection *);
-extern int herdr_extension_observe(NSXPCConnection *, pid_t);
+extern int herdr_extension_observe(NSXPCConnection *, pid_t, void (^)(int));
 
 
 static void log_host_library(const char *phase) {
@@ -34,6 +35,8 @@ static void log_host_library(const char *phase) {
 @property(nonatomic, strong) NSFileHandle *completionReader;
 @property(nonatomic, strong) NSFileHandle *completionWriter;
 @property(nonatomic, strong) NSData *completion;
+// Zero: not observed. -1: observed without status. Otherwise kernel status + 1.
+@property(atomic) int executorExit;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
@@ -56,7 +59,7 @@ static void log_host_library(const char *phase) {
 
 static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, int (^)(void));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
-static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
+static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
 
 // The host owns this scope; a caller-supplied UUID selects a record, not a scope.
 // Legacy children have no admission transition and are already dispatched.
@@ -70,6 +73,7 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
 @property(nonatomic) BOOL reaped;
 @property(nonatomic) BOOL exited;
 @property(nonatomic) int status;
+@property(nonatomic) int waitStatus;
 @property(nonatomic, strong) NSData *usage;
 @end
 @implementation BrokerChild
@@ -231,13 +235,13 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
     }
 }
 - (void)waitChild:(BrokerChild *)child token:(NSString *)token consume:(BOOL)consume reply:(void (^)(int, int, NSData *))reply {
-    int status = 0, available = 0, result = -ECHILD;
+    int status = 0, waitStatus = 0, available = 0, result = -ECHILD;
     struct rusage usage;
     NSData *usageData = nil;
     BOOL poll;
     @synchronized (self) { poll = self.children[token] == child && !child.reaped && !child.exited; }
     if (poll) {
-        result = remote_pane_poll_usage(child.job, &status, &usage, &available, NO);
+        result = remote_pane_poll_usage(child.job, &status, &usage, &available, NO, &waitStatus);
         if (result == 1 && available) usageData = [NSData dataWithBytes:&usage length:sizeof(usage)];
     }
     @synchronized (self) {
@@ -247,11 +251,12 @@ static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL);
             if (result == 1 && !child.exited) {
                 child.exited = YES;
                 child.status = status;
+                child.waitStatus = waitStatus;
                 child.usage = usageData;
             }
             if (child.exited) {
                 result = 1;
-                status = child.status;
+                status = consume ? child.waitStatus : child.status;
                 usageData = child.usage;
                 child.reaped = consume;
             }
@@ -438,7 +443,11 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         if (!error && fd < 0) error = EPROTO;
         // A claimed PID is not authority to observe a different OS process.
         if (!error && lease && pane.connection.processIdentifier != workerPid) error = EPROTO;
-        if (!error) error = herdr_extension_observe(pane.connection, workerPid);
+        if (!error) {
+            void (^onExit)(int) = nil;
+            if (lease) onExit = ^(int status) { weak.executorExit = status < 0 ? -1 : status + 1; };
+            error = herdr_extension_observe(pane.connection, workerPid, onExit);
+        }
         if (!error && lease) lease.leasePID = workerPid;
         NSLog(@"Herdr extension prepare: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
         if (error) {
@@ -471,7 +480,7 @@ int herdr_pane_poll(void *job, int *status_out) {
     return herdr_pane_poll_usage(job, status_out, NULL, NULL);
 }
 int herdr_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available) {
-    return remote_pane_poll_usage(job, status_out, usage_out, usage_available, YES);
+    return remote_pane_poll_usage(job, status_out, usage_out, usage_available, YES, NULL);
 }
 static int remote_pane_completion(RemotePane *pane, int *status, struct rusage *usage, int *available) {
     if (!pane.completionReader) return 0;
@@ -495,14 +504,29 @@ static int remote_pane_completion(RemotePane *pane, int *status, struct rusage *
     }
     return record.result == 1 || record.result < 0 ? record.result : -EPROTO;
 }
-static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available, BOOL waitForHangup) {
+static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usage_out, int *usage_available, BOOL waitForHangup, int *waitStatus) {
     if (usage_available) *usage_available = 0;
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane || !status_out) return -EINVAL;
-    // Recover the exact terminal record even after the control plane is gone.
+    // An executor that exits after the runner sent its report does not override
+    // the logical command's status. Read the death notice before probing the
+    // completion socket so a report sent before death is already observable.
+    int executorExit = pane.executorExit;
     int completion = remote_pane_completion(pane, status_out, usage_out, usage_available);
-    if (completion) return completion;
-    if (pane.cancelled) { *status_out = 137; return 1; }
+    if (completion) {
+        if (completion == 1 && waitStatus) *waitStatus = W_EXITCODE(*status_out, 0);
+        return completion;
+    }
+    if (executorExit > 0) {
+        int raw = executorExit - 1;
+        if (WIFSIGNALED(raw)) *status_out = 128 + WTERMSIG(raw);
+        else if (WIFEXITED(raw)) *status_out = WEXITSTATUS(raw);
+        else return -EIO;
+        if (waitStatus) *waitStatus = raw;
+        return 1;
+    }
+    if (executorExit < 0) return -EPIPE;
+    if (pane.cancelled && !waitStatus) { *status_out = 137; return 1; }
     if (pane.interrupted) return -EPIPE;
     // The worker closes its socket streams before publishing completion. A
     // hangup is observable even with unread output; keep polling local until
@@ -517,7 +541,10 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
     __block int result = -EPIPE;
     [pane.proxy pollUsage:^(int value, int status, NSData *usage) {
         result = value;
-        if (value == 1) *status_out = status;
+        if (value == 1) {
+            *status_out = status;
+            if (waitStatus) *waitStatus = W_EXITCODE(status, 0);
+        }
         if (value == 1 && usage.length == sizeof(struct rusage)) {
             if (usage_out) memcpy(usage_out, usage.bytes, sizeof(struct rusage));
             if (usage_available) *usage_available = 1;

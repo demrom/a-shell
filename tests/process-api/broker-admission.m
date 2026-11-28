@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <sys/wait.h>
 
 // Foundation supplies both XPC connections. Only process allocation and
 // retirement (ExtensionFoundation in the app) are substituted on macOS.
@@ -12,6 +13,7 @@ static NSXPCListenerEndpoint *workerEndpoint;
 static NSXPCConnection *workerConnection;
 static atomic_uint workerDisconnects;
 static atomic_uint workerObservations;
+static void (^executorExit)(int);
 static void (^unused_terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *)) = ^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) { abort(); };
 void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
     workerConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:workerEndpoint];
@@ -19,9 +21,11 @@ void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
     workerConnection.exportedObject = herdr_spawn_broker(unused_terminal);
     reply(workerConnection, nil);
 }
-int herdr_extension_observe(NSXPCConnection *connection, pid_t pid) {
+int herdr_extension_observe(NSXPCConnection *connection, pid_t pid, void (^onExit)(int)) {
     atomic_fetch_add(&workerObservations, 1);
-    return connection && pid == getpid() && pid == connection.processIdentifier ? 0 : ESRCH;
+    if (!connection || pid != getpid() || pid != connection.processIdentifier) return ESRCH;
+    executorExit = onExit;
+    return 0;
 }
 void herdr_extension_disconnect(NSXPCConnection *connection) {
     atomic_fetch_add(&workerDisconnects, 1);
@@ -66,6 +70,10 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
     atomic_store(&writer, inherited);
     int fd = open("worker-entered", O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd < 0 || write(fd, "B", 1) != 1 || close(fd)) return 90;
+    if (ios_getenv("HERDR_FIXTURE_HOLD_EXIT")) {
+        char byte;
+        if (read(fileno(thread_stdin), &byte, 1) != 1) return 91;
+    }
     return 3;
 }
 
@@ -83,6 +91,8 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(nonatomic) BOOL beforeClaim;
 @property(nonatomic) BOOL invalidCompletion;
 @property(nonatomic) BOOL wrongPeerPID;
+@property(nonatomic) BOOL simulateExecutorDeath;
+@property(nonatomic) int executorStatus;
 @end
 @implementation DropCommitReply
 - (id)forwardingTargetForSelector:(SEL)selector {
@@ -113,6 +123,14 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
         if (error) { reply(error); return; }
         for (unsigned i = 0; i < 100 && access(self.marker.fileSystemRepresentation, F_OK); i++) usleep(10000);
         assert(access(self.marker.fileSystemRepresentation, F_OK) == 0);
+        if (self.simulateExecutorDeath) {
+            // The co-process fixture cannot kill just the worker. The real
+            // kqueue source is tested independently by worker-observer.swift.
+            assert(executorExit);
+            executorExit(self.executorStatus);
+            [connection invalidate];
+            return;
+        }
         // Observe only from within the worker. No host poll has fetched exit.
         __block int done = 0;
         for (unsigned i = 0; i < 100 && !done; i++) {
@@ -137,7 +155,9 @@ int main(int argc, char **argv) {
         bool dropBeforeClaim = argc == 3 && strcmp(argv[2], "drop-before-claim") == 0;
         bool invalidCompletion = argc == 3 && strcmp(argv[2], "invalid-completion") == 0;
         bool wrongPeerPID = argc == 3 && strcmp(argv[2], "wrong-peer-pid") == 0;
-        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID);
+        bool missingDeathStatus = argc == 3 && strcmp(argv[2], "death-unobserved-status") == 0;
+        bool simulateExecutorDeath = missingDeathStatus || (argc == 3 && strcmp(argv[2], "executor-death") == 0);
+        assert(argc == 2 || legacy || dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath);
         signal(SIGALRM, deadline);
         alarm(12);
         joinMainThread = false;
@@ -146,13 +166,15 @@ int main(int argc, char **argv) {
         NSString *marker = [cwd stringByAppendingPathComponent:@"worker-entered"];
         NSObject<HerdrPaneWire> *service = herdr_worker_service();
         id workerService = service;
-        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID) {
+        if (dropWorkerReply || dropBeforeClaim || invalidCompletion || wrongPeerPID || simulateExecutorDeath) {
             DropCommitReply *fault = [DropCommitReply new];
             fault.worker = service;
             fault.marker = marker;
             fault.beforeClaim = dropBeforeClaim;
             fault.invalidCompletion = invalidCompletion;
             fault.wrongPeerPID = wrongPeerPID;
+            fault.simulateExecutorDeath = simulateExecutorDeath;
+            fault.executorStatus = missingDeathStatus ? -1 : SIGKILL;
             workerService = fault;
         }
         EndpointDelegate *worker __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
@@ -196,7 +218,9 @@ int main(int argc, char **argv) {
         assert(code == refusal && decision == 0);
         [initial releaseChild:refused.UUIDString];
         assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
-        [initial prepareChildV1:request command:@"broker-admission-fixture" cwd:cwd env:@[[NSString stringWithFormat:@"HOME=%@", home]]
+        NSMutableArray<NSString *> *environment = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"HOME=%@", home]];
+        if (simulateExecutorDeath) [environment addObject:@"HERDR_FIXTURE_HOLD_EXIT=1"];
+        [initial prepareChildV1:request command:@"broker-admission-fixture" cwd:cwd env:environment
                            cols:80 rows:24 tty:NO separateStderr:YES reply:^(int result, NSFileHandle *stream, NSFileHandle *stderrStream) {
             code = result; output = stream; errors = stderrStream;
         }];
@@ -244,7 +268,7 @@ int main(int argc, char **argv) {
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
         }
-        if (dropWorkerReply) {
+        if (dropWorkerReply || simulateExecutorDeath) {
             [initial commitChildV1:request reply:^(int result) { code = result; }];
             assert(code == 0);
             [first invalidate];
@@ -256,12 +280,15 @@ int main(int argc, char **argv) {
             assert(code == 0);
             struct pollfd pending = { .fd = fd, .events = POLLIN };
             assert(poll(&pending, 1, 0) == 0); // The extra writer still suppresses EOF.
-            [recovered reapChildV1:request reply:^(int result, int status) { code = result; if (result == 1) assert(status == 3); }];
-            assert(code == 1);
+            [recovered reapChildV1:request reply:^(int result, int status) {
+                code = result;
+                if (result == 1) assert(status == (simulateExecutorDeath ? SIGKILL : W_EXITCODE(3, 0)));
+            }];
+            assert(code == (missingDeathStatus ? -EPIPE : 1));
             [recovered reapChildV1:request reply:^(int result, int status) { code = result; }];
-            assert(code == -ECHILD);
+            assert(code == (missingDeathStatus ? -EPIPE : -ECHILD));
             assert([[NSData dataWithContentsOfFile:marker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
-            const char *line = "process-broker-final-hop-status-ok\n";
+            const char *line = simulateExecutorDeath ? "process-broker-executor-death-ok\n" : "process-broker-final-hop-status-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));
             _Exit(0);
         }
@@ -298,10 +325,10 @@ int main(int argc, char **argv) {
         dispatch_group_t reaps = dispatch_group_create();
         __block int firstReap = -1, secondReap = -1;
         dispatch_group_async(reaps, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            [recovered reapChildV1:request reply:^(int result, int value) { firstReap = result; if (result == 1) assert(value == 3); }];
+            [recovered reapChildV1:request reply:^(int result, int value) { firstReap = result; if (result == 1) assert(value == W_EXITCODE(3, 0)); }];
         });
         dispatch_group_async(reaps, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            [racing reapChildV1:request reply:^(int result, int value) { secondReap = result; if (result == 1) assert(value == 3); }];
+            [racing reapChildV1:request reply:^(int result, int value) { secondReap = result; if (result == 1) assert(value == W_EXITCODE(3, 0)); }];
         });
         assert(dispatch_group_wait(reaps, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
         assert((firstReap == 1 && secondReap == -ECHILD) || (firstReap == -ECHILD && secondReap == 1));
