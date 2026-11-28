@@ -903,6 +903,7 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
     private var webAssemblyProcessDirectory: String?
     private var webAssemblyProcessGeneration: UInt64 = 0
     private var webAssemblyProcessDescriptors: [Int32: Int32] = [:]
+    private var webAssemblyPreopensIssued = false
     // Wasmer uses 3 and 4 as placeholders for path-only preopens, not as handles.
     private var webAssemblyNextProcessHandle: Int32 = 1024
     private var webAssemblyDescriptorReply: (@MainActor (String?) -> Void)?
@@ -6552,6 +6553,8 @@ extension SceneDelegate: WKUIDelegate {
         let fd: Int32?
         let length: Int?
         let data: String?
+        let flags: Int32?
+        let follow: Bool?
     }
 
     private func webAssemblyProcessError(_ error: Int32) -> String {
@@ -6560,6 +6563,7 @@ extension SceneDelegate: WKUIDelegate {
         case E2BIG: wasi = 1
         case EACCES: wasi = 2
         case EAGAIN: wasi = 6
+        case EALREADY: wasi = 7
         case EBADF: wasi = 8
         case ECHILD: wasi = 12
         case EEXIST: wasi = 20
@@ -6581,6 +6585,7 @@ extension SceneDelegate: WKUIDelegate {
         case EPIPE: wasi = 64
         case ESRCH: wasi = 71
         case ETIMEDOUT: wasi = 73
+        case ENOTCAPABLE: wasi = 76
         default: wasi = 29
         }
         return "-\(wasi) 0"
@@ -6589,6 +6594,7 @@ extension SceneDelegate: WKUIDelegate {
     private func discardWebAssemblyChildren() {
         webAssemblyProcessGeneration &+= 1
         webAssemblyProcessDirectory = nil
+        webAssemblyPreopensIssued = false
         for fd in webAssemblyProcessDescriptors.values { _ = close(fd) }
         webAssemblyProcessDescriptors.removeAll()
         // Do not recycle handles after an interrupted command. An old queued
@@ -6630,6 +6636,45 @@ extension SceneDelegate: WKUIDelegate {
         let flags = rights | O_CLOEXEC
         let fd = flags & O_CREAT != 0 ? open(path, flags, 0o644) : open(path, flags)
         return fd < 0 ? -errno : allocateWebAssemblyProcessHandle(fd)
+    }
+
+    private func webAssemblyOpenPreopens() -> (error: Int32, cwd: Int32, root: Int32) {
+        guard let directory = webAssemblyProcessDirectory else { return (EINTR, -1, -1) }
+        guard !webAssemblyPreopensIssued else { return (EALREADY, -1, -1) }
+        guard webAssemblyProcessDescriptors.count <= Self.webAssemblyProcessDescriptorLimit - 2,
+              webAssemblyNextProcessHandle <= Int32.max - 2 else { return (EMFILE, -1, -1) }
+        // Open the trusted launch directories once. Subsequent guest path
+        // operations use these descriptions, not the now-advisory labels.
+        let cwd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard cwd >= 0 else { return (errno, -1, -1) }
+        let root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard root >= 0 else {
+            let error = errno
+            _ = close(cwd)
+            return (error, -1, -1)
+        }
+        webAssemblyPreopensIssued = true
+        return (0, allocateWebAssemblyProcessHandle(cwd), allocateWebAssemblyProcessHandle(root))
+    }
+
+    private func webAssemblyOpenAt(_ directory: Int32, path: String, rights: Int32) -> Int32 {
+        guard let base = webAssemblyProcessDescriptors[directory] else { return -EBADF }
+        guard !path.utf8.contains(0) else { return -EINVAL }
+        let supported = O_ACCMODE | O_CREAT | O_EXCL | O_DIRECTORY | O_TRUNC | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_SYNC
+        guard rights & ~supported == 0, rights & O_ACCMODE != O_ACCMODE else { return -EINVAL }
+        guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
+              webAssemblyNextProcessHandle < Int32.max else { return -EMFILE }
+        let flags = rights | O_RESOLVE_BENEATH | O_CLOEXEC
+        let fd = flags & O_CREAT != 0 ? openat(base, path, flags, 0o644) : openat(base, path, flags)
+        return fd < 0 ? -errno : allocateWebAssemblyProcessHandle(fd)
+    }
+
+    private func webAssemblyStatAt(_ directory: Int32, path: String, follow: Bool) -> (error: Int32, attributes: stat) {
+        var info = stat()
+        guard let base = webAssemblyProcessDescriptors[directory] else { return (EBADF, info) }
+        guard !path.utf8.contains(0) else { return (EINVAL, info) }
+        let flags = AT_RESOLVE_BENEATH | (follow ? 0 : AT_SYMLINK_NOFOLLOW)
+        return fstatat(base, path, &info, flags) == 0 ? (0, info) : (errno, info)
     }
 
     private func webAssemblyCloseFile(_ input: String) -> Int32 {
@@ -6703,6 +6748,23 @@ extension SceneDelegate: WKUIDelegate {
             return reply(webAssemblyProcessError(EINTR))
         }
         switch request.op {
+        case "preopens":
+            let result = webAssemblyOpenPreopens()
+            return reply(result.error == 0 ? "0 \(result.cwd) \(result.root)" : webAssemblyProcessError(result.error))
+        case "open-at":
+            guard let directory = request.fd, let path = request.path, let flags = request.flags else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            let handle = webAssemblyOpenAt(directory, path: path, rights: flags)
+            return reply(handle >= 0 ? "0 \(handle)" : webAssemblyProcessError(-handle))
+        case "stat-at":
+            guard let directory = request.fd, let path = request.path, let follow = request.follow else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            let result = webAssemblyStatAt(directory, path: path, follow: follow)
+            guard result.error == 0 else { return reply(webAssemblyProcessError(result.error)) }
+            let encoded = Data(String(describing: result.attributes).utf8).base64EncodedString()
+            return reply("0 0 \(encoded)")
         case "kill":
             guard let child = request.child, let signal = request.signal, (0..<65).contains(signal) else {
                 return reply(webAssemblyProcessError(EINVAL))

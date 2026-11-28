@@ -31,12 +31,12 @@ function wakeUpWorker(chunkSize) {
 	}
 }
 
-function executeWebAssembly(bufferString, args, cwd, tty, env) {
+function executeWebAssembly(bufferString, args, cwd, tty, env, { ownedPreopens = false } = {}) {
 	inputString = '';
 	commandIsRunning = true;
 	// create a webWorker to run webAssembly code:
 	const generation = globalThis.ashellProcessGeneration;
-	wasmWorker.postMessage([bufferString, args, cwd, tty, env, sab, generation]);
+	wasmWorker.postMessage([bufferString, args, cwd, tty, env, sab, generation, ownedPreopens]);
 	let result = "";
 	
 	// Dealing with communications with the system:

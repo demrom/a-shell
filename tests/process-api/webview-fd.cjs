@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
@@ -14,6 +14,9 @@ let worker, terminal;
 let bytes = Buffer.alloc(0);
 const open = new Set();
 const stdout = [];
+const stat = (mode, size) => `stat(st_mode: ${mode}, st_ino: 42, st_nlink: 1, st_size: ${size}, ` +
+    'st_atimespec: timespec(tv_sec: 1, tv_nsec: 0), st_mtimespec: timespec(tv_sec: 1, tv_nsec: 0), ' +
+    'st_ctimespec: timespec(tv_sec: 1, tv_nsec: 0))';
 const page = vm.createContext({
     Tarp: { require() {} },
     require: requireBundle,
@@ -30,6 +33,22 @@ const page = vm.createContext({
             if (op === 'commandTerminated') {
                 terminal = { status: Number(value), diagnostic: [payload, length, ...rest].filter(v => v !== undefined).join('\n') };
                 return '';
+            }
+            if (mode === 'preopen') {
+                const handle = Number(value);
+                if (op === 'fstat') {
+                    assert.ok(open.has(handle));
+                    return handle === 202 ? stat(33188, 1) : stat(16832, 0);
+                }
+                if (op === 'read') {
+                    assert.equal(handle, 202);
+                    assert.ok(open.has(handle));
+                    return Buffer.from('R').toString('base64');
+                }
+                if (op === 'close') {
+                    assert.ok(open.delete(handle));
+                    return '0';
+                }
             }
             if (mode === 'table') {
                 if (op === 'stat') {
@@ -60,6 +79,28 @@ const page = vm.createContext({
         assert.equal(request.generation, '19');
         calls.push(request.op);
         switch (request.op) {
+        case 'preopens':
+            assert.equal(mode, 'preopen');
+            assert.equal(open.size, 0);
+            open.add(200);
+            open.add(201);
+            return '0 200 201';
+        case 'open-at':
+            assert.equal(mode, 'preopen');
+            assert.equal(request.fd, 200);
+            assert.ok(open.has(request.fd));
+            assert.equal(request.flags, 0);
+            if (request.path === '../outside') return '-76 0';
+            assert.equal(request.path, 'fixture');
+            open.add(202);
+            return '0 202';
+        case 'stat-at':
+            assert.equal(mode, 'preopen');
+            assert.equal(request.fd, 200);
+            assert.ok(open.has(request.fd));
+            assert.equal(request.path, 'fixture');
+            assert.equal(request.follow, true);
+            return `0 0 ${Buffer.from(stat(33188, 1)).toString('base64')}`;
         case 'pipe':
             if (mode === 'errors' && calls.length === 1) {
                 open.add(104);
@@ -117,7 +158,8 @@ const page = vm.createContext({
 });
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
-page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['pipe'], '/tmp', 0, { PATH: '/bin' });
+page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['pipe'], '/tmp', 0,
+    { PATH: '/bin' }, { ownedPreopens: mode === 'preopen' });
 const guest = vm.createContext({
     ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, btoa,
     importScripts() {},
@@ -142,6 +184,7 @@ const expected = {
     errors: ['process-fd-errors-ok\n', ['pipe', 'close', 'pipe', 'close', 'dup', 'close', 'close']],
     flags: ['process-fd-flags-ok\n', ['pipe', 'dup', 'close', 'dup', 'close', 'close', 'close']],
     'fork-exec-rejected': ['process-fork-exec-rejected\n', ['spawn']],
+    preopen: ['process-webview-preopen-ok\n', ['preopens', 'stat-at', 'open-at', 'open-at']],
 };
 assert.equal(Buffer.from(stdout).toString(), expected[mode][0]);
 assert.deepEqual(calls, expected[mode][1]);
