@@ -12,8 +12,8 @@ case $mode in
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
     fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection|resources) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
-    timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make) fixtures= ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -145,9 +145,24 @@ case $mode in
         [ "$installed" -gt 0 ] || failed=1
         printf '%s\n' "$failed" > result
         exit "$failed" ;;
-    gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup)
+    gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make)
         case $engines in wasm|wasmkit) ;; *) printf 'Specify one engine\n' >&2; exit 2 ;; esac
         case $mode in
+            gnu-make)
+                payload="$PWD/gnu-make.wasm"
+                run make-version "$engines" "$payload" --version
+                if ! grep -qx 0 make-version.status || ! grep -qx 'GNU Make 4.4.1' make-version.out || [ -s make-version.err ]; then
+                    failed=1
+                else
+                    chmod +x "$payload" control.wasm
+                    printf 'wasm-child:\n\t%s\nnative-child:\n\t%s\n' './control.wasm' 'echo process-make-native-ok' > Makefile
+                    touch -t 200001010000 Makefile
+                    printf '%s\n' process-control-ok process-make-native-ok > expected-native
+                    run make-recipes "$engines" "$PWD/run-on-worker.wasm" "$payload" -sk -f "$PWD/Makefile" wasm-child native-child
+                    if ! grep -qx 0 make-recipes.status || ! diff expected-native make-recipes.out || [ -s make-recipes.err ]; then
+                        failed=1
+                    fi
+                fi ;;
             gnu-env)
                 printf '%s\n' "value with spaces|a' b|" > expected-native
                 run "$engines-$mode" "$engines" "$HOME/Documents/bin/gnu-env.wasm3" PROCESS_API='value with spaces' dash -c \
