@@ -11,8 +11,7 @@ int main(void) {
     short flags = -1;
     if (posix_spawnattr_getflags(&attributes, &flags) != 0 || flags != 0) return 91;
     if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_USEVFORK) != 0) return 92;
-    const short unsupported[] = {POSIX_SPAWN_RESETIDS, POSIX_SPAWN_SETPGROUP,
-        POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK, POSIX_SPAWN_SETSCHEDPARAM, POSIX_SPAWN_SETSCHEDULER};
+    const short unsupported[] = {POSIX_SPAWN_RESETIDS, POSIX_SPAWN_SETSCHEDPARAM, POSIX_SPAWN_SETSCHEDULER};
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i) {
         if (posix_spawnattr_setflags(&attributes, unsupported[i]) != EINVAL) return 93;
     }

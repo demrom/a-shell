@@ -12,8 +12,9 @@ case $mode in
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
     fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection|resources) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
+    child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session) fixtures="$mode:child-setup:0" ;;
     timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -234,6 +235,13 @@ if [ -z "$fixtures" ]; then
     printf '%s\n' "$failed" > result
     exit "$failed"
 fi
+case $mode in
+    child-setup-*)
+        mkdir setup-child
+        printf 'C\n' > setup-child/child-only
+        cp child-setup-image.wasm setup-child/
+        chmod +x setup-child/child-setup-image.wasm ;;
+esac
 for engine in $engines; do
     run "$engine-control" "$engine" "$PWD/control.wasm"
     if ! grep -qx 0 "$engine-control.status" ||
@@ -247,9 +255,15 @@ for engine in $engines; do
         name=${fixture%%:*}
         module=${fixture#*:}
         expected=${module#*:}
-        run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm"
+        case $mode in
+            child-setup-*) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" "${mode##*-}" ;;
+            *) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" ;;
+        esac
         case $mode in
             bootstrap|overlay) reference='expected-worker' ;;
+            child-setup-*)
+                reference='expected-fixture'
+                printf 'process-child-setup-ok\n' > "$reference" ;;
             *)
                 reference='expected-fixture'
                 printf 'process-%s-ok\n' "$name" > "$reference"

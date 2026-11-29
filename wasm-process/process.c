@@ -83,7 +83,32 @@ static int search_image(const char *file, int (*run)(const char *, const void *)
 }
 #endif
 
+#define SPAWN_SETUP_FLAGS (POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
+
 #ifdef ASHELL_WASI_IMAGE_SPAWN
+int ashell_signal_hangup_ignored(int value);
+
+static int encode_spawn_setup(posix_spawn_file_actions_t *encoded,
+                              const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes) {
+    size_t count = actions ? actions->count : 0;
+    if (count > ASHELL_PROCESS_MAX_VECTOR - 3) return E2BIG;
+    ashell_process_action *copy = malloc((count + 3) * sizeof(*copy));
+    if (!copy) return ENOMEM;
+    if (count) memcpy(copy, actions->actions, count * sizeof(*copy));
+    short flags = attributes->flags;
+    sigset_t mask = 0, ignored = 0;
+    if (ashell_spawn_signals) ashell_spawn_signals(&mask, &ignored);
+    else if (ashell_signal_hangup_ignored(-1) == 1) ignored = 1;
+    if (flags & POSIX_SPAWN_SETSIGMASK) mask = attributes->sigmask;
+    if (flags & POSIX_SPAWN_SETSIGDEF) ignored &= ~attributes->sigdefault;
+    int group = flags & POSIX_SPAWN_SETSID ? 2 : flags & POSIX_SPAWN_SETPGROUP ? 1 : 0;
+    copy[count++] = (ashell_process_action){ASHELL_PROCESS_SPAWN_GROUP, group, group == 1 ? attributes->pgroup : 0};
+    copy[count++] = (ashell_process_action){ASHELL_PROCESS_SPAWN_MASK, (uint32_t)mask, (uint32_t)(mask >> 32)};
+    copy[count++] = (ashell_process_action){ASHELL_PROCESS_SPAWN_IGNORE, (uint32_t)ignored, (uint32_t)(ignored >> 32)};
+    *encoded = (posix_spawn_file_actions_t){copy, count};
+    return 0;
+}
+
 struct spawn_image_request {
     const ashell_process_slice *args, *env;
     uint32_t argc, envc;
@@ -109,7 +134,20 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
                        char *const envp[], uint32_t flags, int image_spawn) {
     if (!path || !argv || !argv[0]) return EINVAL;
     // USEVFORK is a hint. Broker admission never duplicates the guest.
-    if (attributes && (attributes->flags & ~POSIX_SPAWN_USEVFORK)) return ENOTSUP;
+    short setup = attributes ? attributes->flags & SPAWN_SETUP_FLAGS : 0;
+    if (attributes && (attributes->flags & ~(SPAWN_SETUP_FLAGS | POSIX_SPAWN_USEVFORK))) return ENOTSUP;
+    if ((setup & (POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP)) == (POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP)) return EINVAL;
+#ifdef ASHELL_WASI_IMAGE_SPAWN
+    posix_spawn_file_actions_t encoded = {0};
+    if (setup) {
+        if (!image_spawn) return ENOTSUP;
+        int error = encode_spawn_setup(&encoded, actions, attributes);
+        if (error) return error;
+        actions = &encoded;
+    }
+#else
+    if (setup) return ENOTSUP;
+#endif
     ashell_process_slice *args = NULL, *env = NULL;
     uint32_t argc, envc;
     int error = pack_vector(argv, &args, &argc);
@@ -123,7 +161,7 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
             error = search ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
             // A bare name can select the signed command table. Never retry a denied explicit path.
             if (search && (error == ENOENT || error == EACCES)) {
-                int result = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+                int result = setup ? ENOTSUP : -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
                                                    actions ? actions->actions : NULL, actions ? actions->count : 0,
                                                    flags, &pid);
                 if (result != ENOENT) error = result;
@@ -141,6 +179,9 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
     }
     free(env);
     free(args);
+#ifdef ASHELL_WASI_IMAGE_SPAWN
+    free(encoded.actions);
+#endif
     return error;
 }
 
@@ -155,12 +196,12 @@ int posix_spawnp(pid_t *child, const char *file, const posix_spawn_file_actions_
 }
 
 int posix_spawnattr_init(posix_spawnattr_t *attributes) {
-    attributes->flags = 0;
+    *attributes = (posix_spawnattr_t){0};
     return 0;
 }
 
 int posix_spawnattr_destroy(posix_spawnattr_t *attributes) {
-    attributes->flags = 0;
+    *attributes = (posix_spawnattr_t){0};
     return 0;
 }
 
@@ -170,8 +211,39 @@ int posix_spawnattr_getflags(const posix_spawnattr_t *attributes, short *flags) 
 }
 
 int posix_spawnattr_setflags(posix_spawnattr_t *attributes, short flags) {
-    if (flags & ~POSIX_SPAWN_USEVFORK) return EINVAL;
+    if (flags & ~(SPAWN_SETUP_FLAGS | POSIX_SPAWN_USEVFORK)) return EINVAL;
     attributes->flags = flags;
+    return 0;
+}
+
+int posix_spawnattr_getpgroup(const posix_spawnattr_t *attributes, pid_t *group) {
+    *group = attributes->pgroup;
+    return 0;
+}
+
+int posix_spawnattr_setpgroup(posix_spawnattr_t *attributes, pid_t group) {
+    if (group < 0) return EINVAL;
+    attributes->pgroup = group;
+    return 0;
+}
+
+int posix_spawnattr_getsigmask(const posix_spawnattr_t *attributes, sigset_t *mask) {
+    *mask = attributes->sigmask;
+    return 0;
+}
+
+int posix_spawnattr_setsigmask(posix_spawnattr_t *attributes, const sigset_t *mask) {
+    attributes->sigmask = *mask;
+    return 0;
+}
+
+int posix_spawnattr_getsigdefault(const posix_spawnattr_t *attributes, sigset_t *signals) {
+    *signals = attributes->sigdefault;
+    return 0;
+}
+
+int posix_spawnattr_setsigdefault(posix_spawnattr_t *attributes, const sigset_t *signals) {
+    attributes->sigdefault = *signals;
     return 0;
 }
 
@@ -230,6 +302,10 @@ pid_t wait(int *status) {
 // local; only SIG_IGN for SIGHUP needs to survive an image switch.
 int ashell_signal_hangup_ignored(int value) {
     return ashell_process_control(ASHELL_PROCESS_IGNORE_HUP, 0, value);
+}
+
+int ashell_spawn_signal_state(int word) {
+    return ashell_process_control(ASHELL_PROCESS_SPAWN_SIGNAL_STATE, word, 0);
 }
 
 int kill(pid_t child, int signal) {

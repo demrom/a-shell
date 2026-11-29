@@ -107,6 +107,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 // retains the receipt until releaseChild or destruction of the scope.
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
 - (void)prepareRegisteredChildV2:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
+- (void)prepareWASIChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply;
 - (void)commitChildV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Only the worker connection associated with the parked pane may claim.
 - (void)claimPaneCommitV1:(NSUUID *)request reply:(void (^)(int))reply;
@@ -140,6 +141,9 @@ static inline NSXPCInterface * _Nonnull herdr_spawn_broker_wire_interface(void) 
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(HerdrSpawnBrokerWire)];
     [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
                forSelector:@selector(prepareRegisteredChildV2:image:argv:cwd:env:handles:slots:executable:continuation:reply:)
+             argumentIndex:5 ofReply:NO];
+    [interface setClasses:[NSSet setWithObjects:NSArray.class, NSFileHandle.class, nil]
+               forSelector:@selector(prepareWASIChildV1:image:argv:cwd:env:handles:slots:executable:setup:reply:)
              argumentIndex:5 ofReply:NO];
     return interface;
 }
