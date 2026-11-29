@@ -1,5 +1,7 @@
 #import "PaneWire.h"
 #import "ios_system/ios_system.h"
+#include "ios_spawn.h"
+
 #include "herdr_pane.h"
 #include <unistd.h>
 #include <stdlib.h>
@@ -8,6 +10,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <locale.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -97,8 +100,26 @@ static int check_documents_write(NSURL *documents, NSString *probe) {
 }
 @end
 
+// This translation unit reports and signals the kernel executor, never the
+// logical process ID exported by ios_system to native programs.
+#define getpid() ((pid_t)NSProcessInfo.processInfo.processIdentifier)
+
+@class HerdrRegisteredChild;
 static id<HerdrSpawnBrokerWire> spawnBroker;
 static BrokerAttachment *boundBroker;
+static NSMutableDictionary<NSNumber *, HerdrRegisteredChild *> *nativeChildren;
+static _Atomic(pid_t) logicalWorkerPID;
+static pthread_mutex_t nativeSignalLock = PTHREAD_MUTEX_INITIALIZER;
+static BOOL nativeSignalSetup;
+static ios_worker_spawn_setup nativeSignals;
+static sigset_t pendingNativeSignals;
+static pthread_t nativeCommandThread;
+
+static void signal_executor(int signal) {
+    int (*send)(int) = dlsym(RTLD_DEFAULT, "ios_signal_executor");
+    if (send) send(signal);
+    else kill(getpid(), signal);
+}
 
 #define HERDR_REGISTERED_CHILD_IMPLEMENTATION
 #import "RegisteredChild.h"
@@ -117,7 +138,7 @@ static int worker_prepare_registered_child(const char *image, const char *const 
         NSData *attributes = setup ? [NSData dataWithBytes:setup length:sizeof(*setup)] : nil;
         HerdrRegisteredChild *child = prepare_registered_child(^id<HerdrSpawnBrokerWire> {
             return attachment ? [attachment proxy] : fallback;
-        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, attributes, &error);
+        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, attributes, nil, &error);
         if (child) *out = (__bridge_retained void *)child;
         return error;
     }
@@ -146,6 +167,122 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
         [[attachment proxy] processControlV1:operation target:target value:value reply:^(int status) { result = status; }];
         return result;
     }
+}
+
+static id<HerdrSpawnBrokerWire> native_broker(BrokerAttachment **attachment, id<HerdrSpawnBrokerWire> *fallback) {
+    @synchronized (BrokerAttachment.class) { *attachment = boundBroker; *fallback = spawnBroker; }
+    return *attachment ? [*attachment proxy] : *fallback;
+}
+
+__attribute__((used, visibility("default")))
+int ashell_worker_native_process_control(int operation, pid_t target, int value) {
+    @autoreleasepool {
+        pid_t cached = atomic_load(&logicalWorkerPID);
+        if (operation == HERDR_PROCESS_GETPID && cached > 0) return cached;
+        BrokerAttachment *attachment;
+        id<HerdrSpawnBrokerWire> fallback;
+        id<HerdrSpawnBrokerWire> broker = native_broker(&attachment, &fallback);
+        if (!broker) return -EPIPE; // Never escape to a kernel PID after losing the lease.
+        __block int result = -EPIPE;
+        [broker processControlV1:operation target:target value:value reply:^(int status) { result = status; }];
+        if (operation == HERDR_PROCESS_GETPID && result > 0) atomic_store(&logicalWorkerPID, result);
+        return result;
+    }
+}
+
+__attribute__((used, visibility("default")))
+int ashell_worker_posix_spawn(pid_t *pid, const char *image, const char *const *argv, const char *const *envp,
+                             int cwd, const int *fds, const ios_worker_spawn_setup *setup) {
+    if (!pid || !setup || !fds) return EINVAL;
+    @autoreleasepool {
+        BrokerAttachment *attachment;
+        id<HerdrSpawnBrokerWire> fallback;
+        if (!native_broker(&attachment, &fallback)) return attachment ? EPIPE : ENOTSUP;
+        herdr_process_descriptor streams[] = {{.fd = fds[0], .slot = 0}, {.fd = fds[1], .slot = 1}, {.fd = fds[2], .slot = 2}};
+        NSData *attributes = [NSData dataWithBytes:setup length:sizeof(*setup)];
+        int error;
+        HerdrRegisteredChild *child = prepare_registered_child(^id<HerdrSpawnBrokerWire> {
+            return attachment ? [attachment proxy] : fallback;
+        }, image, argv, cwd, -1, envp, streams, 3, NULL, 0, nil, nil, attributes, &error);
+        if (!child) return error;
+        pid_t logical;
+        do { error = [child commit:&logical]; } while (error == EINPROGRESS);
+        if (!error) @synchronized (BrokerAttachment.class) {
+            if (!nativeChildren) nativeChildren = [NSMutableDictionary new];
+            nativeChildren[@(logical)] = child;
+            *pid = logical;
+        }
+        return error;
+    }
+}
+
+// Poll only this producer's committed native children. The broker serializes
+// the actual reap and checks ownership; a logical group is not a wait grant.
+__attribute__((used, visibility("default")))
+pid_t ashell_worker_poll_spawn(pid_t selector, int *status, int peek, struct rusage *usage, int *available) {
+    @autoreleasepool {
+        NSDictionary<NSNumber *, HerdrRegisteredChild *> *snapshot;
+        @synchronized (BrokerAttachment.class) { snapshot = [nativeChildren copy]; }
+        if (!snapshot && selector < 128) return -ENOTSUP;
+        if (selector == INT_MIN) return -EINVAL;
+        int group = 0;
+        if (selector <= 0 && selector != -1) {
+            group = selector ? -selector : ashell_worker_native_process_control(HERDR_PROCESS_GETPGID, 0, 0);
+            if (group < 0) return group;
+        }
+        BOOL running = NO;
+        for (NSNumber *key in snapshot) {
+            pid_t pid = key.intValue;
+            if (selector > 0 && selector != pid) continue;
+            if (group && ashell_worker_native_process_control(HERDR_PROCESS_GETPGID, pid, 0) != group) continue;
+            HerdrRegisteredChild *child = snapshot[key];
+            int packed;
+            int result = peek ? [child peek] : [child reap:&packed usage:usage available:available];
+            if ((!peek && result > 0) || result == -ECHILD || result == -ESRCH) @synchronized (BrokerAttachment.class) {
+                if (nativeChildren[key] == child) [nativeChildren removeObjectForKey:key];
+            }
+            if (result == 0) running = YES;
+            else if (result > 0) { if (!peek && status) *status = packed; return pid; }
+            else if (result != -ECHILD && result != -ESRCH) return result;
+        }
+        return running ? 0 : -ECHILD;
+    }
+}
+
+__attribute__((used, visibility("default")))
+int ashell_worker_enter_native_spawn(void) {
+    pthread_mutex_lock(&nativeSignalLock);
+    int error = 0;
+    sigset_t pending = 0;
+    if (nativeSignalSetup) {
+        struct sigaction action = {0};
+        sigemptyset(&action.sa_mask);
+        for (int number = 1; number < NSIG; number++) {
+            if (number == SIGKILL || number == SIGSTOP) continue;
+            if (sigismember(&nativeSignals.default_signals, number) == 1) action.sa_handler = SIG_DFL;
+            else if (sigismember(&nativeSignals.ignored_signals, number) == 1) action.sa_handler = SIG_IGN;
+            else continue;
+            if (sigaction(number, &action, NULL)) { error = errno; break; }
+        }
+        if (!error) error = pthread_sigmask(SIG_SETMASK, &nativeSignals.signal_mask, NULL);
+        if (!error) {
+            nativeCommandThread = pthread_self();
+            pending = pendingNativeSignals;
+            sigemptyset(&pendingNativeSignals);
+        }
+    }
+    pthread_mutex_unlock(&nativeSignalLock);
+    for (int number = 1; number < NSIG; number++)
+        if (sigismember(&pending, number) == 1) pthread_kill(pthread_self(), number);
+    return error;
+}
+
+__attribute__((used, visibility("default")))
+void ashell_worker_leave_native_spawn(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&nativeSignalLock);
+    if (nativeCommandThread == pthread_self()) nativeCommandThread = NULL;
+    pthread_mutex_unlock(&nativeSignalLock);
 }
 
 __attribute__((used, visibility("default"))) int herdr_worker_commit_registered_child(void *handle, pid_t *pid) {
@@ -285,6 +422,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
     connection.remoteObjectInterface = herdr_spawn_broker_wire_interface();
     @synchronized (BrokerAttachment.class) {
+        atomic_store(&logicalWorkerPID, 0);
         spawnBroker = [connection synchronousRemoteObjectProxyWithErrorHandler:^(NSError *failure) {
             NSLog(@"Herdr worker spawn broker disconnected: %@", failure);
         }];
@@ -310,6 +448,13 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     return wasmKit ? 0 : ENOTSUP;
 }
 - (void)prepareRegisteredPaneV2:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    [self prepareRegisteredPane:request image:image pid:logicalPID argv:argv cwd:cwd directory:handle env:env handles:handles slots:slots executable:executable continuation:continuation setup:nil reply:reply];
+}
+- (void)prepareNativePaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
+    if (setup.length != sizeof(ios_worker_spawn_setup)) { reply(EINVAL, nil, nil, getpid()); return; }
+    [self prepareRegisteredPane:request image:image pid:logicalPID argv:argv cwd:cwd directory:handle env:env handles:handles slots:slots executable:nil continuation:nil setup:setup reply:reply];
+}
+- (void)prepareRegisteredPane:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)handle env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply {
     if (_pane) { reply(EBUSY, nil, nil, getpid()); return; }
     int error = request && cwd && image.length && logicalPID > 0 ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
@@ -368,7 +513,11 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
             error = prepareFork && releaseFork ? prepareFork(executable.fileDescriptor, continuation.fileDescriptor, &fork) : ENOTSUP;
             if (!error && !fork) error = EPROTO;
         }
-        if (!error) error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
+        if (!error && setup) {
+            if (metadataSize) error = EINVAL;
+            else error = herdr_worker_pane_prepare_native(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
+                handle.fileDescriptor, values, descriptors, handles.count, &fd, &errfd, &_pane);
+        } else if (!error) error = herdr_worker_pane_prepare_registered_with_capabilities(image.UTF8String, logicalPID, args, directory.fileSystemRepresentation,
             handle.fileDescriptor, values, descriptors, handles.count, metadata, metadataSize,
             executable && !fork ? executable.fileDescriptor : -1, &fd, &errfd, &_pane);
         if (!error && fork) {
@@ -389,6 +538,13 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     else {
         if (scoped) _directories = [NSMutableArray arrayWithObject:directory];
         _request = request;
+        if (setup) {
+            pthread_mutex_lock(&nativeSignalLock);
+            [setup getBytes:&nativeSignals length:sizeof(nativeSignals)];
+            nativeSignalSetup = YES;
+            sigemptyset(&pendingNativeSignals);
+            pthread_mutex_unlock(&nativeSignalLock);
+        }
     }
     NSFileHandle *output = error ? nil : [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
     NSFileHandle *errors = error ? nil : [[NSFileHandle alloc] initWithFileDescriptor:errfd closeOnDealloc:YES];
@@ -511,7 +667,10 @@ static int set_hangup_ignored(BOOL ignored) {
             umask((mode_t)mask);
             _attachment = [BrokerAttachment new];
             _attachment.endpoint = endpoint;
-            @synchronized (BrokerAttachment.class) { boundBroker = _attachment; }
+            @synchronized (BrokerAttachment.class) {
+                boundBroker = _attachment;
+                atomic_store(&logicalWorkerPID, 0);
+            }
         }
     }
     reply(error);
@@ -608,18 +767,30 @@ static int set_hangup_ignored(BOOL ignored) {
     void *pane;
     NSArray<NSURL *> *directories;
     BrokerAttachment *attachment;
+    __attribute__((objc_precise_lifetime)) NSDictionary *retiredChildren;
     @synchronized (self) {
         attachment = _attachment;
         _attachment = nil;
-        @synchronized (BrokerAttachment.class) { if (boundBroker == attachment) boundBroker = nil; }
+        @synchronized (BrokerAttachment.class) {
+            if (boundBroker == attachment) boundBroker = nil;
+            retiredChildren = nativeChildren;
+            nativeChildren = nil;
+            spawnBroker = nil;
+            atomic_store(&logicalWorkerPID, 0);
+        }
         pane = _pane;
         _pane = NULL;
         _request = nil;
         directories = _directories;
         _directories = nil;
     }
+    (void)retiredChildren;
     [attachment close];
     if (pane) herdr_pane_release(pane);
+    pthread_mutex_lock(&nativeSignalLock);
+    nativeSignalSetup = NO;
+    sigemptyset(&pendingNativeSignals);
+    pthread_mutex_unlock(&nativeSignalLock);
     for (NSURL *directory in directories) [directory stopAccessingSecurityScopedResource];
 }
 - (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply {
@@ -628,7 +799,16 @@ static int set_hangup_ignored(BOOL ignored) {
     // The broker selected this exact lease. The extension signals itself, so
     // no Darwin PID or group from the guest ever becomes a kill target.
     reply(0);
-    if (signal) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ kill(getpid(), signal); });
+    if (signal) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        pthread_mutex_lock(&nativeSignalLock);
+        BOOL handled = nativeSignalSetup && signal != SIGKILL && signal != SIGSTOP;
+        if (handled) {
+            if (nativeCommandThread) pthread_kill(nativeCommandThread, signal);
+            else sigaddset(&pendingNativeSignals, signal);
+        }
+        pthread_mutex_unlock(&nativeSignalLock);
+        if (!handled) signal_executor(signal);
+    });
 }
 - (void)terminate:(void (^)(void))reply {
     // AppExtensionProcess.invalidate releases the host's assertion but permits
@@ -636,7 +816,7 @@ static int set_hangup_ignored(BOOL ignored) {
     // ios_system interposes exit/_exit; SIGKILL reaches the OS process directly.
     // Do not acknowledge before death: the host's synchronous XPC call returns
     // through its error handler only after the old worker can no longer run.
-    kill(getpid(), SIGKILL);
+    signal_executor(SIGKILL);
 }
 - (void)dealloc { [self releasePane]; }
 @end

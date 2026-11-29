@@ -9,6 +9,7 @@
 @interface HerdrRegisteredChild : NSObject
 - (int)commit:(pid_t *)pid;
 - (int)reap:(int *)status;
+- (int)reap:(int *)status usage:(struct rusage *)usage available:(int *)available;
 - (int)peek;
 @end
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
@@ -81,6 +82,23 @@ void herdr_host_release_registered_child(void *handle);
     }];
     return result;
 }
+- (int)reap:(int *)status usage:(struct rusage *)usage available:(int *)available {
+    if (!usage) return [self reap:status];
+    if (!available) return -EINVAL;
+    *available = 0;
+    if (!_pid) return -ECHILD;
+    __block int result = -EPIPE;
+    [_proxy() reapPidUsageV1:_pid reply:^(int value, int packed, NSData *data) {
+        result = value;
+        if (value != 1) return;
+        *status = packed;
+        if (data.length == sizeof(*usage)) {
+            [data getBytes:usage length:sizeof(*usage)];
+            *available = 1;
+        }
+    }];
+    return result;
+}
 - (int)peek {
     if (!_pid) return -ECHILD;
     __block int result = -EPIPE;
@@ -109,7 +127,7 @@ static NSArray<NSString *> *registered_vector(const char *const *values, BOOL en
 static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size,
-    NSFileHandle *continuation, NSData *setup, int *error) {
+    NSFileHandle *continuation, NSData *setup, NSData *nativeSetup, int *error) {
     if (!error) return nil;
     *error = EINVAL;
     if (!proxy || !image || !*image || (count && !descriptors) || (size && !metadata)) return nil;
@@ -158,7 +176,10 @@ static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (
         child.output = stream;
         child.errors = stderrStream;
     };
-    if (setup) {
+    if (nativeSetup) {
+        [proxy() prepareNativeChildV1:child.request image:name argv:arguments cwd:directory env:environment handles:handles
+                                slots:slots setup:nativeSetup reply:reply];
+    } else if (setup) {
         [proxy() prepareWASIChildV1:child.request image:name argv:arguments cwd:directory env:environment handles:handles
                               slots:slots executable:openedImage setup:setup reply:reply];
     } else {
@@ -174,7 +195,7 @@ static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, NSFileHandle *continuation, int *error) {
-    return prepare_registered_child(proxy, image, argv, cwd, executable, envp, descriptors, count, metadata, size, continuation, nil, error);
+    return prepare_registered_child(proxy, image, argv, cwd, executable, envp, descriptors, count, metadata, size, continuation, nil, nil, error);
 }
 
 #endif

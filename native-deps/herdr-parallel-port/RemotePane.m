@@ -1,6 +1,7 @@
 #import "PaneWire.h"
 #import "HostPane.h"
 #import "ios_system/ios_system.h"
+#import "ios_system/ios_spawn.h"
 #include "herdr_pane.h"
 #include <errno.h>
 #include <dirent.h>
@@ -100,6 +101,7 @@ static pid_t reserve_broker_pid(void) {
 @property(nonatomic, strong) NSNumber *inheritedPriority;
 @property(nonatomic) BOOL ignoreHup;
 @property(nonatomic, copy) NSData *wasiSpawnSetup;
+@property(nonatomic, copy) NSData *nativeSpawnSetup;
 @property(atomic) BOOL processAdmitted;
 @property(atomic, weak) RemotePane *executor;
 @property(nonatomic, strong) NSUUID *generation;
@@ -413,10 +415,10 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     reply(0, token, output, errors);
 }
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
-    [self prepareChild:request command:command argv:nil cwd:cwd directory:nil env:env handles:nil slots:nil executable:nil continuation:nil setup:nil cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
+    [self prepareChild:request command:command argv:nil cwd:cwd directory:nil env:env handles:nil slots:nil executable:nil continuation:nil setup:nil nativeSetup:nil cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
 }
 - (void)prepareRegisteredChildV2:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
-    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:executable continuation:continuation setup:nil reply:reply];
+    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:executable continuation:continuation setup:nil nativeSetup:nil reply:reply];
 }
 - (void)prepareWASIChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (setup.length != sizeof(herdr_wasi_spawn_setup) || !executable ||
@@ -430,9 +432,24 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         reply(EINVAL, nil, nil);
         return;
     }
-    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:executable continuation:nil setup:setup reply:reply];
+    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:executable continuation:nil setup:setup nativeSetup:nil reply:reply];
 }
-- (void)prepareRegisteredChild:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+- (void)prepareNativeChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    if (setup.length != sizeof(ios_worker_spawn_setup) || !image.length || [image containsString:@"/"] ||
+        handles.count != 3 || slots.length != 3 * sizeof(herdr_process_slot)) {
+        reply(EINVAL, nil, nil);
+        return;
+    }
+    ios_worker_spawn_setup state;
+    [setup getBytes:&state length:sizeof(state)];
+    if (state.group_mode < IOS_WORKER_INHERIT_GROUP || state.group_mode > IOS_WORKER_SET_SESSION ||
+        state.pgid < 0 || (state.group_mode != IOS_WORKER_SET_GROUP && state.pgid)) {
+        reply(EINVAL, nil, nil);
+        return;
+    }
+    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:nil continuation:nil setup:nil nativeSetup:setup reply:reply];
+}
+- (void)prepareRegisteredChild:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup nativeSetup:(NSData *)nativeSetup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     // External callers cannot submit a checkpoint until its source lease is authenticated.
     if (continuation && NSXPCConnection.currentConnection) { reply(ENOTSUP, nil, nil); return; }
     int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
@@ -448,9 +465,9 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     if (!error && fcntl(cwd.fileDescriptor, F_GETPATH, path) == -1) error = errno;
     if (error) { reply(error, nil, nil); return; }
     NSString *pathname = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
-    [self prepareChild:request command:image argv:argv cwd:pathname directory:cwd env:env handles:handles slots:slots executable:executable continuation:continuation setup:setup cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
+    [self prepareChild:request command:image argv:argv cwd:pathname directory:cwd env:env handles:handles slots:slots executable:executable continuation:continuation setup:setup nativeSetup:nativeSetup cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
 }
-- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup nativeSetup:(NSData *)nativeSetup cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (!request || !command.length || !cwd.isAbsolutePath || !cols || !rows) { reply(EINVAL, nil, nil); return; }
     [self ensureProcessDomain];
     if (!self.process) { reply(EAGAIN, nil, nil); return; }
@@ -482,6 +499,15 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         [setup getBytes:&state length:sizeof(state)];
         child.wasiSpawnSetup = setup;
         child.ignoreHup = (state.ignored_signals & 1) != 0; // Guest SIGHUP is signal 1.
+    }
+    if (nativeSetup) {
+        ios_worker_spawn_setup native;
+        [nativeSetup getBytes:&native length:sizeof(native)];
+        child.nativeSpawnSetup = nativeSetup;
+        child.ignoreHup = sigismember(&native.ignored_signals, SIGHUP) == 1 &&
+            sigismember(&native.default_signals, SIGHUP) != 1;
+        state.group_mode = native.group_mode;
+        state.pgid = native.pgid;
     }
     int error = 0;
     @synchronized (domain) {
@@ -648,6 +674,9 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     reply(result, result == 1 ? status : 0, result == 1 ? usageData : nil);
 }
 - (void)reapPidV1:(pid_t)pid reply:(void (^)(int, int))reply {
+    [self reapPidUsageV1:pid reply:^(int result, int status, NSData *usage) { reply(result, status); }];
+}
+- (void)reapPidUsageV1:(pid_t)pid reply:(void (^)(int, int, NSData *))reply {
     NSString *token;
     BrokerChild *child;
     if (pid > 0) @synchronized (self) {
@@ -660,8 +689,8 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             }
         }
     }
-    if (!child) { reply(-ECHILD, 0); return; }
-    [self waitChild:child token:token consume:YES reply:^(int result, int status, NSData *usage) { reply(result, status); }];
+    if (!child) { reply(-ECHILD, 0, nil); return; }
+    [self waitChild:child token:token consume:YES reply:reply];
 }
 - (void)pollChild:(NSString *)token reply:(void (^)(int, int))reply {
     [self pollChildUsage:token reply:^(int result, int status, NSData *usage) { reply(result, status); }];
@@ -836,7 +865,9 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             }
             if (code && stderr_stream) fprintf(stderr_stream, "herdr worker %d refused spawn: %s\n", pid, strerror(code));
         };
-        if (argv) [pane.proxy prepareRegisteredPaneV2:pane.request image:@(command) pid:logicalPID argv:argv cwd:cwdBookmark directory:directory env:env handles:handles slots:slots executable:executable continuation:continuation reply:prepared];
+        NSData *nativeSetup = lease.process.nativeSpawnSetup;
+        if (nativeSetup) [pane.proxy prepareNativePaneV1:pane.request image:@(command) pid:logicalPID argv:argv cwd:cwdBookmark directory:directory env:env handles:handles slots:slots setup:nativeSetup reply:prepared];
+        else if (argv) [pane.proxy prepareRegisteredPaneV2:pane.request image:@(command) pid:logicalPID argv:argv cwd:cwdBookmark directory:directory env:env handles:handles slots:slots executable:executable continuation:continuation reply:prepared];
         else [pane.proxy preparePaneV1:pane.request command:@(command) cwd:cwdBookmark home:homeBookmark documents:documentsBookmark probe:pane.probeDirectory env:env cols:cols rows:rows tty:options->tty != 0 separateStderr:separate reply:prepared];
         if (pane.probeDirectory && rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;
