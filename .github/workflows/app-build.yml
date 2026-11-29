@@ -10,13 +10,14 @@ on:
         default: macos-26-intel
         options: [macos-26-intel, macos-26]
   push:
-    branches: ['ci/app-build-*']
+    branches: ['ci/app-build-*', 'ci/process-api-artifact']
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.ref != 'refs/heads/ci/process-api-artifact'
     name: ${{ matrix.scheme }} (${{ matrix.platform }})
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 60
@@ -56,4 +57,53 @@ jobs:
         with:
           name: app-build-${{ matrix.scheme }}-${{ matrix.platform }}-summary
           path: ${{ runner.temp }}/app-build-summary.md
+          if-no-files-found: error
+
+  process-api-simulator:
+    if: github.repository == 'demrom/a-shell' && github.ref == 'refs/heads/ci/process-api-artifact'
+    name: Process API Mini (arm64 Simulator)
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: e90d0e6b9fd53290e362bb3423307d6e7f65d911
+          path: process-inputs/app
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: demrom/ios_system
+          ref: a4f849d880b9afa7aa58c3918089fed84577f291
+          path: process-inputs/ios_system
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: demrom/WasmKitCommand
+          ref: 3cb973d7338af1154b27d3aa29bfb21015ab4013
+          path: process-inputs/WasmKitCommand
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: holzschu/SwiftTerm
+          ref: 68066c635a52310a562be90d914360ef859577ad
+          path: process-inputs/app/SwiftTerm
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: '0.11.21'
+      - name: Build and sign the pinned process runtime Mini
+        run: bash ci/build-process-simulator.sh "$PWD/process-inputs" "$RUNNER_TEMP"
+      - name: Upload the signed Simulator artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: ${{ runner.temp }}/a-Shell-mini-simulator.zip
+          archive: false
+          retention-days: 3
           if-no-files-found: error

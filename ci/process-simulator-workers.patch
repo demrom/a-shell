@@ -1,0 +1,18 @@
+diff --git a/a-Shell.xcodeproj/project.pbxproj b/a-Shell.xcodeproj/project.pbxproj
+--- a/a-Shell.xcodeproj/project.pbxproj
++++ b/a-Shell.xcodeproj/project.pbxproj
+@@ -2166,10 +2166,14 @@
+ 				229D24A1257931E4004A78AC /* Embed Frameworks */,
+ 				22178EEF257BBB6E008EB2B4 /* Embed App Extensions */,
+ 				49A255B4BCFBF00F034858F4 /* Embed Foundation Extensions */,
++				1417D98F2BAF42E11FF4E172 /* Embed Herdr Workers */,
+ 			);
+ 			buildRules = (
+ 			);
+ 			dependencies = (
++				A7F1F61C57128B875377D08D /* PBXTargetDependency */,
++				E75959882401B7BBCF58C830 /* PBXTargetDependency */,
++				7D3BCD01EC91472E139A99EE /* PBXTargetDependency */,
+ 			);
+ 			name = "a-Shell-mini";
+ 			packageProductDependencies = (
