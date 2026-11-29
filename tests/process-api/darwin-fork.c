@@ -9,8 +9,10 @@
 // Query libSystem directly: a link to _fork would test the runtime wrapper
 // instead. Do not run child-side libc code other than _exit after a real fork.
 int darwin_fork_main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    if (argc > 2) {
+        fprintf(stderr, "usage: darwin-fork [receipt-path]\n");
+        return 2;
+    }
     void *system = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!system) {
         fprintf(stderr, "libSystem: %s\n", dlerror());
@@ -27,8 +29,14 @@ int darwin_fork_main(int argc, char **argv) {
     pid_t child = real_fork();
     if (!child) _exit(0);
     int error = errno;
-    printf("darwin-fork owner=%s rc=%ld errno=%d\n", owner.dli_fname, (long)child, error);
-    fflush(stdout);
+    // A worker's libc stdout need not be connected to the terminal adapter.
+    FILE *receipt = argc == 2 ? fopen(argv[1], "wx") : stdout;
+    int receipt_error = !receipt;
+    if (receipt) {
+        receipt_error = fprintf(receipt, "darwin-fork owner=%s rc=%ld errno=%d pid=%ld\n",
+                                owner.dli_fname, (long)child, error, (long)getpid()) < 0;
+        if ((argc == 2 ? fclose(receipt) : fflush(receipt)) != 0) receipt_error = 1;
+    }
     if (child > 0) {
         // Resolve the matching kernel wait entry point, not ios_system's wait.
         pid_t (*real_wait)(pid_t, int *, int) =
@@ -38,5 +46,5 @@ int darwin_fork_main(int argc, char **argv) {
         }
         return 92;
     }
-    return 0;
+    return receipt_error ? 93 : 0;
 }
