@@ -79,9 +79,10 @@ cp "$entitlements" "$source_app/phone-group.entitlements"
 # The pre-sign step is allowed to run on Simulator without an Apple team.
 cp "$entitlements" "$source_app/a-Shell/a-Shell.entitlements"
 
+# The worker project patch scopes Simulator support to the three extensions.
+# A global SUPPORTED_PLATFORMS also retargets SwiftTerm's macOS generator.
 build "$source_app/a-Shell.xcodeproj" a-Shell-mini "$scratch/mini" \
     -clonedSourcePackagesDirPath "$packages" -disableAutomaticPackageResolution -skipPackageUpdates \
-    'SUPPORTED_PLATFORMS=iphoneos iphonesimulator' \
     PRODUCT_BUNDLE_PREFIX=local.herdr.hostbridge APP_GROUP_PREFIX=AsheKube \
     "HERDR_IOS_SYSTEM_SOURCE=$runtime_framework/Headers" \
     "FRAMEWORK_SEARCH_PATHS=$runtime_products" "HERDR_NATIVE_LINK_FLAGS=$scratch/RemotePane.o"

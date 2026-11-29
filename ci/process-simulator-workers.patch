@@ -16,3 +16,36 @@ diff --git a/a-Shell.xcodeproj/project.pbxproj b/a-Shell.xcodeproj/project.pbxpr
  			);
  			name = "a-Shell-mini";
  			packageProductDependencies = (
+@@ -3588,9 +3592,9 @@
+ 				PRODUCT_BUNDLE_IDENTIFIER = "local.herdr.hostbridge.a-Shell-mini.LongCommands";
+ 				PRODUCT_NAME = HerdrWorkerB;
+ 				PROVISIONING_PROFILE_SPECIFIER = "iOS Team Provisioning Profile: local.herdr.hostbridge.a-Shell-mini.LongCommands";
+ 				SDKROOT = iphoneos;
+ 				SKIP_INSTALL = YES;
+-				SUPPORTED_PLATFORMS = iphoneos;
++				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+ 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+ 				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+ 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/native-deps/herdr-parallel-port/PaneWire.h";
+@@ -3729,9 +3733,9 @@
+ 				PRODUCT_BUNDLE_IDENTIFIER = "local.herdr.hostbridge.a-Shell-mini.a-Shell-mini-Intents";
+ 				PRODUCT_NAME = HerdrWorkerC;
+ 				PROVISIONING_PROFILE_SPECIFIER = "iOS Team Provisioning Profile: local.herdr.hostbridge.a-Shell-mini.a-Shell-mini-Intents";
+ 				SDKROOT = iphoneos;
+ 				SKIP_INSTALL = YES;
+-				SUPPORTED_PLATFORMS = iphoneos;
++				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+ 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+ 				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+ 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/native-deps/herdr-parallel-port/PaneWire.h";
+@@ -3822,9 +3826,9 @@
+ 				PRODUCT_BUNDLE_IDENTIFIER = "local.herdr.hostbridge.a-Shell-mini.a-Shell-mini-IntentsUI";
+ 				PRODUCT_NAME = HerdrWorkerA;
+ 				PROVISIONING_PROFILE_SPECIFIER = "iOS Team Provisioning Profile: local.herdr.hostbridge.a-Shell-mini.a-Shell-mini-IntentsUI";
+ 				SDKROOT = iphoneos;
+ 				SKIP_INSTALL = YES;
+-				SUPPORTED_PLATFORMS = iphoneos;
++				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+ 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+ 				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+ 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/native-deps/herdr-parallel-port/PaneWire.h";
