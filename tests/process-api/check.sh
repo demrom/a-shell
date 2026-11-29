@@ -12,8 +12,8 @@ case $mode in
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
     fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection|resources) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
-    timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup) fixtures= ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -120,7 +120,7 @@ case $mode in
         export PKG_SERVER="file://$PWD/catalog"
         [ -s expected-install.tsv ] || exit 2
         installed=0
-        for package in gnu-env gnu-timeout gnu-xargs; do
+        for package in gnu-env gnu-timeout gnu-xargs gnu-nice gnu-nohup; do
             expected=$(awk -v package="$package" '$1 == package { print $2 }' expected-install.tsv)
             [ -n "$expected" ] || continue
             case $expected in *[!0123456789abcdef]*) failed=1; continue ;; esac
@@ -145,7 +145,7 @@ case $mode in
         [ "$installed" -gt 0 ] || failed=1
         printf '%s\n' "$failed" > result
         exit "$failed" ;;
-    gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs)
+    gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup)
         case $engines in wasm|wasmkit) ;; *) printf 'Specify one engine\n' >&2; exit 2 ;; esac
         case $mode in
             gnu-env)
@@ -162,6 +162,37 @@ case $mode in
                     'printf "<%s>\n" "$1"' dash
                 if ! grep -qx 0 "$engines-$mode.status" || ! diff expected-native "$engines-$mode.out" || [ -s "$engines-$mode.err" ]; then
                     failed=1
+                fi ;;
+            gnu-nice|gnu-nohup)
+                payload="$HOME/Documents/bin/$mode.wasm3"
+                launcher="$PWD/run-on-worker.wasm"
+                run "$mode-version" "$engines" "$launcher" "$payload" --version
+                if ! grep -qx 0 "$mode-version.status" || ! grep -q GNU "$mode-version.out" || [ -s "$mode-version.err" ]; then
+                    failed=1
+                fi
+                if [ "$mode" = gnu-nice ]; then
+                    run nice-before "$engines" "$launcher" "$payload"
+                    run nice-adjusted "$engines" "$launcher" "$payload" -n 1 "$payload"
+                    run nice-after "$engines" "$launcher" "$payload"
+                    for check in nice-before nice-adjusted nice-after; do
+                        if ! grep -qx 0 "$check.status" || [ -s "$check.err" ]; then failed=1; fi
+                    done
+                    if ! diff nice-before.out nice-after.out ||
+                       ! awk 'FNR != 1 || $0 !~ /^-?[0-9]+$/ { bad=1 }
+                              FILENAME == ARGV[1] { initial=$0+0 }
+                              FILENAME == ARGV[2] { adjusted=$0+0 }
+                              END { exit !(!bad && NR == 2 && adjusted == initial + 1) }' nice-before.out nice-adjusted.out; then
+                        failed=1
+                    fi
+                else
+                    printf '%s\n' '<a b><>' > expected-native
+                    witness='printf R; read -r gate && [ "$gate" = go ] && printf "<%s><%s>\n" "$1" "$2"'
+                    run nohup-control "$engines" "$launcher" --send-hup dash -c "$witness" dash 'a b' ''
+                    run nohup-hup "$engines" "$launcher" --send-hup "$payload" dash -c "$witness" dash 'a b' ''
+                    if ! grep -qx 129 nohup-control.status || [ -s nohup-control.out ] || [ -s nohup-control.err ] ||
+                       ! grep -qx 0 nohup-hup.status || ! diff expected-native nohup-hup.out || [ -s nohup-hup.err ]; then
+                        failed=1
+                    fi
                 fi ;;
             gnu-timeout)
                 check_timeout_sleep "$engines" "$HOME/Documents/bin/gnu-timeout.wasm3" || failed=1 ;;

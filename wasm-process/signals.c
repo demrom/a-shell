@@ -26,6 +26,22 @@ static uint64_t deadline;
 static int32_t watched_child;
 static ashell_wait_function peek_child;
 
+__attribute__((weak)) int ashell_signal_hangup_ignored(int value);
+
+static int hangup_state(int value) {
+    if (!ashell_signal_hangup_ignored) return 0;
+    int result = ashell_signal_hangup_ignored(value);
+    // Standalone signal guests and older runtimes keep local signal behavior.
+    return result == -ENOTSUP || result == -EINVAL ? 0 : result;
+}
+
+static struct sigaction load_action(int number) {
+    struct sigaction action = actions[number];
+    if (number == SIGHUP && action.sa_handler == SIG_DFL && hangup_state(-1) == 1)
+        action.sa_handler = SIG_IGN; // Inherited across exec.
+    return action;
+}
+
 static int failure(int error) {
     errno = error;
     return -1;
@@ -109,7 +125,7 @@ static int dispatch(void) {
         int number = __builtin_ctzll(pending & ~mask) + 1;
         sigset_t bit = ASHELL_SIGNAL_BIT(number);
         pending &= ~bit;
-        struct sigaction action = actions[number];
+        struct sigaction action = load_action(number);
         if (action.sa_handler == SIG_IGN) continue;
         if (action.sa_handler == SIG_DFL) {
             if (default_ignored(number)) continue;
@@ -126,10 +142,14 @@ static int dispatch(void) {
 
 int sigaction(int number, const struct sigaction *action, struct sigaction *old) {
     if (!valid_signal(number) || (action && (number == SIGKILL || number == SIGSTOP))) return failure(EINVAL);
-    struct sigaction previous = actions[number];
+    struct sigaction previous = load_action(number);
     if (action) {
         if (action->sa_handler == SIG_ERR) return failure(EINVAL);
         if (action->sa_flags & ~(SA_RESTART | SA_NOCLDSTOP)) return failure(ENOTSUP);
+        if (number == SIGHUP && (previous.sa_handler == SIG_IGN || action->sa_handler == SIG_IGN)) {
+            int result = hangup_state(action->sa_handler == SIG_IGN);
+            if (result < 0) return failure(-result);
+        }
         actions[number] = *action;
         if (action->sa_handler == SIG_IGN || (action->sa_handler == SIG_DFL && default_ignored(number))) {
             pending &= ~ASHELL_SIGNAL_BIT(number);

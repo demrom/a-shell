@@ -139,7 +139,8 @@ pid_t herdr_worker_logical_pid(void);
 // PID selectors are logical IDs in the caller's authenticated process domain.
 enum { HERDR_PROCESS_GETPID, HERDR_PROCESS_GETPPID, HERDR_PROCESS_GETPGID,
        HERDR_PROCESS_SETPGID, HERDR_PROCESS_GETSID, HERDR_PROCESS_SETSID, HERDR_PROCESS_SIGNAL,
-       HERDR_PROCESS_UMASK, HERDR_PROCESS_GETPRIORITY, HERDR_PROCESS_SETPRIORITY };
+       HERDR_PROCESS_UMASK, HERDR_PROCESS_GETPRIORITY, HERDR_PROCESS_SETPRIORITY,
+       HERDR_PROCESS_IGNORE_HUP };
 #define HERDR_PRIORITY_BIAS 20
 int herdr_worker_process_control(int operation, pid_t target, int value);
 int herdr_host_process_control(void *scope, int operation, pid_t target, int value);

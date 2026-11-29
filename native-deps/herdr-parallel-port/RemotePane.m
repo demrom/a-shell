@@ -98,6 +98,7 @@ static pid_t reserve_broker_pid(void) {
 // Serialized by the record, separately from domain membership and admission.
 @property(nonatomic) int fileMask;
 @property(nonatomic, strong) NSNumber *inheritedPriority;
+@property(nonatomic) BOOL ignoreHup;
 @property(atomic) BOOL processAdmitted;
 @property(atomic, weak) RemotePane *executor;
 @property(nonatomic, strong) NSUUID *generation;
@@ -192,13 +193,18 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         if (operation == HERDR_PROCESS_UMASK && (value < 0 || value > 0777)) return -EINVAL;
         if (operation == HERDR_PROCESS_SETPRIORITY && (value < -20 || value > 20)) return -EINVAL;
         if (operation == HERDR_PROCESS_UMASK && value == subject.fileMask) return value;
+        if (operation == HERDR_PROCESS_IGNORE_HUP) {
+            if (value == -1) return subject.ignoreHup;
+            if (value != 0 && value != 1) return -EINVAL;
+            if (value == subject.ignoreHup) return 0;
+        }
         __block int result = -EPIPE;
         if (pane) {
             // A logical PID is never a Darwin target. Only the still-bound
             // worker may apply process-wide changes to itself.
             [pane.proxy processResourceV1:pane.request operation:operation value:value reply:^(int code) { result = code; }];
-        } else if (operation == HERDR_PROCESS_UMASK) {
-            result = 0; // The in-app root must not change the app's Darwin mask.
+        } else if (operation == HERDR_PROCESS_UMASK || operation == HERDR_PROCESS_IGNORE_HUP) {
+            result = 0; // No process-wide mask or disposition changes in the app.
         } else if (operation == HERDR_PROCESS_GETPRIORITY) {
             errno = 0;
             int priority = getpriority(PRIO_PROCESS, 0);
@@ -213,6 +219,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             return previous;
         }
         if (operation == HERDR_PROCESS_SETPRIORITY) subject.inheritedPriority = @(value);
+        if (operation == HERDR_PROCESS_IGNORE_HUP) subject.ignoreHup = value != 0;
         return result;
     }
 }
@@ -224,8 +231,8 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     if (operation == HERDR_PROCESS_GETPID) return caller.pid;
     if (operation != HERDR_PROCESS_SIGNAL && target < 0) return -EINVAL;
     if (operation == HERDR_PROCESS_SIGNAL && (value < 0 || value >= NSIG)) return -EINVAL;
-    if (operation >= HERDR_PROCESS_UMASK && operation <= HERDR_PROCESS_SETPRIORITY) {
-        if (operation == HERDR_PROCESS_UMASK && target) return -EINVAL;
+    if (operation >= HERDR_PROCESS_UMASK && operation <= HERDR_PROCESS_IGNORE_HUP) {
+        if ((operation == HERDR_PROCESS_UMASK || operation == HERDR_PROCESS_IGNORE_HUP) && target) return -EINVAL;
         BrokerChild *subject = caller;
         if (target) @synchronized (domain) { subject = [domain.processes objectForKey:@(target)]; }
         return subject ? [self processResource:operation subject:subject value:value] : -ESRCH;
@@ -442,6 +449,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     @synchronized (parent) {
         child.fileMask = parent.fileMask;
         child.inheritedPriority = parent.inheritedPriority;
+        child.ignoreHup = parent.ignoreHup;
     }
     @synchronized (domain) {
         child.parentPID = parent.pid;
@@ -809,7 +817,7 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             if (endpoint) {
                 BrokerChild *child = lease.process;
                 [pane.proxy bindBrokerEndpointV2:pane.request endpoint:endpoint mask:child.fileMask
-                    priority:child.inheritedPriority reply:^(int code) { error = code; }];
+                    priority:child.inheritedPriority ignoreHup:child.ignoreHup reply:^(int code) { error = code; }];
             }
         }
         NSLog(@"Herdr extension prepare: real_pid=%d error=%d startup_ms=%.3f", workerPid, error, (NSProcessInfo.processInfo.systemUptime - started) * 1000);
