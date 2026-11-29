@@ -158,6 +158,12 @@ int herdr_worker_duplicate_process_cwd(int *directory);
 // success; use positioned reads, since the open description may be shared.
 // If requested, envp borrows the exact input vector until this image exits.
 int herdr_worker_take_process_executable(int *executable, const char *const **envp);
+// Native spawn uses the same parked admission, but its stdio belongs to the
+// native command rather than a WASI descriptor table.
+int herdr_worker_pane_prepare_native(const char *image, pid_t logical_pid, const char *const *argv,
+                                    const char *cwd, int directory_fd, const char *const *envp,
+                                    const herdr_process_descriptor *streams, size_t count,
+                                    int *output, int *error_output, void **job);
 // A parked pane owns the validated engine state until its command takes it.
 int herdr_worker_pane_hold_indexed_fork(void *job, void *state, void (*release)(void *));
 int herdr_worker_take_indexed_fork(void **state, const char *const **envp);
