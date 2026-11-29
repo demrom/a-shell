@@ -119,8 +119,15 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
 #ifdef ASHELL_WASI_IMAGE_SPAWN
         if (image_spawn) {
             const struct spawn_image_request request = {args, env, argc, envc, actions, &pid};
-            error = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')
-                  ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
+            int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
+            error = search ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
+            // A bare name can select the signed command table. Never retry a denied explicit path.
+            if (search && (error == ENOENT || error == EACCES)) {
+                int result = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+                                                   actions ? actions->actions : NULL, actions ? actions->count : 0,
+                                                   flags, &pid);
+                if (result != ENOENT) error = result;
+            }
         } else
 #else
         (void)image_spawn;
