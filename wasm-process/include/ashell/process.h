@@ -81,7 +81,11 @@ int32_t ashell_process_kill(int32_t child, int32_t signal);
 enum {
     ASHELL_PROCESS_GETPID, ASHELL_PROCESS_GETPPID, ASHELL_PROCESS_GETPGID,
     ASHELL_PROCESS_SETPGID, ASHELL_PROCESS_GETSID, ASHELL_PROCESS_SETSID,
+    ASHELL_PROCESS_SIGNAL, ASHELL_PROCESS_UMASK, ASHELL_PROCESS_GETPRIORITY,
+    ASHELL_PROCESS_SETPRIORITY,
 };
+/* Successful getpriority results are biased so negative values remain errno. */
+#define ASHELL_PRIORITY_BIAS 20
 ASHELL_PROCESS_IMPORT("process_control")
 int32_t ashell_process_control(int32_t operation, int32_t target, int32_t value);
 

@@ -7112,7 +7112,8 @@ extension SceneDelegate: WKUIDelegate {
             let encoded = Data(String(describing: result.attributes).utf8).base64EncodedString()
             return reply("0 0 \(encoded)")
         case "control":
-            guard let operation = request.flags, (0...5).contains(operation), let target = request.child, let value = request.signal else {
+            guard let operation = request.flags, (0...9).contains(operation), operation != 6,
+                  let target = request.child, let value = request.signal else {
                 return reply(webAssemblyProcessError(EINVAL))
             }
             guard let scope = webAssemblyRegisteredScope ?? WebAssemblyRegisteredScope(), let control = scope.control else {

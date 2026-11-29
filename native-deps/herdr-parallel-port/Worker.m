@@ -9,7 +9,9 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #undef kill
 #include <poll.h>
 
@@ -477,19 +479,44 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     NSFileHandle *errorHandle = !error && options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
     reply(error, handle, errorHandle, getpid());
 }
-- (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
+- (void)bindBrokerEndpointV2:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint mask:(int)mask priority:(NSNumber *)priority reply:(void (^)(int))reply {
     int error = 0;
     @synchronized (self) {
         if (!_pane || ![_request isEqual:request]) error = ESRCH;
         else if (!endpoint) error = EINVAL;
         else if (_attachment) error = EALREADY;
+        else if (priority && setpriority(PRIO_PROCESS, 0, priority.intValue)) error = errno;
         else {
+            umask((mode_t)mask);
             _attachment = [BrokerAttachment new];
             _attachment.endpoint = endpoint;
             @synchronized (BrokerAttachment.class) { boundBroker = _attachment; }
         }
     }
     reply(error);
+}
+- (void)processResourceV1:(NSUUID *)request operation:(int)operation value:(int)value reply:(void (^)(int))reply {
+    int result = -ESRCH;
+    @synchronized (self) {
+        if (_pane && [_request isEqual:request]) {
+            switch (operation) {
+                case HERDR_PROCESS_UMASK:
+                    umask((mode_t)value);
+                    result = 0;
+                    break;
+                case HERDR_PROCESS_GETPRIORITY:
+                    errno = 0;
+                    result = getpriority(PRIO_PROCESS, 0);
+                    result = errno ? -errno : result + HERDR_PRIORITY_BIAS;
+                    break;
+                case HERDR_PROCESS_SETPRIORITY:
+                    result = setpriority(PRIO_PROCESS, 0, value) == 0 ? 0 : -errno;
+                    break;
+                default: result = -EINVAL;
+            }
+        }
+    }
+    reply(result);
 }
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
     int error;
