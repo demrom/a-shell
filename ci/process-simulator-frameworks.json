@@ -1,0 +1,26 @@
+{
+  "awk": {
+    "url": "https://github.com/holzschu/ios_system/releases/download/v3.0.5/awk.xcframework.zip",
+    "sha256": "283f368df6c44ed9d49d15651ca4281706cdd86eb2b6ddb81808c8a3b18a4f7d"
+  },
+  "curl_ios": {
+    "url": "https://github.com/holzschu/ios_system/releases/download/v3.0.5/curl_ios.xcframework.zip",
+    "sha256": "d7e2f05c9f2689d103db32f83ab045bfb6ab28ce84e3017e0c23e4b4db7ab169"
+  },
+  "files": {
+    "url": "https://github.com/holzschu/ios_system/releases/download/v3.0.5/files.xcframework.zip",
+    "sha256": "b0ee1f58c65ba306f178cd559fd6bce79ec8f275280526908c2a992bfcafedd5"
+  },
+  "shell": {
+    "url": "https://github.com/holzschu/ios_system/releases/download/v3.0.5/shell.xcframework.zip",
+    "sha256": "855ff9b12bfbbdbd5298324377d91e18e6ac97dbb19d3c9311ce5a023ee51b2e"
+  },
+  "tar": {
+    "url": "https://github.com/holzschu/ios_system/releases/download/v3.0.5/tar.xcframework.zip",
+    "sha256": "207ab260f8dfb3101938c9e2a949cfd7b76f0e90a000637bbfd6aff47b014a68"
+  },
+  "text": {
+    "url": "https://github.com/holzschu/ios_system/releases/download/v3.0.5/text.xcframework.zip",
+    "sha256": "6fed763c6e941817b2a2af2051871bdfb8a1af4177fad1ab7837f72023dffb79"
+  }
+}

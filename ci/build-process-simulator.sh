@@ -35,8 +35,13 @@ packages="$scratch/mini-packages"
 xcodebuild -resolvePackageDependencies -project "$source_app/a-Shell.xcodeproj" \
     -scheme a-Shell-mini -clonedSourcePackagesDirPath "$packages" \
     -onlyUsePackageVersionsFromResolvedFile
-uv run "$ci/build-app.py" prepare a-Shell-mini simulator --root "$source_app" \
-    --manifest "$ci/../xcfs/frameworks.json"
+# Keep the six runtime-coupled command frameworks on the app snapshot's pins.
+# The newer preview text framework used a different getopt ABI and failed
+# the plain-engine control's grep assertion (CI artifact 15298662750).
+manifest="$scratch/frameworks.json"
+jq -s '.[1] as $overrides | .[0] | .releases += $overrides' \
+    "$ci/../xcfs/frameworks.json" "$ci/process-simulator-frameworks.json" > "$manifest"
+uv run "$ci/build-app.py" prepare a-Shell-mini simulator --root "$source_app" --manifest "$manifest"
 # Scope arm64 to the Simulator SDK: SwiftPM macros/tools run on the Intel host.
 settings="$scratch/simulator.xcconfig"
 printf '%s\n' 'ARCHS[sdk=iphonesimulator*] = arm64' \
