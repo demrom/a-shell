@@ -37,6 +37,14 @@ The `spawn-attributes` fixture accepts GNU's `POSIX_SPAWN_USEVFORK` hint without
 
 For a focused WebView mailbox regression off-device, run `node tests/process-api/webview-mailbox.cjs APP_BUNDLE SPAWN_WAIT_WASM`. Use the unpacked a-Shell mini bundle for its Wasmer dependencies. The test executes both repository browser scripts, rejects stale legacy open and termination messages, and injects a late WebKit prompt completion; pass `APP_BUNDLE` again as the scripts directory to test the scripts installed in that bundle. You can also pass `execvp.wasm` as the guest, a scripts directory and `7` as the expected status to verify that `proc_exit` produces no diagnostic. Neither test replaces the live WebKit run.
 
+## Signed Simulator RED/GREEN
+
+Treat fixture bytes and app composition as separate evidence. Run the same validated payloads, including the same signed native probe when there is one, against the old and new installed mini. Use an isolated Simulator and a fresh Documents directory per invocation. Warm the engine under test after terminal launch (`WASM: setHomeDir received` before WebView warm-up); confirm URL consent for a new test scheme. An absent `warm.status`, first invocation timestamp, or aggregate `result` means the harness did not produce a verdict. Verify the plain engine control before attributing a diagnostic to the process path.
+
+Before installing, run `codesign --verify --deep --strict APP`. Check the arm64 Simulator slices and worker executables under `Extensions/`, not `PlugIns/`. After installation, hash the app executable, `ios_system`, `WasmKitCommand`, worker executables and staged fixtures. Compare digest fields, not sandbox paths, across installs. Bind private headers and the matching XCFramework at build time; dropping a new dylib into a bundle cannot repair a worker compiled against an old Clang module. Disposable re-signing is local evidence, never CI artifact or device acceptance.
+
+A successful `pkg` exit can still leave an older command when the install destination exists. Verify the installed SHA-256 against the catalog receipt before executing a consumer. If the disposable install step stalls, use an already verified exact-digest payload and record how it was staged. A fresh package build can produce different bytes: requalify the payload that will ship instead of reusing a receipt from an incremental build.
+
 ## WebView descriptor boundary
 
 `node tests/process-api/webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags]` runs the actual worker, page scripts and bundled Wasmer. Only the outer WebKit prompt is stubbed. Use `Resources_mini` and `Resources` to check both vendored bundles. The `pipe` row takes the compact descriptor ABI WAT smoke; `popen` takes the compiled `popen.c` overlay guest. Build `webview-fd-table.c` with the same overlay for `table`: it checks that a path-only preopen uses a path stat rather than a fake host FD, then opens an ordinary file after a pipe was duplicated over stdin and checks that neither stdout nor stderr is replaced. `errors` takes `webview-fd-errors.c` and requires a malformed pipe reply to publish no guest FDs and a close error to release the guest FD slot. The Node rows do not prove Swift host I/O or ExtensionKit admission.
@@ -45,7 +53,7 @@ For the `flags` row, build `fd-flags.c` with `wasm-process/process.c`, `wasm-pro
 
 ## `popen` and `pclose`
 
-`tests/process-api/popen.c` uses only POSIX calls. Once the FD path is implemented, build it with the same overlay and run it in both engines. It requires the child output and EOF from `popen("…", "r")`, an encoded exit 7 from `pclose`, and exactly `process-popen-ok` on guest stdout with guest exit 0. Stock SDK 34 cannot build it: with the wait header supplied, `popen` and `pclose` are undeclared. This is not part of the spawn/wait preview.
+Build `tests/process-api/popen.c` with `wasm-process/process.c` and `-Iwasm-process/include`; stock WASI Preview 1 headers alone do not declare `popen` or `pclose`. Run the resulting module on each engine. It requires the child output and EOF from `popen("…", "r")`, an encoded exit 7 from `pclose`, and exactly `process-popen-ok` on guest stdout with guest exit 0. The spawn/wait smoke does not cover this separate pipe path.
 
 ## Signal an owned worker
 
@@ -74,9 +82,9 @@ For readiness error isolation, build `signal-pending.c` with `-D_WASI_EMULATED_S
 
 `accounts.c` supplies an empty POSIX account database: WASI Preview 1 exposes no account names, so user/group lookup by name or numeric ID returns NULL without changing errno. Build `tests/process-api/accounts.c` with `wasm-process/accounts.c` and the overlay include path; the result has no a-Shell host imports and must print `process-accounts-empty-ok`, status 0 and empty stderr.
 
-## Restricted `fork` and `vfork`
+## Legacy restricted `fork` and `vfork` control
 
-Use stock SDK 34 and Binaryen 133. Build single-threaded wasm32 C modules with the fork overlay and export the compiler stack pointer before transforming all paths that can reach `process_fork`:
+These are unindexed, legacy prelude checks, not the worker-backed fork acceptance below. Use stock SDK 34 and Binaryen 133. Build single-threaded wasm32 C modules with the fork overlay and export the compiler stack pointer before transforming all paths that can reach `process_fork`:
 
 ```sh
 for fixture in fork-exec fork-grown plain-fork fork-exec-rejected; do
@@ -120,9 +128,9 @@ The `fork-copy.c`, `fork-server.c`, and `fork-exec-group.c` fixtures specify beh
 - `fork-copy` requires a real child with copied global, stack and heap values, an inherited pipe, exit 3, and unchanged parent state.
 - `fork-server` requires two independent children to progress after the parent has returned from both forks. Each serves a pipe request and returns its own status. Parent suspension cannot pass this row.
 - `fork-exec-group` requires the child to become a process group leader, perform child-only FD setup and exec Dash, then be signaled and reaped by negative PGID. A second reap must report `ECHILD`.
-- `group-lifetime` exercises S1 with three private participants. The parent sets the leader's group before releasing it; only the leader and grandchild receive `SIGUSR1`, and the grandchild still receives it after the leader is reaped. `waitpid` cannot reap the grandchild or treat the caller's own group as any child. A neighboring group exits normally after `SIGTERM` is sent to the original group. The macOS oracle is not worker qualification; the current WASI overlay lacks the `getpgid`, `getpgrp`, and `killpg` entry points. Use an outer watchdog for worker runs as well as the fixture alarm.
+- `group-lifetime` exercises S1 with three private participants. The parent sets the leader's group before releasing it; only the leader and grandchild receive `SIGUSR1`, and the grandchild still receives it after the leader is reaped. `waitpid` cannot reap the grandchild or treat the caller's own group as any child. A neighboring group exits normally after `SIGTERM` is sent to the original group. The macOS oracle is not worker qualification; this full worker scenario is separate from the signed `fork-exec-group`, `fork-killpg` and GNU timeout rows. Use an outer watchdog for worker runs as well as the fixture alarm.
 
-Build the baseline payloads with the restricted-fork compilation commands above, substituting these fixture names and adding `-D_WASI_EMULATED_SIGNAL`. This intentionally does not enable a new fork implementation. Copy the three resulting modules, `control.wasm`, and `check.sh` to a fresh Documents subdirectory and run `dash check.sh fork` there under an outer timeout. The same runner checks future worker-backed payloads: each engine must print exactly `process-<fixture>-ok` with no stderr and status 0. The pre-change baseline instead writes its first fork failure with `errno=58` and exits 90 on each engine. Do not count this as acceptance.
+For indexed worker acceptance, compile `fork-copy`, `fork-server`, and `fork-exec-group` with the SDK and Asyncify commands above, adding `-D_DEFAULT_SOURCE -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID`, `wasm-process/fd-flags.c` and `-Wl,--wrap=fcntl`. Run the locked `ashell-fork-profile` producer from a-Shell-commands `rust-pkg/fork-profile` on each transformed module: `ashell-fork-profile INPUT.async.wasm OUTPUT.wasm`. Validate and hash the **output**. Copy the three indexed modules, `control.wasm`, and `check.sh` to a fresh Documents subdirectory and run `dash check.sh fork` there under an outer timeout. Each engine must print exactly `process-<fixture>-ok` with no stderr and status 0. The frozen pre-change baseline returned `fork errno=58` and status 90, not a pass; only call a newer baseline attempt behavioral RED when it reached the fixture and wrote a result.
 
 For individual rows run `dash check.sh fork-copy wasmkit`, `dash check.sh fork-copy wasm`, `dash check.sh fork-server`, or `dash check.sh fork-exec-group`. Build `fork-killpg.wasm` from the same `fork-exec-group.c` source with `-DPROCESS_TEST_KILLPG` and run `dash check.sh fork-killpg`. That variant probes the group with `kill(-pgid, 0)`, delivers through `killpg`, and reaps with `waitpid(-pgid, ...)`; a missing `killpg` symbol fails rather than falling back to `kill`.
 
@@ -153,7 +161,7 @@ For `gnu-make`, stage the verified GNU Make 4.4.1 package module as `gnu-make.wa
 
 Qualify the stock native Git row in the later iPhone window. The original pinned Git adapter bundles are unavailable for a Simulator rebuild, and the retained `GitStock`/`GitRemoteHTTP` binaries are device slices. Do not count `lg2` or a WASI probe. Check `git -c core.pager=cat log` with a terminal and pager-child evidence, a `!sh` alias, a pre-commit hook, and `git gc` producing a pack through `pack-objects`. Verify group delivery with GNU `timeout 1` on a Git child and record worker-pool usage.
 
-## Native `fork` rejection
+## Child setup through WASI and native spawn
 
 `child-setup.c` builds as an indexed WASI launcher and as a plain WASI child (`-DPROCESS_SETUP_IMAGE`, no Asyncify or indexed profile for the child). Use WASI SDK 34 with `-D_DEFAULT_SOURCE -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -DASHELL_WASI_IMAGE_EXEC -DASHELL_WASI_IMAGE_SPAWN`, `-Iwasm-process/include`, `wasm-process/{process,cwd,fd-flags,signals,fork}.c`, and `-Wl,--wrap=fcntl,--wrap=chdir,--wrap=__wasilibc_find_relpath,--wrap=__wasilibc_find_relpath_alloc,--export-if-defined=__stack_pointer`. Stage `child-setup.wasm`, `child-setup-image.wasm`, and the usual `control.wasm` in a fresh directory for each row.
 
@@ -161,11 +169,13 @@ Run `dash check.sh child-setup-native ENGINE`, `child-setup-wasm`, `child-setup-
 
 The WASI attribute rows qualify held WASM images in extension workers; the WASI signal mask is not a Darwin thread mask. The native `dash` row above qualifies redirection and cwd, not native group/session or signal attributes.
 
-`native-spawn-setup.c` adds a separate native-to-native public check. Build its WASI launcher as for `native-fork-rejection` below. Build the native entry as a signed Simulator framework with `-D_DARWIN_C_SOURCE -I PATH_TO_IOS_SYSTEM_SOURCE -framework ios_system`, and register the bare name `native-spawn-setup` with entry `native_spawn_setup_main` in the disposable app and worker command dictionaries. Reuse the exact signed fixture framework and launcher against the old and new runtimes. At build time, the worker targets must link the matching private `ios_system.xcframework`: an old product's Clang module can shadow an updated `HERDR_IOS_SYSTEM_SOURCE` header even if the signed bundle later receives a new dylib.
+`native-spawn-setup.c` adds a separate native-to-native public check. Build its WASI launcher with `-D_DEFAULT_SOURCE -DASHELL_WASI_IMAGE_EXEC -DASHELL_WASI_IMAGE_SPAWN`, `wasm-process/{process,fork,cwd}.c`, the same `chdir`/relative-path wraps and stack export as `child-setup`, then Asyncify and profile the launcher. Build the native entry as a signed Simulator framework with `-D_DARWIN_C_SOURCE -I PATH_TO_IOS_SYSTEM_SOURCE -framework ios_system`, and register the bare name `native-spawn-setup` with entry `native_spawn_setup_main` in the disposable app and worker command dictionaries.
 
 Run `dash check.sh native-spawn-setup ENGINE` for both launchers. The native parent calls `ios_posix_spawn` with real Darwin attributes and reads a readiness byte on redirected stdout. The child verifies its logical PID, PGID and SID and observes a real signal mask with SIGUSR1 blocked, SIGUSR2 unblocked and `SIG_DFL`, and unrelated SIGALRM still ignored. The parent verifies its unchanged descriptors, group/session and dispositions, uses `killpg` and `kill(-pgid)` on separate children, and reaps via `waitpid(-pgid)` with `SIGKILL` status and no second reap. The normally exited session child supplies a real `ios_wait4` usage sample. RESETIDS must fail with EINVAL and no PID. Require exact `process-native-spawn-setup-ok`, empty stderr, and exit 0; pre-fix `ios_posix_spawn` rejects the requested attributes with ENOTSUP.
 
 Native attributes apply to signed bare-name commands resolved through registered worker admission. Explicit shell/script compatibility dispatch is unflagged; it must reject requested attributes it cannot apply. Native `fork` continuation is still unsupported.
+
+## Native `fork` rejection
 
 `native-fork-rejection.c` builds both a WASM launcher and a permissive native test command. Build the launcher with the same SDK, `process.c`, `fork.c`, exported stack pointer, Asyncify, and indexed profile as `fork-copy`. Build the native image as a Simulator dylib linked against the private `ios_system` framework. Check `dyld_info -imports` for `_fork` and `_vfork` from `ios_system`, not from Darwin. For a disposable signed mini build, register `native-fork-rejection` with the image's `native_fork_rejection_main` symbol in the app and worker command dictionaries. Use the app-relative framework path in the app dictionary and `@rpath/...` in the worker dictionaries.
 
