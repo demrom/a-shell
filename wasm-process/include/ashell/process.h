@@ -37,6 +37,11 @@ typedef struct {
 enum {
     ASHELL_PROCESS_DUP2 = 1,
     ASHELL_PROCESS_CLOSE = 2,
+    // Optional trailer to process_spawn_at: group mode and pgid, then
+    // effective guest signal mask and ignored dispositions (low/high words).
+    ASHELL_PROCESS_SPAWN_GROUP = 3,
+    ASHELL_PROCESS_SPAWN_MASK = 4,
+    ASHELL_PROCESS_SPAWN_IGNORE = 5,
 };
 
 /* Strings are UTF-8 byte slices, not C strings. A request never borrows guest
@@ -83,6 +88,7 @@ enum {
     ASHELL_PROCESS_SETPGID, ASHELL_PROCESS_GETSID, ASHELL_PROCESS_SETSID,
     ASHELL_PROCESS_SIGNAL, ASHELL_PROCESS_UMASK, ASHELL_PROCESS_GETPRIORITY,
     ASHELL_PROCESS_SETPRIORITY, ASHELL_PROCESS_IGNORE_HUP,
+    ASHELL_PROCESS_SPAWN_SIGNAL_STATE, // target selects one of eight 16-bit words
 };
 /* Successful getpriority results are biased so negative values remain errno. */
 #define ASHELL_PRIORITY_BIAS 20

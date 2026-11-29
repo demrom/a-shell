@@ -140,7 +140,14 @@ pid_t herdr_worker_logical_pid(void);
 enum { HERDR_PROCESS_GETPID, HERDR_PROCESS_GETPPID, HERDR_PROCESS_GETPGID,
        HERDR_PROCESS_SETPGID, HERDR_PROCESS_GETSID, HERDR_PROCESS_SETSID, HERDR_PROCESS_SIGNAL,
        HERDR_PROCESS_UMASK, HERDR_PROCESS_GETPRIORITY, HERDR_PROCESS_SETPRIORITY,
-       HERDR_PROCESS_IGNORE_HUP };
+       HERDR_PROCESS_IGNORE_HUP, HERDR_PROCESS_SPAWN_SIGNAL_STATE };
+
+// Prepared child settings for WASI. Signal bits use the guest libc numbering.
+typedef struct {
+    int32_t group_mode; // 0 inherit, 1 setpgid, 2 setsid
+    int32_t pgid;
+    uint64_t signal_mask, ignored_signals;
+} herdr_wasi_spawn_setup;
 #define HERDR_PRIORITY_BIAS 20
 int herdr_worker_process_control(int operation, pid_t target, int value);
 int herdr_host_process_control(void *scope, int operation, pid_t target, int value);

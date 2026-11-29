@@ -99,6 +99,7 @@ static pid_t reserve_broker_pid(void) {
 @property(nonatomic) int fileMask;
 @property(nonatomic, strong) NSNumber *inheritedPriority;
 @property(nonatomic) BOOL ignoreHup;
+@property(nonatomic, copy) NSData *wasiSpawnSetup;
 @property(atomic) BOOL processAdmitted;
 @property(atomic, weak) RemotePane *executor;
 @property(nonatomic, strong) NSUUID *generation;
@@ -229,6 +230,14 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     BrokerChild *caller = self.process;
     if (!caller) return -EAGAIN;
     if (operation == HERDR_PROCESS_GETPID) return caller.pid;
+    if (operation == HERDR_PROCESS_SPAWN_SIGNAL_STATE) {
+        if (target < 0 || target >= 8 || value) return -EINVAL;
+        if (!caller.wasiSpawnSetup) return -ENOTSUP;
+        herdr_wasi_spawn_setup setup;
+        [caller.wasiSpawnSetup getBytes:&setup length:sizeof(setup)];
+        uint64_t bits = target < 4 ? setup.signal_mask : setup.ignored_signals;
+        return (bits >> (16 * (target % 4))) & UINT16_MAX;
+    }
     if (operation != HERDR_PROCESS_SIGNAL && target < 0) return -EINVAL;
     if (operation == HERDR_PROCESS_SIGNAL && (value < 0 || value >= NSIG)) return -EINVAL;
     if (operation >= HERDR_PROCESS_UMASK && operation <= HERDR_PROCESS_IGNORE_HUP) {
@@ -404,9 +413,26 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     reply(0, token, output, errors);
 }
 - (void)prepareChildV1:(NSUUID *)request command:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
-    [self prepareChild:request command:command argv:nil cwd:cwd directory:nil env:env handles:nil slots:nil executable:nil continuation:nil cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
+    [self prepareChild:request command:command argv:nil cwd:cwd directory:nil env:env handles:nil slots:nil executable:nil continuation:nil setup:nil cols:cols rows:rows tty:tty separateStderr:separate reply:reply];
 }
 - (void)prepareRegisteredChildV2:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:executable continuation:continuation setup:nil reply:reply];
+}
+- (void)prepareWASIChildV1:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    if (setup.length != sizeof(herdr_wasi_spawn_setup) || !executable ||
+        (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"])) {
+        reply(EINVAL, nil, nil);
+        return;
+    }
+    herdr_wasi_spawn_setup state;
+    [setup getBytes:&state length:sizeof(state)];
+    if (state.group_mode < 0 || state.group_mode > 2 || state.pgid < 0 || (state.group_mode != 1 && state.pgid)) {
+        reply(EINVAL, nil, nil);
+        return;
+    }
+    [self prepareRegisteredChild:request image:image argv:argv cwd:cwd env:env handles:handles slots:slots executable:executable continuation:nil setup:setup reply:reply];
+}
+- (void)prepareRegisteredChild:(NSUUID *)request image:(NSString *)image argv:(NSArray<NSString *> *)argv cwd:(NSFileHandle *)cwd env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     // External callers cannot submit a checkpoint until its source lease is authenticated.
     if (continuation && NSXPCConnection.currentConnection) { reply(ENOTSUP, nil, nil); return; }
     int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
@@ -422,9 +448,9 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     if (!error && fcntl(cwd.fileDescriptor, F_GETPATH, path) == -1) error = errno;
     if (error) { reply(error, nil, nil); return; }
     NSString *pathname = [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
-    [self prepareChild:request command:image argv:argv cwd:pathname directory:cwd env:env handles:handles slots:slots executable:executable continuation:continuation cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
+    [self prepareChild:request command:image argv:argv cwd:pathname directory:cwd env:env handles:handles slots:slots executable:executable continuation:continuation setup:setup cols:80 rows:24 tty:NO separateStderr:YES reply:reply];
 }
-- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+- (void)prepareChild:(NSUUID *)request command:(NSString *)command argv:(NSArray<NSString *> *)argv cwd:(NSString *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle *)executable continuation:(NSFileHandle *)continuation setup:(NSData *)setup cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (!request || !command.length || !cwd.isAbsolutePath || !cols || !rows) { reply(EINVAL, nil, nil); return; }
     [self ensureProcessDomain];
     if (!self.process) { reply(EAGAIN, nil, nil); return; }
@@ -451,15 +477,35 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         child.inheritedPriority = parent.inheritedPriority;
         child.ignoreHup = parent.ignoreHup;
     }
+    herdr_wasi_spawn_setup state = {0};
+    if (setup) {
+        [setup getBytes:&state length:sizeof(state)];
+        child.wasiSpawnSetup = setup;
+        child.ignoreHup = (state.ignored_signals & 1) != 0; // Guest SIGHUP is signal 1.
+    }
+    int error = 0;
     @synchronized (domain) {
         child.parentPID = parent.pid;
         child.pgid = parent.pgid;
         child.session = parent.session;
-        [domain.processes setObject:child forKey:@(child.pid)];
+        if (state.group_mode == 2) child.pgid = child.session = child.pid;
+        else if (state.group_mode == 1) {
+            child.pgid = state.pgid ?: child.pid;
+            if (child.pgid != child.pid) {
+                error = EPERM;
+                for (BrokerChild *member in domain.processes.objectEnumerator) {
+                    if (member.processAdmitted && member.pgid == child.pgid && member.session == child.session) {
+                        error = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!error) [domain.processes setObject:child forKey:@(child.pid)];
     }
 
-    const char **values = calloc(env.count + 1, sizeof(*values));
-    int error = ENOMEM;
+    const char **values = error ? NULL : calloc(env.count + 1, sizeof(*values));
+    if (!error && !values) error = ENOMEM;
     int fd = -1;
     void *job = NULL;
     herdr_pane_options options = { .size = sizeof(options), .tty = tty, .separate_stderr = separate };

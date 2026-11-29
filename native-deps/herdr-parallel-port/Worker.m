@@ -103,9 +103,9 @@ static BrokerAttachment *boundBroker;
 #define HERDR_REGISTERED_CHILD_IMPLEMENTATION
 #import "RegisteredChild.h"
 
-__attribute__((used, visibility("default")))
-int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
-    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+static int worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size,
+    const herdr_wasi_spawn_setup *setup, void **out) {
     if (!out) return EINVAL;
     *out = NULL;
     @autoreleasepool {
@@ -114,12 +114,27 @@ int herdr_worker_prepare_registered_child(const char *image, const char *const *
         @synchronized (BrokerAttachment.class) { attachment = boundBroker; fallback = spawnBroker; }
         if (!attachment && !fallback) return ENOTSUP;
         int error;
-        HerdrRegisteredChild *child = herdr_prepare_registered_child(^id<HerdrSpawnBrokerWire> {
+        NSData *attributes = setup ? [NSData dataWithBytes:setup length:sizeof(*setup)] : nil;
+        HerdrRegisteredChild *child = prepare_registered_child(^id<HerdrSpawnBrokerWire> {
             return attachment ? [attachment proxy] : fallback;
-        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, &error);
+        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, attributes, &error);
         if (child) *out = (__bridge_retained void *)child;
         return error;
     }
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_registered_child(const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+    return worker_prepare_registered_child(image, argv, cwd, executable, envp, descriptors, count, metadata, size, NULL, out);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_prepare_wasi_child(const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size,
+    const herdr_wasi_spawn_setup *setup, void **out) {
+    if (!setup) return EINVAL;
+    return worker_prepare_registered_child(image, argv, cwd, executable, envp, descriptors, count, metadata, size, setup, out);
 }
 
 __attribute__((used, visibility("default"))) int herdr_worker_process_control(int operation, pid_t target, int value) {

@@ -106,9 +106,10 @@ static NSArray<NSString *> *registered_vector(const char *const *values, BOOL en
     return *error ? nil : result;
 }
 
-HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
+static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
-    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, NSFileHandle *continuation, int *error) {
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size,
+    NSFileHandle *continuation, NSData *setup, int *error) {
     if (!error) return nil;
     *error = EINVAL;
     if (!proxy || !image || !*image || (count && !descriptors) || (size && !metadata)) return nil;
@@ -152,16 +153,28 @@ HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^
     child.proxy = proxy;
     child.request = NSUUID.UUID;
     __block int result = EPIPE;
-    [proxy() prepareRegisteredChildV2:child.request image:name argv:arguments cwd:directory env:environment handles:handles
-                                slots:slots executable:openedImage continuation:continuation reply:^(int code, NSFileHandle *stream, NSFileHandle *stderrStream) {
+    void (^reply)(int, NSFileHandle *, NSFileHandle *) = ^(int code, NSFileHandle *stream, NSFileHandle *stderrStream) {
         result = code;
         child.output = stream;
         child.errors = stderrStream;
-    }];
+    };
+    if (setup) {
+        [proxy() prepareWASIChildV1:child.request image:name argv:arguments cwd:directory env:environment handles:handles
+                              slots:slots executable:openedImage setup:setup reply:reply];
+    } else {
+        [proxy() prepareRegisteredChildV2:child.request image:name argv:arguments cwd:directory env:environment handles:handles
+                                     slots:slots executable:openedImage continuation:continuation reply:reply];
+    }
     if (!result && (!child.output || !child.errors)) result = EPROTO;
     if (result == EALREADY) child.request = nil; // This token was never ours.
     *error = result;
     return result ? nil : child;
+}
+
+HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
+    const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
+    const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, NSFileHandle *continuation, int *error) {
+    return prepare_registered_child(proxy, image, argv, cwd, executable, envp, descriptors, count, metadata, size, continuation, nil, error);
 }
 
 #endif

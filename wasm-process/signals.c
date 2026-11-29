@@ -27,6 +27,24 @@ static int32_t watched_child;
 static ashell_wait_function peek_child;
 
 __attribute__((weak)) int ashell_signal_hangup_ignored(int value);
+__attribute__((weak)) int ashell_spawn_signal_state(int word);
+
+static void import_spawn_signals(void) {
+    static int initialized;
+    if (initialized) return;
+    initialized = 1;
+    if (!ashell_spawn_signal_state) return;
+    sigset_t sets[2] = {0};
+    for (int word = 0; word < 8; word++) {
+        int bits = ashell_spawn_signal_state(word);
+        if (bits < 0 || bits > UINT16_MAX) return;
+        sets[word / 4] |= (sigset_t)bits << (16 * (word % 4));
+    }
+    mask = sets[0] & ~ASHELL_UNBLOCKABLE;
+    for (int number = 1; number < _NSIG; number++) {
+        if ((sets[1] & ~ASHELL_UNBLOCKABLE) & ASHELL_SIGNAL_BIT(number)) actions[number].sa_handler = SIG_IGN;
+    }
+}
 
 static int hangup_state(int value) {
     if (!ashell_signal_hangup_ignored) return 0;
@@ -36,10 +54,19 @@ static int hangup_state(int value) {
 }
 
 static struct sigaction load_action(int number) {
+    import_spawn_signals();
     struct sigaction action = actions[number];
     if (number == SIGHUP && action.sa_handler == SIG_DFL && hangup_state(-1) == 1)
         action.sa_handler = SIG_IGN; // Inherited across exec.
     return action;
+}
+
+void ashell_spawn_signals(sigset_t *blocked, sigset_t *ignored) {
+    import_spawn_signals();
+    *blocked = mask;
+    *ignored = 0;
+    for (int number = 1; number < _NSIG; number++)
+        if (load_action(number).sa_handler == SIG_IGN) *ignored |= ASHELL_SIGNAL_BIT(number);
 }
 
 static int failure(int error) {
@@ -121,6 +148,7 @@ static int default_ignored(int number) {
 }
 
 static int dispatch(void) {
+    import_spawn_signals();
     while (pending & ~mask) {
         int number = __builtin_ctzll(pending & ~mask) + 1;
         sigset_t bit = ASHELL_SIGNAL_BIT(number);
@@ -160,6 +188,7 @@ int sigaction(int number, const struct sigaction *action, struct sigaction *old)
 }
 
 int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    import_spawn_signals();
     sigset_t previous = mask;
     if (set) {
         sigset_t value = *set & ~ASHELL_UNBLOCKABLE;
@@ -181,6 +210,7 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
 }
 
 int sigpending(sigset_t *set) {
+    import_spawn_signals();
     if (collect_signals() < 0) return -1;
     *set = pending & mask;
     return 0;
@@ -197,6 +227,7 @@ unsigned alarm(unsigned seconds) {
 }
 
 int sigsuspend(const sigset_t *temporary) {
+    import_spawn_signals();
     sigset_t previous = mask;
     mask = *temporary & ~ASHELL_UNBLOCKABLE;
     int error;
@@ -238,10 +269,11 @@ void (*signal(int number, void (*handler)(int)))(int) {
 
 int raise(int number) {
     if (!valid_signal(number)) return failure(EINVAL);
-    if (actions[number].sa_handler == SIG_DFL && (number == SIGSTOP || number == SIGTSTP || number == SIGTTIN || number == SIGTTOU)) {
+    struct sigaction action = load_action(number);
+    if (action.sa_handler == SIG_DFL && (number == SIGSTOP || number == SIGTSTP || number == SIGTTIN || number == SIGTTOU)) {
         return failure(ENOTSUP); // There is no resumable stopped guest.
     }
-    if (actions[number].sa_handler == SIG_IGN || (actions[number].sa_handler == SIG_DFL && default_ignored(number))) return 0;
+    if (action.sa_handler == SIG_IGN || (action.sa_handler == SIG_DFL && default_ignored(number))) return 0;
     pending |= ASHELL_SIGNAL_BIT(number);
     while (dispatch()) {}
     return 0;
