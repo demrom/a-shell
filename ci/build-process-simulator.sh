@@ -28,6 +28,13 @@ uv run "$ci/build-app.py" prepare a-Shell-mini simulator --root "$source_app" \
     --manifest "$ci/../xcfs/frameworks.json"
 
 scratch=$(mktemp -d "$RUNNER_TEMP/process-simulator.XXXXXXXX")
+# On a cold cache Xcode 26.6 aborted in the Mini build's package-graph UI
+# synchronization (run 46227339644). Resolve locked versions separately,
+# then build from the populated checkout directory without updating pins.
+packages="$scratch/mini-packages"
+xcodebuild -resolvePackageDependencies -project "$source_app/a-Shell.xcodeproj" \
+    -scheme a-Shell-mini -clonedSourcePackagesDirPath "$packages" \
+    -onlyUsePackageVersionsFromResolvedFile
 # Scope arm64 to the Simulator SDK: SwiftPM macros/tools run on the Intel host.
 settings="$scratch/simulator.xcconfig"
 printf '%s\n' 'ARCHS[sdk=iphonesimulator*] = arm64' \
@@ -71,7 +78,8 @@ cp "$entitlements" "$source_app/phone-group.entitlements"
 cp "$entitlements" "$source_app/a-Shell/a-Shell.entitlements"
 
 build "$source_app/a-Shell.xcodeproj" a-Shell-mini "$scratch/mini" \
-    -onlyUsePackageVersionsFromResolvedFile 'SUPPORTED_PLATFORMS=iphoneos iphonesimulator' \
+    -clonedSourcePackagesDirPath "$packages" -disableAutomaticPackageResolution -skipPackageUpdates \
+    'SUPPORTED_PLATFORMS=iphoneos iphonesimulator' \
     PRODUCT_BUNDLE_PREFIX=local.herdr.hostbridge APP_GROUP_PREFIX=AsheKube \
     "HERDR_IOS_SYSTEM_SOURCE=$runtime_framework/Headers" \
     "FRAMEWORK_SEARCH_PATHS=$runtime_products" "HERDR_NATIVE_LINK_FLAGS=$scratch/RemotePane.o"
