@@ -121,6 +121,17 @@ clang -fobjc-arc -Wall -Wextra -Werror -Wno-nullability-completeness -framework 
 
 Expect `process-worker-descriptors-ok`, status 0 and empty stderr. Invalid slot mappings or unavailable descriptors must not publish a partial result. A test-local `RLIMIT_NOFILE` forces the second duplication to fail and checks that the first descriptor is released. The test also checks aliases to an unlinked file, shared offsets, and close-on-exec transport flags independent of guest flags. The same fixture also sends four capabilities over two actual Foundation NSXPC connections: aliases to the unlinked file (shared `O_NONBLOCK`, offsets 1→2→3) and aliases to a pipe writer (no EOF until the second receiver-owned writer closes). Only guest slots and per-entry flags are serialized; decoded `NSFileHandle` objects supply the real descriptors. Both interfaces must allow `NSFileHandle` inside the array; a default interface turns this nested capability request into a transport failure. This is a wire-shape test, not adoption by a production runner or signed ExtensionKit qualification.
 
+Run the same binary under a host sandbox to reproduce the ExtensionKit metadata restriction. The parent must open the files before entering the sandbox; use a canonical path for the sandbox rule. Expect `process-worker-sandboxed-stdio-ok`, status 0, and exactly `O` and `E` in the two inherited files.
+
+```sh
+fixture=$(mktemp -d /private/tmp/ashell-worker-stdio.XXXXXX)
+mkdir "$fixture/directory"
+sandbox-exec -p "(version 1) (allow default) (deny file-read-metadata (subpath \"$fixture\"))" \
+    ./worker-descriptors sandboxed-stdio 3>"$fixture/stdout" 4>"$fixture/stderr" 5<"$fixture/directory"
+printf O | cmp - "$fixture/stdout"
+printf E | cmp - "$fixture/stderr"
+```
+
 ## Worker-backed fork acceptance
 
 The `fork-copy.c`, `fork-server.c`, and `fork-exec-group.c` fixtures specify behavior that the restricted prelude above does not implement. The source is shared by native and WASM builds; keep the private worker's normal command entry point and run its registered fixture from the terminal. A macOS C build is only a control, not a worker qualification; the group fixture needs `dash` on PATH.

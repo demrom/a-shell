@@ -112,7 +112,37 @@ static int check_two_hops(int file, int alias) {
     return 0;
 }
 
+// The parent opens these FDs before sandbox-exec denies vnode metadata.
+static int check_sandboxed_stdio(void) {
+    struct stat attributes;
+    if (fstat(3, &attributes) != -1 || errno != EPERM ||
+        fstat(4, &attributes) != -1 || errno != EPERM) return 89;
+    const herdr_process_directory_slot exact = {-1, HERDR_PROCESS_EXACT_FDS};
+    const herdr_process_slot streamSlots[] = {{1, HERDR_PROCESS_WRITE}, {2, HERDR_PROCESS_WRITE}};
+    NSMutableData *wire = [NSMutableData dataWithBytes:streamSlots length:sizeof(streamSlots)];
+    [wire appendBytes:&exact length:sizeof(exact)];
+    NSFileHandle *(^borrow)(int) = ^(int fd) { return [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO]; };
+    herdr_process_descriptor descriptors[2], owned[2];
+    int error = herdr_decode_process_descriptors(@[borrow(3), borrow(4)], wire, descriptors);
+    if (error) { fprintf(stderr, "sandboxed stdio adoption: %d\n", error); return 90; }
+    if (herdr_copy_process_descriptors(descriptors, 2, owned)) return 91;
+    if (write(owned[0].fd, "O", 1) != 1 || write(owned[1].fd, "E", 1) != 1) return 92;
+    if (close(owned[0].fd) || close(owned[1].fd)) return 93;
+    const herdr_process_slot notStdio = {7, HERDR_PROCESS_WRITE};
+    wire = [NSMutableData dataWithBytes:&notStdio length:sizeof(notStdio)];
+    [wire appendBytes:&exact length:sizeof(exact)];
+    if (herdr_decode_process_descriptors(@[borrow(3)], wire, descriptors) != EPERM) return 94;
+    const herdr_process_slot directoryAsOutput = {1, 0};
+    wire = [NSMutableData dataWithBytes:&directoryAsOutput length:sizeof(directoryAsOutput)];
+    [wire appendBytes:&exact length:sizeof(exact)];
+    if (herdr_decode_process_descriptors(@[borrow(5)], wire, descriptors) != EINVAL) return 95;
+    return puts("process-worker-sandboxed-stdio-ok") < 0;
+}
+
 int main(int argc, const char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "sandboxed-stdio")) {
+        @autoreleasepool { return check_sandboxed_stdio(); }
+    }
     if (argc != 2) return 64;
     char *path = strdup(argv[1]);
     if (!path) return 65;
