@@ -78,7 +78,8 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
 // is scoped to this connection and request; invalidation releases the pane.
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)prepareRegisteredPaneV2:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
-- (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply;
+- (void)bindBrokerEndpointV2:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint mask:(int)mask priority:(NSNumber *)priority reply:(void (^)(int))reply;
+- (void)processResourceV1:(NSUUID *)request operation:(int)operation value:(int)value reply:(void (^)(int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
 // Tracked dispatch requires the broker to record permission before guest code.
 - (void)commitTrackedPaneV1:(NSUUID *)request completion:(NSFileHandle *)writer reply:(void (^)(int))reply;

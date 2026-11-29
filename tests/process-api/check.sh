@@ -10,10 +10,10 @@ case $mode in
     bootstrap) fixtures=spawn:spawn-wait:0 ;;
     overlay) fixtures='spawn-c:posix-spawn:0 system:system:0 execvp:execvp:7 spawn-attributes:spawn-attributes:0' ;;
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
-    fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection) fixtures="$mode:$mode:0" ;;
+    fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection|resources) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
     timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|resources|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -214,6 +214,10 @@ for engine in $engines; do
            [ -s "$engine-$name.err" ]; then
             printf '%s: %s failed\n' "$engine" "$name" >&2
             failed=1
+        fi
+        if [ "$mode" = resources ]; then
+            python3 -c 'import os; assert os.stat("masked-file").st_mode & 0o777 == 0o400' || failed=1
+            rm -f masked-file
         fi
     done
 done
