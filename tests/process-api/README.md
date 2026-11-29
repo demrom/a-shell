@@ -130,9 +130,22 @@ For individual rows run `dash check.sh fork-copy wasmkit`, `dash check.sh fork-c
 
 Run each of `dash check.sh timeout`, `env`, `xargs`, `nice`, `nohup`, `git`, and `make` in its own fresh directory in the same app. These modes use the installed native commands, not a host executable. `timeout` requires GNU `--version`, exit 124 before the literal `sleep 5` completes, and a separate ready-child/grandchild run with no late writes from the target group and a late write from its neighbor. `git` uses `-c core.pager=cat log` plus `gc`: redirected `log` alone cannot prove it started a helper, so the check also requires the `pack-objects` trace and a pack file. Each mode records `.out`, `.err`, `.status`, two monotonic `.ns` timestamps, and the aggregate `result` (0 = pass). Use the Simulator driver's external watchdog; a missing result is not a failed assertion or a pass.
 
-For the GNU WASM checks, put a verified pkg catalog's `artifacts/`, `packages/`, and `list` under `catalog/` in a fresh Documents test directory. Supply `expected-install.tsv` with the `gnu-env` and `gnu-timeout` package names and their expected SHA-256 values from the catalog's build receipts. Run `dash check.sh gnu-install` in that directory on a disposable test installation. This uses the installed app's `pkg` with a local `PKG_SERVER` and checks the installed payloads in `~/Documents/bin`; no GNU executable is bundled in the app.
+For the GNU WASM checks, put a verified pkg catalog's `artifacts/`, `packages/`, and `list` under `catalog/` in a fresh Documents test directory. Supply `expected-install.tsv` with the selected names (`gnu-env`, `gnu-timeout`, `gnu-xargs`) and their expected SHA-256 values from the catalog's build receipts. Run `dash check.sh gnu-install` in that directory on a disposable test installation. This uses stock `pkg` and a local `PKG_SERVER`, replaces stale test installs, and verifies the digests in `~/Documents/bin`. No GNU executable is bundled in the app.
 
-In separate fresh test directories run `dash check.sh gnu-env wasmkit`, `dash check.sh gnu-timeout wasmkit`, and `dash check.sh gnu-timeout-group wasmkit`; repeat with `wasm`. The first check exercises the child environment, an argument with embedded quotes and spaces, and an empty argument. The second requires a version identifying GNU coreutils, status 124, empty stdout and stderr, and two timestamps placing the timeout below five seconds. The third separately requires readiness and the late-write witnesses for the group; status 124 in the second row does not certify it. If `neighbor.ready` and `neighbor.late` exist but `timeout-group.ns` and `result` are missing, the outer shell never reached the GNU invocation. Preserve that receipt as an orchestration failure; it says nothing about the package's signal delivery.
+In separate fresh test directories run `dash check.sh gnu-env wasmkit`, `dash check.sh gnu-timeout wasmkit`, and `dash check.sh gnu-timeout-group wasmkit`; repeat with `wasm`. The first check exercises the child environment, an argument with embedded quotes and spaces, and an empty argument. The second requires a version identifying GNU coreutils, status 124, empty stdout and stderr, and two timestamps placing the timeout below five seconds.
+
+For the group row, build and stage `timeout-group.wasm` beside `check.sh`:
+
+```sh
+"$WASI_SDK_PATH/bin/clang" -O2 -std=c17 -Wall -Wextra -Werror \
+    -D_DEFAULT_SOURCE -D_WASI_EMULATED_GETPID -DASHELL_WASI_IMAGE_SPAWN -I wasm-process/include \
+    tests/process-api/timeout-group.c wasm-process/cwd.c wasm-process/process.c wasm-process/fork.c \
+    -Wl,--wrap=chdir,--wrap=__wasilibc_find_relpath,--wrap=__wasilibc_find_relpath_alloc -o timeout-group.wasm
+```
+
+GNU `timeout` runs on the selected engine and starts the fixture as a worker-backed `wasmkit` command. The fixture spawns a grandchild in its own group and a peer in a different group. All three record their PGIDs before sleeping. Both invocations must exit 124, with no late write from the direct child and a late write from the peer. With `--foreground`, the grandchild must write after the direct child dies; without it, the grandchild must not write. Run under the outer watchdog. No Dash background job is needed.
+
+Run `dash check.sh gnu-xargs wasmkit` and `dash check.sh gnu-xargs wasm` in separate fresh directories. The GNU Findutils payload reads the fixture with `-a` and invokes two children. Each child must print its one literal argument, preserving spaces and quotes. The explicit absolute argument-file path keeps this process check separate from differences in the engines' default cwd and redirected stdin.
 
 ## Re-exec after a failed `execve`
 

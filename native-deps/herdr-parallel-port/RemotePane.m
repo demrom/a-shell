@@ -122,6 +122,22 @@ static pid_t reserve_broker_pid(void) {
 }
 @end
 
+// The dispatch block owns a detached record until its executor finishes. The
+// weak domain index still makes the live orphan visible to group signals.
+static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        int status, raw;
+        if (remote_pane_poll_usage(child.job, &status, NULL, NULL, NO, &raw) == 0) {
+            reap_orphan(domain, child);
+            return;
+        }
+        @synchronized (domain) {
+            child.processAdmitted = NO;
+            [domain.processes removeObjectForKey:@(child.pid)];
+        }
+    });
+}
+
 @interface SpawnBroker : NSObject <HerdrSpawnBrokerWire, NSXPCListenerDelegate>
 @property(nonatomic, strong) ProcessDomain *processDomain;
 @property(nonatomic, strong) BrokerChild *rootProcess;
@@ -138,6 +154,7 @@ static pid_t reserve_broker_pid(void) {
 - (NSXPCListenerEndpoint *)openAttachments;
 - (void)closeAttachments;
 - (void)retireRegisteredScope;
+- (void)adoptChildrenAfterExecutorExit;
 - (int)processControl:(int)operation target:(pid_t)target value:(int)value;
 @end
 @implementation SpawnBroker
@@ -170,12 +187,12 @@ static pid_t reserve_broker_pid(void) {
     BrokerChild *caller = self.process;
     if (!caller) return -EAGAIN;
     if (operation == HERDR_PROCESS_GETPID) return caller.pid;
-    if (operation == HERDR_PROCESS_GETPPID) return caller.parentPID;
     if (operation != HERDR_PROCESS_SIGNAL && target < 0) return -EINVAL;
     if (operation == HERDR_PROCESS_SIGNAL && (value < 0 || value >= NSIG)) return -EINVAL;
     NSMutableArray<RemotePane *> *targets = [NSMutableArray new];
     BOOL selfSignal = NO;
     @synchronized (domain) {
+        if (operation == HERDR_PROCESS_GETPPID) return caller.parentPID;
         BrokerChild *subject = target ? [domain.processes objectForKey:@(target)] : caller;
         if (operation != HERDR_PROCESS_SIGNAL && !subject.processAdmitted) return -ESRCH;
         switch (operation) {
@@ -269,6 +286,24 @@ static pid_t reserve_broker_pid(void) {
     // Releasing a worker sends synchronous XPC. Drop the detached records
     // off the UI thread and never while holding the admission lock.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ [retired removeAllObjects]; });
+}
+- (void)adoptChildrenAfterExecutorExit {
+    ProcessDomain *domain = self.processDomain;
+    NSMutableArray<BrokerChild *> *adopted = [NSMutableArray new];
+    @synchronized (self) {
+        if (self.retired) return;
+        @synchronized (domain) {
+            for (NSString *token in self.children.allKeys) {
+                BrokerChild *child = self.children[token];
+                if (child.decision != HerdrChildCommitted || child.reaped || !child.processAdmitted) continue;
+                child.parentPID = 1; // Adopted by the domain reaper, not another guest.
+                [adopted addObject:child];
+                [self.children removeObjectForKey:token];
+            }
+        }
+        [self retireRegisteredScope]; // Revoke unclaimed requests and stale receipts.
+    }
+    for (BrokerChild *child in adopted) reap_orphan(domain, child);
 }
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
     // The endpoint is delivered over the verified primary channel. It is scoped
@@ -711,6 +746,10 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
             void (^onExit)(int) = nil;
             if (lease) onExit = ^(int status) {
                 RemotePane *ended = weak;
+                // A directed signal may kill this executor before it can send
+                // completion. Publish its exit only after preserving its live
+                // descendants, so a concurrent reap cannot tear them down.
+                if (ended && !ended.cancelled) [lease adoptChildrenAfterExecutorExit];
                 ended.executorExit = status < 0 ? -1 : status + 1;
                 if (ended.retireBroker) ended.retireBroker();
             };
