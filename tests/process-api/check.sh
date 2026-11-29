@@ -12,8 +12,8 @@ case $mode in
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
     fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
-    timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs) fixtures= ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -39,23 +39,40 @@ check_timeout_sleep() {
 }
 
 check_timeout_group() {
-    root=$PWD
-    # Each member is ready before waiting. A late write proves it survived.
-    member='printf "ready\n" > "$1.ready"; sleep "$2"; printf "late\n" > "$1.late"'
-    dash -c "$member" dash "$root/control" 3 || return 1
-    grep -qx late control.late || return 1
-    dash -c "$member" dash "$root/neighbor" 5 &
-    neighbor=$!
-    run timeout-group "$@" 1 dash -c '
-        dash -c "$2" dash "$1/grandchild" 3 &
-        printf "ready\n" > "$1/child.ready"
-        wait "$!"
-        printf "late\n" > "$1/child.late"
-    ' dash "$root" "$member"
-    wait "$neighbor" || return 1
-    grep -qx 124 timeout-group.status && [ ! -s timeout-group.out ] && [ ! -s timeout-group.err ] &&
-        grep -qx ready child.ready && grep -qx ready grandchild.ready &&
-        grep -qx late neighbor.late && [ ! -e child.late ] && [ ! -e grandchild.late ]
+    group_failed=0
+    for form in foreground group; do
+        if [ "$form" = foreground ]; then
+            run "$form-timeout" "$@" --foreground 5 wasmkit ./timeout-group.wasm "$form" child
+        else
+            run "$form-timeout" "$@" 5 wasmkit ./timeout-group.wasm "$form" child
+        fi
+        if ! grep -qx 124 "$form-timeout.status" || [ -s "$form-timeout.out" ] || [ -s "$form-timeout.err" ] ||
+            [ ! -s "$form-child.ready" ] || [ ! -s "$form-grandchild.ready" ] || [ ! -s "$form-peer.ready" ]; then
+            group_failed=1
+            continue
+        fi
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            [ -s "$form-peer.late" ] && break
+            sleep 1
+        done
+        if ! read -r target_group < "$form-child.ready" ||
+            ! read -r grandchild_group < "$form-grandchild.ready" ||
+            ! read -r peer_group < "$form-peer.ready" ||
+            [ ! -s "$form-peer.late" ] || ! read -r peer_late < "$form-peer.late" ||
+            [ "$target_group" != "$grandchild_group" ] || [ "$target_group" = "$peer_group" ] ||
+            [ "$peer_group" != "$peer_late" ] || [ -e "$form-child.late" ]; then
+            group_failed=1
+        fi
+        if [ "$form" = foreground ]; then
+            if [ ! -s "$form-grandchild.late" ] || ! read -r grandchild_late < "$form-grandchild.late" ||
+                [ "$grandchild_group" != "$grandchild_late" ]; then
+                group_failed=1
+            fi
+        else
+            [ ! -e "$form-grandchild.late" ] || group_failed=1
+        fi
+    done
+    return "$group_failed"
 }
 
 check_native() (
@@ -99,28 +116,50 @@ printf 'process-worker-ok\n' > expected-worker
 failed=0
 case $mode in
     gnu-install)
-        # Install the exact hosted artifact through the stock pkg entry point.
+        # Install the exact catalog artifacts through the stock pkg entry point.
         export PKG_SERVER="file://$PWD/catalog"
-        for tool in env timeout; do
-            package=gnu-$tool
-            run "$package-install" dash "$APPDIR/bin/pkg" install "$package"
-            payload="$HOME/Documents/bin/$package.wasm3"
+        [ -s expected-install.tsv ] || exit 2
+        installed=0
+        for package in gnu-env gnu-timeout gnu-xargs; do
             expected=$(awk -v package="$package" '$1 == package { print $2 }' expected-install.tsv)
-            actual=$(sha256 "$payload" 2>/dev/null) || actual=
-            if ! grep -qx 0 "$package-install.status" || [ -z "$expected" ] || [ "${actual##* }" != "$expected" ]; then
+            [ -n "$expected" ] || continue
+            case $expected in *[!0123456789abcdef]*) failed=1; continue ;; esac
+            [ "${#expected}" -eq 64 ] || { failed=1; continue; }
+            payload="$HOME/Documents/bin/$package.wasm3"
+            actual=
+            if [ -f "$payload" ]; then actual=$(sha256 "$payload") || actual=; fi
+            if [ -n "$actual" ] && [ "${actual##* }" != "$expected" ]; then
+                run "$package-remove" dash "$APPDIR/bin/pkg" remove "$package"
+            fi
+            if [ "${actual##* }" != "$expected" ]; then
+                run "$package-install" dash "$APPDIR/bin/pkg" install "$package"
+                actual=
+                if [ -f "$payload" ]; then actual=$(sha256 "$payload") || actual=; fi
+            fi
+            if [ "${actual##* }" != "$expected" ]; then
                 failed=1
             fi
             printf '%s\n' "$actual" > "$package.installed.sha256"
+            installed=$((installed + 1))
         done
+        [ "$installed" -gt 0 ] || failed=1
         printf '%s\n' "$failed" > result
         exit "$failed" ;;
-    gnu-env|gnu-timeout|gnu-timeout-group)
+    gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs)
         case $engines in wasm|wasmkit) ;; *) printf 'Specify one engine\n' >&2; exit 2 ;; esac
         case $mode in
             gnu-env)
                 printf '%s\n' "value with spaces|a' b|" > expected-native
                 run "$engines-$mode" "$engines" "$HOME/Documents/bin/gnu-env.wasm3" PROCESS_API='value with spaces' dash -c \
                     'printf "%s|%s|%s\n" "$PROCESS_API" "$1" "$2"' dash "a' b" ''
+                if ! grep -qx 0 "$engines-$mode.status" || ! diff expected-native "$engines-$mode.out" || [ -s "$engines-$mode.err" ]; then
+                    failed=1
+                fi ;;
+            gnu-xargs)
+                printf '"a b" "c\047d"\n' > xargs.input
+                printf '%s\n' '<a b>' "<c'd>" > expected-native
+                run "$engines-$mode" "$engines" "$HOME/Documents/bin/gnu-xargs.wasm3" -a "$PWD/xargs.input" -n 1 dash -c \
+                    'printf "<%s>\n" "$1"' dash
                 if ! grep -qx 0 "$engines-$mode.status" || ! diff expected-native "$engines-$mode.out" || [ -s "$engines-$mode.err" ]; then
                     failed=1
                 fi ;;
