@@ -22,19 +22,21 @@ test "$(git -C "$command/WasmKit" rev-parse HEAD)" = "$engine"
 
 xcodebuild -version
 # Use the exact worker graph of the signed local baseline, not a host with no workers.
-git -C "$source_app" apply --check "$ci/process-simulator-workers.patch"
-git -C "$source_app" apply "$ci/process-simulator-workers.patch"
-uv run "$ci/build-app.py" prepare a-Shell-mini simulator --root "$source_app" \
-    --manifest "$ci/../xcfs/frameworks.json"
+# Use the existing lockfile repair from 2fa6b708c: remove the stale Kitura
+# graph without changing any of the six live pins. Xcode 26.6 crashed with
+# the stale file even in resolvePackageDependencies (run 46228822222).
+git -C "$source_app" apply --check "$ci/process-simulator-workers.patch" "$ci/process-simulator-package-pins.patch"
+git -C "$source_app" apply "$ci/process-simulator-workers.patch" "$ci/process-simulator-package-pins.patch"
 
 scratch=$(mktemp -d "$RUNNER_TEMP/process-simulator.XXXXXXXX")
-# On a cold cache Xcode 26.6 aborted in the Mini build's package-graph UI
-# synchronization (run 46227339644). Resolve locked versions separately,
-# then build from the populated checkout directory without updating pins.
+# Resolve the six locked versions before staging/building the frameworks.
+# The app build uses these checkouts without updating pins.
 packages="$scratch/mini-packages"
 xcodebuild -resolvePackageDependencies -project "$source_app/a-Shell.xcodeproj" \
     -scheme a-Shell-mini -clonedSourcePackagesDirPath "$packages" \
     -onlyUsePackageVersionsFromResolvedFile
+uv run "$ci/build-app.py" prepare a-Shell-mini simulator --root "$source_app" \
+    --manifest "$ci/../xcfs/frameworks.json"
 # Scope arm64 to the Simulator SDK: SwiftPM macros/tools run on the Intel host.
 settings="$scratch/simulator.xcconfig"
 printf '%s\n' 'ARCHS[sdk=iphonesimulator*] = arm64' \
