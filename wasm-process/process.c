@@ -219,6 +219,12 @@ pid_t wait(int *status) {
     return waitpid(-1, status, 0);
 }
 
+// Optional handoff for the emulated signal library. Caught handlers stay
+// local; only SIG_IGN for SIGHUP needs to survive an image switch.
+int ashell_signal_hangup_ignored(int value) {
+    return ashell_process_control(ASHELL_PROCESS_IGNORE_HUP, 0, value);
+}
+
 int kill(pid_t child, int signal) {
     int32_t result = ashell_process_kill(child, signal);
     if (result < 0) {
@@ -285,8 +291,19 @@ static int exec_worker(const char *path, char *const argv[], char *const envp[],
     if (!error) error = pack_vector(envp, &env, &envc);
     if (!error) {
         const struct exec_image_request request = {args, env, argc, envc};
-        error = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')
-            ? search_image(path, exec_image, &request) : exec_image(path, &request);
+        if (*path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')) {
+            error = search_image(path, exec_image, &request);
+            // Bare names can also identify a signed native command in this
+            // worker. This does not reopen a denied filesystem path.
+            if (error == ENOENT || error == EACCES) {
+                int32_t unused;
+                int native = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+                    NULL, 0, ASHELL_SPAWN_SEARCH_PATH | ASHELL_SPAWN_FORK_EXEC, &unused);
+                if (native != ENOENT && native != ENOTSUP) error = native ? native : EIO;
+            }
+        } else {
+            error = exec_image(path, &request);
+        }
     }
     free(env);
     free(args);

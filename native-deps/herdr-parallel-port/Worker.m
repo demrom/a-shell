@@ -479,13 +479,19 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     NSFileHandle *errorHandle = !error && options.stderr_fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:options.stderr_fd closeOnDealloc:YES] : nil;
     reply(error, handle, errorHandle, getpid());
 }
-- (void)bindBrokerEndpointV2:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint mask:(int)mask priority:(NSNumber *)priority reply:(void (^)(int))reply {
+static int set_hangup_ignored(BOOL ignored) {
+    struct sigaction action = { .sa_handler = ignored ? SIG_IGN : SIG_DFL };
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGHUP, &action, NULL) == 0 ? 0 : errno;
+}
+- (void)bindBrokerEndpointV2:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint mask:(int)mask priority:(NSNumber *)priority ignoreHup:(BOOL)ignoreHup reply:(void (^)(int))reply {
     int error = 0;
     @synchronized (self) {
         if (!_pane || ![_request isEqual:request]) error = ESRCH;
         else if (!endpoint) error = EINVAL;
         else if (_attachment) error = EALREADY;
         else if (priority && setpriority(PRIO_PROCESS, 0, priority.intValue)) error = errno;
+        else if ((error = set_hangup_ignored(ignoreHup))) { /* Do not commit the lease. */ }
         else {
             umask((mode_t)mask);
             _attachment = [BrokerAttachment new];
@@ -511,6 +517,9 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
                     break;
                 case HERDR_PROCESS_SETPRIORITY:
                     result = setpriority(PRIO_PROCESS, 0, value) == 0 ? 0 : -errno;
+                    break;
+                case HERDR_PROCESS_IGNORE_HUP:
+                    result = -set_hangup_ignored(value != 0);
                     break;
                 default: result = -EINVAL;
             }
