@@ -6,16 +6,21 @@ if [ -e nohup.out ] || [ -e result ]; then
     exit 2
 fi
 
-# A command prefix such as wasm ./run-on-worker.wasm is optional.
+# Exercise a native child or replace the root guest with the WASI witness.
 case $# in
     1) nohup=$1; shift ;;
     3) nohup=$3; set -- "$1" "$2" ;;
-    *) printf 'Usage: %s [ENGINE LAUNCHER] NOHUP\n' "$0" >&2; exit 2 ;;
+    4) engine=$1; nohup=$2; witness=$3; [ "$4" = direct ] || exit 2; set -- ;;
+    *) printf 'Usage: %s [ENGINE LAUNCHER] NOHUP | ENGINE NOHUP WITNESS direct\n' "$0" >&2; exit 2 ;;
 esac
 
 failed=0
 status=0
-"$@" dash -c '[ -t 0 ] && [ -t 1 ] && [ -t 2 ]' || status=$?
+if [ "${witness+x}" ]; then
+    "$engine" "$witness" control || status=$?
+else
+    "$@" dash -c '[ -t 0 ] && [ -t 1 ] && [ -t 2 ]' || status=$?
+fi
 printf '%s\n' "$status" > control.status
 if [ "$status" -ne 0 ]; then
     printf '2\n' > result
@@ -24,15 +29,19 @@ fi
 
 status=0
 python3 -c 'import time; print(time.monotonic_ns())' > nohup.ns
-"$@" "$nohup" dash -c '
-    [ ! -t 0 ] && [ ! -t 1 ] && [ ! -t 2 ] || exit 91
-    printf "process-nohup-stdout\n"
-    printf "process-nohup-stderr\n" >&2
-' || status=$?
+if [ "${witness+x}" ]; then
+    "$engine" "$nohup" "$witness" || status=$?
+else
+    "$@" "$nohup" dash -c '
+        [ ! -t 0 ] && [ ! -t 1 ] && [ ! -t 2 ] || exit 91
+        printf "process-nohup-stdout\n"
+        printf "process-nohup-stderr\n" >&2
+    ' || status=$?
+fi
 python3 -c 'import time; print(time.monotonic_ns())' >> nohup.ns
 printf '%s\n' "$status" > nohup.status
 printf 'process-nohup-stdout\nprocess-nohup-stderr\n' > expected
-if [ "$status" -ne 0 ] || ! cmp expected nohup.out; then
+if [ "$status" -ne 0 ] || ! diff expected nohup.out; then
     failed=1
 fi
 printf '%s\n' "$failed" > result
