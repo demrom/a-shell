@@ -1,0 +1,29 @@
+diff --git i/pack-memory.c w/pack-memory.c
+index 0e124e69b7..5d4b492e3b 100644
+--- i/pack-memory.c
++++ w/pack-memory.c
+@@ -21,6 +21,24 @@ void *pack_memory_malloc(size_t size)
+ 		die("pack metadata is too large for a temporary file");
+ 
+ 	file = mks_tempfile_t("git-pack-memory-XXXXXX");
++	if (!file && errno == EPERM) {
++		/* An inherited shell TMPDIR can belong to a different iOS
++		 * process. Use this worker's own Darwin temp directory. */
++		char own_temp[PATH_MAX];
++		size_t size = confstr(_CS_DARWIN_USER_TEMP_DIR, own_temp, sizeof(own_temp));
++		if (size > 1 && size <= sizeof(own_temp)) {
++			struct strbuf path = STRBUF_INIT;
++			strbuf_addstr(&path, own_temp);
++			strbuf_complete(&path, '/');
++			strbuf_addstr(&path, "git-pack-memory-XXXXXX");
++			file = mks_tempfile_s(path.buf, 0);
++			saved_errno = errno;
++			strbuf_release(&path);
++			errno = saved_errno;
++		} else {
++			errno = EPERM;
++		}
++	}
+ 	if (!file)
+ 		die_errno("cannot create pack metadata file");
+ 	fd = get_tempfile_fd(file);
