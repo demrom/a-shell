@@ -1,0 +1,179 @@
+--- a/Sources/WASI/Platform/Directory.swift
++++ b/Sources/WASI/Platform/Directory.swift
+@@ -1,6 +1,33 @@
+ import Foundation
+ import WasmTypes
+ 
++#if os(iOS)
++    import Darwin
++
++    private typealias WorkerFileOpen = @convention(c) (CInt, UnsafePointer<CChar>, Bool, UnsafeMutablePointer<CInt>) -> CInt
++    private let workerFileOpen = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_readonly_file").map {
++        unsafeBitCast($0, to: WorkerFileOpen.self)
++    }
++
++    func workerReadOnlyFile(_ directory: FileDescriptor, _ path: String, follow: Bool) throws -> FileDescriptor {
++        guard !path.utf8.contains(0), let workerFileOpen else { throw WASIAbi.Errno.ENOTSUP }
++        var fd: CInt = -1
++        let error = path.withCString { workerFileOpen(directory.rawValue, $0, follow, &fd) }
++        if error != 0 { throw _wasiError(fromErrno: error) }
++        guard fd >= 0 else { throw WASIAbi.Errno.EIO }
++        return FileDescriptor(rawValue: fd)
++    }
++
++    func withWorkerReadFallback<Result>(_ permitted: Bool, local: () throws -> Result, broker: () throws -> Result) throws -> Result {
++        do { return try local() }
++        catch let localError as WASIAbi.Errno {
++            guard permitted, localError == .EPERM || localError == .EACCES else { throw localError }
++            do { return try broker() }
++            catch { throw localError }
++        }
++    }
++#endif
++
+ struct DirEntry {
+     let preopenPath: String?
+     let fd: FileDescriptor
+@@ -100,10 +127,20 @@
+                 return try fd.open(at: path, mode, options: options, permissions: permissions)
+             }
+         #endif
+-        return try SandboxPrimitives.openAt(
+-            start: fd, path: GuestPath(path), mode: mode, options: options,
+-            permissions: .ownerReadWrite
+-        )
++        func localOpen() throws -> FileDescriptor {
++            try SandboxPrimitives.openAt(
++                start: fd, path: GuestPath(path), mode: mode, options: options,
++                permissions: .ownerReadWrite
++            )
++        }
++        #if os(iOS)
++            let eligible = !accessMode.contains(.write) && oflags.isEmpty && fdflags.isEmpty && !path.hasSuffix("/")
++            return try withWorkerReadFallback(eligible, local: localOpen) {
++                try workerReadOnlyFile(fd, path, follow: symlinkFollow)
++            }
++        #else
++            return try localOpen()
++        #endif
+     }
+ 
+     func setFilestatTimes(
+@@ -251,6 +288,20 @@
+     }
+ 
+     func attributes(path: String, symlinkFollow: Bool) throws -> WASIAbi.Filestat {
++        #if os(iOS)
++            return try withWorkerReadFallback(confinesPaths && !path.hasSuffix("/"), local: {
++                try localAttributes(path: path, symlinkFollow: symlinkFollow)
++            }) {
++                let opened = try workerReadOnlyFile(fd, path, follow: symlinkFollow)
++                defer { try? opened.close() }
++                return try WASIAbi.Filestat(stat: opened.attributes())
++            }
++        #else
++            return try localAttributes(path: path, symlinkFollow: symlinkFollow)
++        #endif
++    }
++
++    private func localAttributes(path: String, symlinkFollow: Bool) throws -> WASIAbi.Filestat {
+         if confinesPaths && symlinkFollow {
+             return try WASIAbi.Filestat(stat: SandboxPrimitives.followAttributesAt(start: fd, path: path))
+         }
+--- a/Sources/WASI/Platform/ProcessDescriptors.swift
++++ b/Sources/WASI/Platform/ProcessDescriptors.swift
+@@ -103,7 +103,7 @@
+                             let fd: CInt
+                             switch item.kind {
+                             case .file:
+-                                let hostAccess = try Self.transferableFileMode(item.descriptor)
++                                let hostAccess = try Self.transferableFileMode(item.descriptor, slot: item.slot)
+                                 let accessMode = item.guestAccess ?? hostAccess
+                                 guard hostAccess.isSuperset(of: accessMode) else { throw WASIAbi.Errno.ENOTSUP }
+                                 fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
+@@ -230,7 +230,7 @@
+                 switch entry {
+                 case .file(let file as any FdWASIFile):
+                     fd = file.fd.rawValue
+-                    let hostAccess = try transferableFileMode(fd)
++                    let hostAccess = try transferableFileMode(fd, slot: slot)
+                     guard scope == .extra ? hostAccess == file.accessMode : hostAccess.isSuperset(of: file.accessMode) else {
+                         throw WASIAbi.Errno.ENOTSUP
+                     }
+@@ -265,21 +265,40 @@
+             return try withDescriptorTransfer {
+                 let directory = try underlying.fdTable.withLock { try Self.duplicateProcessDirectory(in: $0, slot: slot) }
+                 defer { _ = Darwin.close(directory) }
+-                // Do not enter the legacy iOS path_open fallback through the
+-                // process-wide cwd. Nonblocking prevents a FIFO from hanging
+-                // admission before we can inspect the opened file's type.
+-                var options: FileDescriptor.OpenOptions = [.nonBlocking]
+-                if path.hasSuffix("/") { options.insert(.directory) }
+-                let fd = try SandboxPrimitives.openAt(
+-                    start: FileDescriptor(rawValue: directory), path: GuestPath(path),
+-                    mode: .readOnly, options: options, permissions: [])
++                // Nonblocking prevents a FIFO from hanging image admission.
++                #if os(iOS)
++                    // Opening each ancestor separately can be denied by ExtensionKit
++                    // even when the image is accessible. Keep containment in the
++                    // kernel, as in a-Shell's WebView executable resolver.
++                    var flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_RESOLVE_BENEATH
++                    if path.hasSuffix("/") { flags |= O_DIRECTORY }
++                    let fd = try withWorkerReadFallback(!path.hasSuffix("/"), local: {
++                        let opened = path.withCString { Darwin.openat(directory, $0, flags) }
++                        if opened < 0 {
++                            let error = errno
++                            if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
++                            throw _wasiError(fromErrno: error)
++                        }
++                        return FileDescriptor(rawValue: opened)
++                    }) {
++                        try workerReadOnlyFile(FileDescriptor(rawValue: directory), path, follow: true)
++                    }
++                #else
++                    var options: FileDescriptor.OpenOptions = [.nonBlocking]
++                    if path.hasSuffix("/") { options.insert(.directory) }
++                    let fd = try SandboxPrimitives.openAt(
++                        start: FileDescriptor(rawValue: directory), path: GuestPath(path),
++                        mode: .readOnly, options: options, permissions: [])
++                #endif
+                 defer { try? fd.close() }
+                 var attributes = stat()
+                 try valueOrErrno { Darwin.fstat(fd.rawValue, &attributes) }
+                 guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
+                     throw WASIAbi.Errno.EACCES
+                 }
+-                try valueOrErrno { fcntl(fd.rawValue, F_SETFD, FD_CLOEXEC) }
++                #if !os(iOS)
++                    try valueOrErrno { fcntl(fd.rawValue, F_SETFD, FD_CLOEXEC) }
++                #endif
+                 return try body(fd.rawValue)
+             }
+         #else
+@@ -308,8 +327,24 @@
+             return attributes.st_mode & S_IFMT
+         }
+ 
+-        private static func transferableFileMode(_ fd: CInt) throws -> FileAccessMode {
+-            switch try fileType(fd) {
++        private static func transferableFileMode(_ fd: CInt, slot: UInt32) throws -> FileAccessMode {
++            let type: mode_t
++            do { type = try fileType(fd) }
++            catch let error as WASIAbi.Errno where error == .EPERM && (slot == 1 || slot == 2) {
++                // A writable Darwin descriptor cannot refer to a directory.
++                // ExtensionKit can deny metadata while allowing output to an
++                // already-open stream. Preserve, but never widen, that access.
++                let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
++                if flags & O_EVTONLY == 0 {
++                    switch flags & O_ACCMODE {
++                    case O_WRONLY: return .write
++                    case O_RDWR: return [.read, .write]
++                    default: break
++                    }
++                }
++                throw error
++            }
++            switch type {
+             case S_IFREG, S_IFCHR, S_IFIFO, S_IFSOCK: break
+             default: throw WASIAbi.Errno.ENOTSUP
+             }
