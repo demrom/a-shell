@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -62,7 +63,7 @@ void herdr_extension_disconnect(NSXPCConnection *connection) {
 }
 @end
 
-static NSXPCListener *listen(EndpointDelegate *delegate, id service, Protocol *wire) {
+static NSXPCListener *listen_xpc(EndpointDelegate *delegate, id service, Protocol *wire) {
     delegate.service = service;
     delegate.wire = wire;
     NSXPCListener *listener = NSXPCListener.anonymousListener;
@@ -392,6 +393,7 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(atomic, strong) NSData *substituteSlots;
 @property(nonatomic) BOOL simulateExecutorDeath;
 @property(nonatomic) BOOL deathAfterSignal;
+@property(nonatomic) BOOL resetCompletion;
 @property(nonatomic) int executorStatus;
 @end
 @implementation DropCommitReply
@@ -441,7 +443,20 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
         [self.worker commitTrackedPaneV1:request completion:writer reply:reply];
         return;
     }
-    [self.worker commitTrackedPaneV1:request completion:writer reply:^(int error) {
+    NSFileHandle *completion = writer;
+    NSFileHandle *discardedReader = nil;
+    if (self.resetCompletion) {
+        int pair[2];
+        assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
+        completion = [[NSFileHandle alloc] initWithFileDescriptor:pair[1] closeOnDealloc:YES];
+        discardedReader = [[NSFileHandle alloc] initWithFileDescriptor:pair[0] closeOnDealloc:YES];
+    }
+    [self.worker commitTrackedPaneV1:request completion:completion reply:^(int error) {
+        if (discardedReader) {
+            // Drop the real receipt peer, as when a worker dies before it sends.
+            [writer closeFile];
+            [discardedReader closeFile];
+        }
         if (error) { reply(error); return; }
         // O_CREAT publishes the path before the write. Cut only after the
         // effect, not in the window where a newly created file is empty.
@@ -519,7 +534,8 @@ int main(int argc, char **argv) {
         bool invalidCompletion = argc == 3 && strcmp(argv[2], "invalid-completion") == 0;
         bool wrongPeerPID = argc == 3 && strcmp(argv[2], "wrong-peer-pid") == 0;
         bool observedAfterSignal = argc == 3 && !strcmp(argv[2], "observed-death-after-signal");
-        bool deathAfterSignal = observedAfterSignal || (argc == 3 && !strcmp(argv[2], "death-after-signal"));
+        bool resetCompletion = argc == 3 && !strcmp(argv[2], "death-reset-completion");
+        bool deathAfterSignal = resetCompletion || observedAfterSignal || (argc == 3 && !strcmp(argv[2], "death-after-signal"));
         bool missingDeathStatus = (deathAfterSignal && !observedAfterSignal) || (argc == 3 && !strcmp(argv[2], "death-unobserved-status"));
         bool simulateExecutorDeath = deathAfterSignal || missingDeathStatus || (argc == 3 && !strcmp(argv[2], "executor-death"));
         bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
@@ -629,25 +645,26 @@ int main(int argc, char **argv) {
             fault.wrongPeerPID = wrongPeerPID;
             fault.simulateExecutorDeath = simulateExecutorDeath;
             fault.deathAfterSignal = deathAfterSignal;
+            fault.resetCompletion = resetCompletion;
             fault.executorStatus = missingDeathStatus ? -1 : SIGKILL;
             workerService = fault;
         }
         EndpointDelegate *worker __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
-        NSXPCListener *workerListener __attribute__((objc_precise_lifetime)) = listen(worker, workerService, @protocol(HerdrPaneWire));
+        NSXPCListener *workerListener __attribute__((objc_precise_lifetime)) = listen_xpc(worker, workerService, @protocol(HerdrPaneWire));
         workerEndpoint = workerListener.endpoint;
         EndpointDelegate *owned __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
         EndpointDelegate *foreign __attribute__((objc_precise_lifetime)) = [EndpointDelegate new];
         NSObject<HerdrSpawnBrokerWire> *broker = herdr_spawn_broker(unused_terminal);
-        NSXPCListener *listener = listen(owned, broker, @protocol(HerdrSpawnBrokerWire));
+        NSXPCListener *listener = listen_xpc(owned, broker, @protocol(HerdrSpawnBrokerWire));
         EndpointDelegate *clientDelegate __attribute__((objc_precise_lifetime)) = nil;
         NSXPCListener *clientListener __attribute__((objc_precise_lifetime)) = nil;
         if (dropClientCommit) {
             DropBrokerCommitReply *drop = [DropBrokerCommitReply new];
             drop.broker = broker;
             clientDelegate = [EndpointDelegate new];
-            clientListener = listen(clientDelegate, drop, @protocol(HerdrSpawnBrokerWire));
+            clientListener = listen_xpc(clientDelegate, drop, @protocol(HerdrSpawnBrokerWire));
         }
-        NSXPCListener *other = listen(foreign, herdr_spawn_broker(unused_terminal), @protocol(HerdrSpawnBrokerWire));
+        NSXPCListener *other = listen_xpc(foreign, herdr_spawn_broker(unused_terminal), @protocol(HerdrSpawnBrokerWire));
         NSUUID *request = NSUUID.UUID;
         NSXPCConnection *first = connect_broker(listener);
         id<HerdrSpawnBrokerWire> initial = broker_proxy(first);
