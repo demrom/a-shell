@@ -6991,7 +6991,7 @@ extension SceneDelegate: WKUIDelegate {
         return (0, WebAssemblyRegisteredChild(scope: scope, handle: handle))
     }
 
-    private func webAssemblyWait(_ child: pid_t, peek: Bool, reply: @escaping @MainActor (String?) -> Void) {
+    private func webAssemblyWait(_ child: pid_t, peek: Bool, jobFlags: Int32, reply: @escaping @MainActor (String?) -> Void) {
         let candidates: Set<pid_t>
         if child == -1 {
             candidates = webAssemblyChildren
@@ -7007,6 +7007,7 @@ extension SceneDelegate: WKUIDelegate {
         guard !candidates.isEmpty else { return reply(webAssemblyProcessError(ECHILD)) }
         let jobs = candidates.compactMap { pid in webAssemblyRegisteredChildren[pid].map { (pid, $0) } }
         let legacy = candidates.subtracting(jobs.map { $0.0 })
+        if jobs.isEmpty && jobFlags != 0 { return reply(webAssemblyProcessError(ENOTSUP)) }
         guard !jobs.isEmpty else { return webAssemblyWaitLegacy(child, candidates: legacy, peek: peek, reply: reply) }
         guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
         webAssemblyDescriptorReply = reply
@@ -7014,6 +7015,11 @@ extension SceneDelegate: WKUIDelegate {
         DispatchQueue.global(qos: .userInitiated).async {
             var results: [(pid_t, Int32, Int32)] = []
             for (pid, job) in jobs {
+                if jobFlags != 0, let control = job.scope.control {
+                    let event = control(job.scope.handle, 13, pid, jobFlags) // WAIT_JOB_EVENT
+                    if event > 0 { results.append((pid, 2, event)); break }
+                    if event < 0 { results.append((pid, event, 0)); break }
+                }
                 var status: Int32 = 0
                 let result = peek ? job.scope.peek(job.handle) : job.scope.reap(job.handle, &status)
                 results.append((pid, result, status))
@@ -7027,7 +7033,7 @@ extension SceneDelegate: WKUIDelegate {
                         self.webAssemblyRegisteredChildren.removeValue(forKey: pid)
                         self.webAssemblyChildren.remove(pid)
                     }
-                    if result == 1 { return reply("\(pid) \(status)") }
+                    if result == 1 || result == 2 { return reply("\(pid) \(status)") }
                     if result < 0 && (child != -1 || (result != -ECHILD && result != -ESRCH)) {
                         return reply(self.webAssemblyProcessError(-result))
                     }
@@ -7127,13 +7133,20 @@ extension SceneDelegate: WKUIDelegate {
                 return reply(webAssemblyProcessError(EINVAL))
             }
             if child <= 0 || !webAssemblyChildren.contains(child) || webAssemblyRegisteredChildren[child] != nil {
-                guard [0, 1, 2, 3, 9, 15].contains(signal) else { return reply(webAssemblyProcessError(ENOTSUP)) }
+                let hostSignal: Int32
+                switch signal {
+                case 0, 1, 2, 3, 9, 15: hostSignal = signal
+                case 18: hostSignal = SIGCONT
+                case 19: hostSignal = SIGSTOP
+                case 20: hostSignal = SIGTSTP
+                default: return reply(webAssemblyProcessError(ENOTSUP))
+                }
                 guard let scope = webAssemblyRegisteredScope, let control = scope.control else { return reply(webAssemblyProcessError(ESRCH)) }
                 guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
                 webAssemblyDescriptorReply = reply
                 let generation = webAssemblyProcessGeneration
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let result = control(scope.handle, 6, child, signal) // SIGNAL
+                    let result = control(scope.handle, 6, child, hostSignal) // SIGNAL
                     DispatchQueue.main.async {
                         guard generation == self.webAssemblyProcessGeneration, let reply = self.webAssemblyDescriptorReply else { return }
                         self.webAssemblyDescriptorReply = nil
@@ -7194,7 +7207,9 @@ extension SceneDelegate: WKUIDelegate {
         let peek = request.op == "peek"
         if peek || request.op == "wait" {
             guard let child = request.child else { return reply(webAssemblyProcessError(ECHILD)) }
-            return webAssemblyWait(child, peek: peek, reply: reply)
+            let jobFlags = request.flags ?? 0
+            guard jobFlags & ~12 == 0, !peek || jobFlags == 0 else { return reply(webAssemblyProcessError(EINVAL)) }
+            return webAssemblyWait(child, peek: peek, jobFlags: jobFlags, reply: reply)
         }
 
         guard request.op == "spawn", let path = request.path, !path.isEmpty,

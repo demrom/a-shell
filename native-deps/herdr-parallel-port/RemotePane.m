@@ -11,6 +11,11 @@
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_SIMULATOR
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 // Same transaction in both binaries; distinct ObjC class names also let the
@@ -53,6 +58,12 @@ static void log_host_library(const char *phase) {
 @property(atomic) BOOL signalSent;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
+#if TARGET_OS_SIMULATOR
+@property(nonatomic) pid_t kernelPID;
+@property(nonatomic) struct timeval kernelStart;
+@property(nonatomic) BOOL kernelStopped, continuedPending;
+@property(nonatomic) int stoppedPending;
+#endif
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
 @property(nonatomic, copy) NSString *probeDirectory;
 @end
@@ -71,6 +82,37 @@ static void log_host_library(const char *phase) {
     log_host_library("after_scope_release");
 }
 @end
+
+#if TARGET_OS_SIMULATOR
+static int executor_info(pid_t pid, struct kinfo_proc *info) {
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    size_t size = sizeof(*info);
+    if (pid <= 0) return ESRCH;
+    if (sysctl(query, 4, info, &size, NULL, 0)) return errno;
+    return size == sizeof(*info) && info->kp_proc.p_pid == pid ? 0 : ESRCH;
+}
+
+// Called under the pane lock. A signal request is not a wait event; observe
+// the kernel transition and its stop reason before exposing either receipt.
+static int observe_job_state(RemotePane *pane) {
+    struct kinfo_proc info = {0};
+    if (pane.executorExit || pane.cancelled || pane.interrupted) return ESRCH;
+    int error = executor_info(pane.kernelPID, &info);
+    if (error) return error;
+    struct timeval expected = pane.kernelStart;
+    if (info.kp_proc.p_starttime.tv_sec != expected.tv_sec ||
+        info.kp_proc.p_starttime.tv_usec != expected.tv_usec || info.kp_proc.p_stat == SZOMB) return ESRCH;
+    BOOL stopped = info.kp_proc.p_stat == SSTOP;
+    if (stopped && !pane.kernelStopped) {
+        int reason = info.kp_proc.p_xstat;
+        if (reason > 0 && reason < NSIG) pane.stoppedPending = W_STOPCODE(reason);
+    } else if (!stopped && pane.kernelStopped) {
+        pane.continuedPending = YES;
+    }
+    pane.kernelStopped = stopped;
+    return 0;
+}
+#endif
 
 @class SpawnBroker;
 static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, NSFileHandle *, NSFileHandle *, int (^)(void), void (^)(SpawnBroker *));
@@ -248,6 +290,34 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         if (target) @synchronized (domain) { subject = [domain.processes objectForKey:@(target)]; }
         return subject ? [self processResource:operation subject:subject value:value] : -ESRCH;
     }
+    if (operation == HERDR_PROCESS_WAIT_JOB_EVENT) {
+        if (target <= 0 || !value || (value & ~12)) return -EINVAL;
+#if TARGET_OS_SIMULATOR
+        RemotePane *pane;
+        @synchronized (domain) {
+            BrokerChild *child = [domain.processes objectForKey:@(target)];
+            if (!child.processAdmitted || child.parentPID != caller.pid) return -ECHILD;
+            pane = child.executor;
+        }
+        if (!pane) return 0;
+        @synchronized (pane) {
+            int error = observe_job_state(pane);
+            if (error && error != ESRCH) return -error;
+            if ((value & 4) && pane.stoppedPending) {
+                int status = pane.stoppedPending;
+                pane.stoppedPending = 0;
+                return status;
+            }
+            if ((value & 8) && pane.continuedPending) {
+                pane.continuedPending = NO;
+                return W_STOPCODE(SIGCONT);
+            }
+        }
+        return 0;
+#else
+        return -ENOTSUP;
+#endif
+    }
     NSMutableArray<RemotePane *> *targets = [NSMutableArray new];
     BOOL selfSignal = NO;
     @synchronized (domain) {
@@ -294,7 +364,20 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     int failure = selfSignal ? (value ? ENOTSUP : 0) : ESRCH;
     for (RemotePane *pane in targets) {
         __block int error = ESRCH;
-        [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
+        if (value == SIGSTOP || value == SIGCONT
+#if TARGET_OS_SIMULATOR
+            || value == SIGKILL
+#endif
+        ) {
+#if TARGET_OS_SIMULATOR
+            @synchronized (pane) {
+                error = observe_job_state(pane);
+                if (!error && kill(pane.kernelPID, value)) error = errno;
+            }
+#else
+            error = ENOTSUP; // XPC cannot resume a stopped extension.
+#endif
+        } else [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
         if (!error) {
             if (value) pane.signalSent = YES;
             failure = 0;
@@ -888,6 +971,13 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         }
         if (!error && lease) {
             lease.leasePID = workerPid;
+#if TARGET_OS_SIMULATOR
+            struct kinfo_proc info = {0};
+            if (!executor_info(workerPid, &info)) {
+                pane.kernelStart = info.kp_proc.p_starttime;
+                pane.kernelPID = workerPid;
+            }
+#endif
             pane.retireBroker = ^{ [lease closeAttachments]; };
             NSXPCListenerEndpoint *endpoint = [lease openAttachments];
             error = EPIPE;
@@ -978,6 +1068,9 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
     if (completion < 0 && !(waitStatus && pane.signalSent)) return completion;
     if (pane.cancelled && !waitStatus) { *status_out = 137; return 1; }
     if (pane.interrupted) return waitStatus && pane.signalSent ? 0 : -EPIPE;
+    // A tracked executor may be stopped and cannot answer synchronous XPC.
+    // Its completion datagram and exit watch remain readable in the host.
+    if (waitStatus && pane.completionReader) return 0;
     // The worker closes its socket streams before publishing completion. A
     // hangup is observable even with unread output; keep polling local until
     // then instead of waking the worker with an XPC request on every poll.
@@ -1039,9 +1132,17 @@ int herdr_pane_interrupt(void *job) {
     [pane.proxy interrupt:^(int error) { result = error; }];
     return result;
 }
+static void terminate_stopped_executor(RemotePane *pane) {
+#if TARGET_OS_SIMULATOR
+    @synchronized (pane) {
+        if (!observe_job_state(pane) && pane.kernelStopped) kill(pane.kernelPID, SIGKILL);
+    }
+#endif
+}
 int herdr_pane_cancel(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane) return EINVAL;
+    terminate_stopped_executor(pane);
     pane.cancelled = YES;
     pane.interrupted = YES;
     [pane.proxy terminate:^{}];
@@ -1052,6 +1153,7 @@ void herdr_pane_release(void *job) {
     if (!job) return;
     RemotePane *pane = (__bridge_transfer RemotePane *)job;
     if (pane.retireBroker) pane.retireBroker();
+    terminate_stopped_executor(pane);
     [pane.proxy releasePane];
     [pane.proxy terminate:^{}];
     herdr_extension_disconnect(pane.connection);

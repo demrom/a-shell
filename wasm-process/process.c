@@ -279,18 +279,30 @@ int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *actions, int f
 }
 
 pid_t waitpid(pid_t child, int *status, int options) {
-    if (options & ~WNOHANG) {
+    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED)) {
         errno = EINVAL;
         return -1;
     }
     int32_t encoded;
-    int32_t result = ashell_process_wait(child, options & WNOHANG ? ASHELL_WAIT_NOHANG : 0, &encoded);
+    uint32_t flags = (options & WNOHANG ? ASHELL_WAIT_NOHANG : 0) |
+                     (options & WUNTRACED ? ASHELL_WAIT_STOPPED : 0) |
+                     (options & WCONTINUED ? ASHELL_WAIT_CONTINUED : 0);
+    int32_t result = ashell_process_wait(child, flags, &encoded);
     if (ashell_signal_watch_child) ashell_signal_watch_child(child, result, ashell_process_wait);
     if (result < 0) {
         errno = -result;
         return -1;
     }
-    if (result > 0 && status) *status = encoded;
+    if (result > 0 && status) {
+        // The wait import returns the Darwin broker's packed status.
+        if ((options & (WUNTRACED | WCONTINUED)) && WIFSTOPPED(encoded)) {
+            int signal = WSTOPSIG(encoded);
+            if (signal == 19) encoded = 0xffff; // Darwin SIGCONT.
+            else if (signal == 17) encoded = (19 << 8) | 0x7f; // WASI SIGSTOP.
+            else if (signal == 18) encoded = (20 << 8) | 0x7f; // WASI SIGTSTP.
+        }
+        *status = encoded;
+    }
     return result;
 }
 
