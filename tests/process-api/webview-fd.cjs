@@ -6,11 +6,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'identity', 'wait3'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|identity|wait3 [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
 const requests = [];
+// Use distinct values, including high bits, to catch signed or reordered IDs.
+const identities = [501, 0xf0000001, 20, 0x80000002];
 let worker, terminal;
 let bytes = Buffer.alloc(0);
 const open = new Set();
@@ -77,6 +79,12 @@ const page = vm.createContext({
         calls.push(request.op);
         requests.push(request);
         switch (request.op) {
+        case 'identity': {
+            assert.equal(mode, 'identity');
+            const bytes = Buffer.alloc(16);
+            identities.forEach((value, i) => bytes.writeUInt32LE(value, 4 * i));
+            return `0 0 ${bytes.toString('base64')}`;
+        }
         case 'preopens':
             assert.ok(capabilityTest);
             assert.equal(open.size, 0);
@@ -147,6 +155,12 @@ const page = vm.createContext({
             bytes = Buffer.from(request.data, 'base64');
             return `0 ${bytes.length}`;
         case 'spawn':
+            if (mode === 'wait3') {
+                assert.equal(request.path, 'sh');
+                assert.deepEqual(request.argv, ['sh', '-c', 'exit 7']);
+                assert.deepEqual(request.streams, [0, 1, 2]);
+                return '0 23';
+            }
             if (mode === 'fork-exec-rejected') {
                 assert.equal(request.path, '');
                 assert.deepEqual(request.argv, ['']);
@@ -176,6 +190,12 @@ const page = vm.createContext({
             bytes = Buffer.from('B');
             return '0 128';
         case 'wait':
+            if (mode === 'wait3') {
+                assert.equal(request.child, -1);
+                const ordinal = calls.filter(op => op === 'wait').length;
+                // The host always polls; blocking wait3 repeats a zero poll.
+                return ['0 0', '0 0', '23 1792', '-12 0'][ordinal - 1];
+            }
             if (mode === 'registered') {
                 assert.equal(request.child, 128);
                 return requests.filter(request => request.op === 'wait').length === 1 ? '128 32512' : '-12 0';
@@ -226,10 +246,11 @@ if (mode === 'registered') {
 }
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
-page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['pipe'], '/tmp', 0,
+const args = mode === 'identity' ? ['identity', ...identities.map(String)] : ['pipe'];
+page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), args, '/tmp', 0,
     { PATH: '/bin' }, { ownedPreopens: capabilityTest && mode !== 'registered' });
 const guest = vm.createContext({
-    ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, btoa,
+    ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, atob, btoa,
     importScripts() {},
     Tarp: { require() {} },
     require: requireBundle,
@@ -246,6 +267,8 @@ try {
 }
 assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
 const expected = {
+    identity: ['process-identity-ok\n', Array(4).fill('identity')],
+    wait3: ['process-wait3-ok\n', ['spawn', ...Array(4).fill('wait')]],
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
     popen: ['process-popen-ok\n', ['pipe', 'spawn', 'close', 'read', 'read', 'close', 'wait']],
     table: ['process-fd-table-ok\n', ['pipe', 'dup', 'close', 'close', 'close']],

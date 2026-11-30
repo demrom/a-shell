@@ -95,6 +95,11 @@ enum {
 ASHELL_PROCESS_IMPORT("process_control")
 int32_t ashell_process_control(int32_t operation, int32_t target, int32_t value);
 
+/* Current host uid, euid, gid and egid in that order. Preserve all 32 bits;
+ * a negative result is an errno, never an encoded identity. */
+ASHELL_PROCESS_IMPORT("process_identity")
+int32_t ashell_process_identity(uint32_t ids[4]);
+
 /* Allocate read/write descriptors in the same table as the Preview 1 imports.
  * On error, leave that table and the output pair unchanged. */
 ASHELL_PROCESS_IMPORT("process_pipe")

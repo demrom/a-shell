@@ -82,6 +82,10 @@ For readiness error isolation, build `signal-pending.c` with `-D_WASI_EMULATED_S
 
 `accounts.c` supplies an empty POSIX account database: WASI Preview 1 exposes no account names, so user/group lookup by name or numeric ID returns NULL without changing errno. Build `tests/process-api/accounts.c` with `wasm-process/accounts.c` and the overlay include path; the result has no a-Shell host imports and must print `process-accounts-empty-ok`, status 0 and empty stderr.
 
+Build `tests/process-api/process-identity.c` with `wasm-process/identity.c`, `-D_DEFAULT_SOURCE` and `-Iwasm-process/include`. This opts into `ashell_v1.process_identity`, which returns the host real and effective user and group IDs as four little-endian `uint32_t` values. It does not supply account names. Run `node tests/process-api/webview-fd.cjs Resources process-identity.wasm identity` for the WebView worker with a controlled host reply. For a live run supply four decimal arguments in order `uid euid gid egid`, obtained independently from native `id -ru`, `id -u`, `id -rg`, `id -g` in the same execution context. Expect `process-identity-ok`, status 0 and empty stderr.
+
+Build `tests/process-api/wait3.c` with `wasm-process/process.c`, `-Iwasm-process/include`, `-D_DEFAULT_SOURCE`, `-D_WASI_EMULATED_SIGNAL`, `-D_WASI_EMULATED_GETPID`, and `-D_WASI_EMULATED_PROCESS_CLOCKS`. Run `node tests/process-api/webview-fd.cjs Resources wait3.wasm wait3`. The controlled broker returns a `WNOHANG` miss, a blocking poll followed by a child exit, and `ECHILD` after reap. `wait3` supports the same options as `waitpid`; a non-null `rusage` returns `ENOTSUP` without polling or reaping. The test does not assume a live child's scheduling order.
+
 ## Legacy restricted `fork` and `vfork` control
 
 These are unindexed, legacy prelude checks, not the worker-backed fork acceptance below. Use stock SDK 34 and Binaryen 133. Build single-threaded wasm32 C modules with the fork overlay and export the compiler stack pointer before transforming all paths that can reach `process_fork`:

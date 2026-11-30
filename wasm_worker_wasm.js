@@ -644,6 +644,22 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		},
 		// Indexed children use the restored executor's descriptor-relative exec.
 		process_exec_at() { return -errno.notSupported; },
+		process_identity(output) {
+			if (prelude) return -errno.notSupported;
+			try {
+				const offset = output >>> 0;
+				if (!offset) return -errno.fault;
+				const view = viewAt(offset, 16);
+				const [status, , encoded] = request({ op: 'identity' });
+				if (status !== 0) return status;
+				const binary = atob(encoded);
+				if (binary.length !== 16) return -errno.io;
+				for (let i = 0; i < binary.length; i++) view.setUint8(offset + i, binary.charCodeAt(i));
+				return 0;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
 		process_control(operation, target, value) {
 			if (prelude) return -errno.notSupported;
 			try {
