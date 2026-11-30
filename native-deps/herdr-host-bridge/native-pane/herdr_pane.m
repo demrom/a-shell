@@ -272,11 +272,18 @@ static int prepare_worker_exec(const char *image, char *const argv[], char *cons
             herdr_process_descriptor *entry = &next.descriptors[i];
             if (entry->slot >= 3 || (entry->flags & FD_CLOEXEC)) continue;
             int required = entry->slot == 0 ? HERDR_PROCESS_READ : HERDR_PROCESS_WRITE;
-            if (!(entry->flags & required)) { error = EBADF; break; }
+            if (!(entry->flags & required)) {
+                // POSIX allows a write-only open description in slot 0.
+                // Do not grant read access if only guest rights restricted it.
+                if (entry->slot != 0 || !(entry->flags & HERDR_PROCESS_WRITE)) { error = EBADF; break; }
+                int mode = fcntl(entry->fd, F_GETFL);
+                if (mode < 0) { error = errno; break; }
+                if ((mode & O_ACCMODE) != O_WRONLY) { error = EBADF; break; }
+            }
             streams[entry->slot] = entry->fd;
         }
         // The current native command runtime requires three FILE streams.
-        for (size_t i = 0; i < 3; i++) if (streams[i] < 0) error = ENOTSUP;
+        if (!error) for (size_t i = 0; i < 3; i++) if (streams[i] < 0) error = ENOTSUP;
         if (!error && (next.cwd = fcntl(cwd, F_DUPFD_CLOEXEC, 0)) < 0) error = errno;
         if (!error) error = prepare_native(&next.pid, &next.ticket, image, argv, envp, streams, next.cwd);
     } else if (!error) error = prepare(&next.pid, &next.ticket, image, argv, envp);
