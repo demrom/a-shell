@@ -41,6 +41,8 @@ git submodule update --init SwiftTerm
 
 In an existing checkout, run `git submodule sync` before updating initialized submodules. Avoid `--recursive`: the pinned CPython tree contains nested SSH URLs and an unavailable rasterio commit.
 
+For the fork's phone-lane Mini and its hosted equivalent, use the [locked Simulator build](docs/phone-lane-build.md) instead of `downloadFrameworks.sh`.
+
 `downloadFrameworks.sh` installs the binary targets from `xcfs/Package.swift` under `xcfs/.build/artifacts/xcfs`, with Swift Package Manager checksum verification. Its `pythonInstall.tar.gz` contains Python 3.9 files, while the Python targets require Python 3.13.
 
 Additional prerequisites:
@@ -71,7 +73,7 @@ Because Python 3.x uses functions that are only available on the iOS 14 SDK, I'v
 
 The [App build workflow](.github/workflows/app-build.yml) builds `a-Shell-noPython` on every pull request and can also be run manually with `workflow_dispatch`. It builds unsigned Debug apps for generic iOS devices (arm64) and Simulator (x86_64) with Xcode 26.3 on `macos-15`. These are build checks; they do not run the app or its commands.
 
-CI initializes only the SwiftTerm submodule and runs `./downloadFrameworks.sh --jobs 4`; the script passes extra arguments to `swift package`. It uses `swift package resolve` to download the binary targets and verify their checksums against `xcfs/Package.swift`. A failed download or checksum mismatch stops the script, and a failed `xcodebuild` fails the job. Swift package downloads are cached. The workflow token has read-only access to repository contents.
+This fork's App build workflow calls the [phone-lane Mini command](docs/phone-lane-build.md) with the same input lock as a local build. The workflow token has read-only access to repository contents.
 
 CI preserves the project's iOS 14.0 deployment target with Xcode 26.3. The Python variants remain outside CI because their required Python 3.13 frameworks are not publicly available.
 

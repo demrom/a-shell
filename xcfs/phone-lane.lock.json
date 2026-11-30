@@ -1,0 +1,29 @@
+{
+  "a-shell": {
+    "repository": "https://github.com/demrom/a-shell.git",
+    "revision": "e90d0e6b9fd53290e362bb3423307d6e7f65d911"
+  },
+  "ios_system": {
+    "repository": "https://github.com/demrom/ios_system.git",
+    "revision": "a4f849d880b9afa7aa58c3918089fed84577f291"
+  },
+  "WasmKit": {
+    "repository": "https://github.com/demrom/WasmKit.git",
+    "revision": "679b2802033584ad296ce64b447830f5d1a05a50"
+  },
+  "WasmKitCommand": {
+    "repository": "https://github.com/demrom/WasmKitCommand.git",
+    "revision": "3cb973d7338af1154b27d3aa29bfb21015ab4013"
+  },
+  "a-Shell-commands": {
+    "repository": "https://github.com/demrom/a-Shell-commands.git",
+    "revision": "75c3b9797195143593fc229a2e9b77145f199454"
+  },
+  "SwiftTerm": {
+    "repository": "https://github.com/demrom/SwiftTerm.git",
+    "revision": "68066c635a52310a562be90d914360ef859577ad"
+  },
+  "recipe": {
+    "revision": "dbfb49e7602efec70d872458acefc503b6fc7e3e"
+  }
+}

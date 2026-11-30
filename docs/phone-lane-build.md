@@ -1,0 +1,30 @@
+# Build the phone-lane Mini for Simulator
+
+Use a full-history checkout of this fork's phone-lane branch. On a Mac with Xcode, the iOS Simulator SDK, `uv`, `jq`, and `flock` installed (Homebrew paths below), run from the checkout:
+
+```sh
+env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  /bin/bash ci/build-phone-mini.sh "$HOME/o/build/phone-mini-local"
+```
+
+Choose a new absolute output directory without spaces. The command waits up to 15 minutes for the shared a-Shell cache lock on the Mac and refuses to start below 30 GiB free. Allow extra space above that floor for the worktree, dependencies, and Xcode products. Set Xcode with `xcode-select` before running, or pass `DEVELOPER_DIR` explicitly after `env -i`. The build does not read `~/o/build/phone-inputs` or use an Apple signing identity. A successful run leaves `a-Shell-mini-simulator.zip` and `summary.md` in the output directory. Rerun with a new output directory; the original checkout is not patched. The output's `inputs/app` is a disposable Git worktree, so remove its registration with `git worktree remove` as part of cleaning up the owned output.
+
+[App build](../.github/workflows/app-build.yml) calls the same entry point for the checked-out branch. [`xcfs/phone-lane.lock.json`](../xcfs/phone-lane.lock.json) pins the five forks, SwiftTerm, and the staging recipe. The a-Shell revision is the required ancestor; the summary records the exact descendant built. The lock is not a request to switch to an older app revision and silently ignore changes on the branch. GNU packages from `a-Shell-commands` are installed separately and the pin is recorded, not linked. The wrapper's WasmKit gitlink and the app's SwiftTerm gitlink must agree with the lock.
+
+The pinned recipe was green on the hosted Intel macOS/Xcode 26.6 runner for the locked app base: [App build 46235103848](https://github.com/demrom/a-shell/actions/runs/46235103848). That run did not execute `ci/build-phone-mini.sh` or build any later descendant. The two recipe patches scope Simulator support to the actual Mini workers and remove stale Kitura pins without changing the six live SwiftPM pins. Applying them outside the original base is fail-closed; update the recipe pin when the branch changes those parts of the project.
+
+## Inputs formerly supplied outside Xcode
+
+| `phone/build.py` input | Shared Mini build or reason for exclusion |
+| --- | --- |
+| `ios_system` device binary and headers (`5e23b1d`, exported `ios_useNativeTTY` and `_ashell_interrupt_foreground`); `prepare_link_runtime` replaced the stock device XCFramework slice | Build the locked `demrom/ios_system` process-runtime revision and stage its headers and arm64 Simulator XCFramework in the exact path the app and wrapper use. `a4f849d` contains both exports and the worker-root test; it is the already-published process-runtime port, not the same Git commit or binary as `5e23b1d`. Baseline `v3.0.5` command frameworks stay pinned to avoid the preview `ios_getopt` ABI mismatch. |
+| `build_remote_pane` compiled `RemotePane.m` against the runtime and injected `RemotePane.o` through `HERDR_NATIVE_LINK_FLAGS` | The pinned recipe does the same for the Simulator SDK, from the app checkout's `native-deps/herdr-parallel-port` and `native-deps/herdr-host-bridge/native-pane` sources. It links the object into the Mini target, not a stub. |
+| `artifact_source/SwiftTerm` local `adf6fd5d` snapshot | Replaced by the published fork snapshot, recorded in the app's SwiftTerm Git submodule and the lock. Xcode still loads its local Swift package from `SwiftTerm/`. |
+| `artifact_source/xcfs`, `cpython`, `Resources_mini/Frameworks`, `Resources/Frameworks`; Python framework/headers/stdlib overlays | The recipe stages verified archives and Mini Python 3.13 resources from its `xcfs/frameworks.json`, patches no user checkout, and does not depend on a sibling cpython checkout or an absolute `artifact_source`. Full-app Python resources and framework overlays are out of scope for this Mini job. |
+| WasmKitCommand payload and WasmKit engine | Build the wrapper with the locked engine submodule against the same staged `ios_system`; embed the resulting Simulator framework instead of the stock wrapper. |
+| `phone-frameworks.json` and `framework_payloads`: text/files (including local base64), dash, GitRemoteHTTP/GitStock slices, SSH bundle, make, mandoc, unrar, Codex, heliocron, zoxide, navi; resource, command-dictionary, Git-default and Vim overlays | The recipe uses its checksum-pinned, Simulator-compatible framework/resource catalog and the app's committed resources. The local overlays are iPhoneOS binaries or depend on files in the signed phone seed; they are not redistributed or counted as reproduced. Local `files` base64, private Git/SSH variants and the exact device-only command set are not qualified by this job. |
+| `libherdr_ios.a`, native source digest and `HERDR_EMBEDDED` | The prebuilt local archive is iPhoneOS arm64, not Simulator arm64. The app still builds the broker and its three worker extensions, but not the embedded Herdr client. |
+| Phone patch series, cached worktree, shared SwiftPM/compilation caches and build flags | The app checkout supplies the composition already committed to the process-runtime lane. The job reuses the recipe's scoped arm64 settings and locked SwiftPM versions; caches are not source inputs. |
+| Signed phone seed, embedded provisioning profiles, certificate, keychain/app-group entitlements, worker identities, app/worker packaging, phone lease and verification | These are private iPhoneOS installation inputs, not build dependencies that hosted CI can carry. The recipe builds fresh Mini/worker bundles and verifies their ad hoc Simulator signatures. It does not install anything or assert that the result is a signed iPhone app. |
+
+To roll back the shared path, revert the introducing commit. To refresh the inputs, update the lock and matching Git submodule metadata together, then rerun the clean local command and hosted App build before citing a new verified result.
