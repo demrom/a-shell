@@ -157,6 +157,9 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
 @property(nonatomic, weak) NSXPCConnection *leaseConnection;
 @property(atomic) pid_t leasePID;
 @property(nonatomic, strong) NSUUID *leaseRequest;
+@property(nonatomic, copy) NSArray<NSFileHandle *> *readDirectories;
+@property(nonatomic, strong) NSFileHandle *namedInputDirectory;
+@property(nonatomic, copy) NSDictionary<NSString *, NSString *> *namedInputs;
 @property(nonatomic, copy) int (^claimLease)(void);
 @property(nonatomic, strong) NSXPCListener *listener;
 @property(nonatomic, strong) NSMutableSet<NSXPCConnection *> *attachments;
@@ -308,14 +311,74 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     }
     return -failure;
 }
-- (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply {
+- (BOOL)ownsCurrentLeaseConnection {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
-    BOOL authorized;
     @synchronized (self) {
-        authorized = connection && connection.processIdentifier == self.leasePID &&
+        return !self.retired && connection && connection.processIdentifier == self.leasePID &&
             (connection == self.leaseConnection || [self.attachments containsObject:connection]);
     }
-    reply(authorized ? [self processControl:operation target:target value:value] : -ESRCH);
+}
+- (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply {
+    reply([self ownsCurrentLeaseConnection] ? [self processControl:operation target:target value:value] : -ESRCH);
+}
+- (void)openReadOnlyFileV1:(NSFileHandle *)directory path:(NSString *)path follow:(BOOL)follow reply:(void (^)(int, NSFileHandle *))reply {
+    if (![self ownsCurrentLeaseConnection]) { reply(ESRCH, nil); return; }
+    if (!path.length || path.isAbsolutePath || [path.pathComponents containsObject:@".."]) { reply(EINVAL, nil); return; }
+    int error = herdr_check_process_vector(@[path], NO);
+    const char *name = path.fileSystemRepresentation;
+    if (error || !name || strlen(name) >= PATH_MAX) { reply(error ?: ENAMETOOLONG, nil); return; }
+    struct stat requested;
+    error = herdr_directory_identity(directory, &requested);
+    if (error) { reply(error, nil); return; }
+    struct stat filesystemRoot;
+    if (stat("/", &filesystemRoot)) { reply(EPERM, nil); return; }
+    NSFileHandle *base = nil;
+    NSString *operand = path;
+    if (requested.st_dev == filesystemRoot.st_dev && requested.st_ino == filesystemRoot.st_ino) {
+        // The default '/' preopen is sandboxed in the worker. Only exact
+        // invocation operands, never that entire tree, can use this fallback.
+        operand = self.namedInputs[path];
+        base = operand ? self.namedInputDirectory : nil;
+    } else {
+        for (NSFileHandle *root in self.readDirectories) {
+            struct stat granted;
+            if (!herdr_directory_identity(root, &granted) && requested.st_dev == granted.st_dev && requested.st_ino == granted.st_ino) {
+                base = root;
+                break;
+            }
+        }
+    }
+    if (!base) { reply(EPERM, nil); return; }
+    int fd = openat(base.fileDescriptor, operand.fileSystemRepresentation,
+                    O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_RESOLVE_BENEATH | (follow ? 0 : O_NOFOLLOW_ANY));
+    if (fd < 0) { reply(errno == ENOTCAPABLE ? EPERM : errno, nil); return; }
+    error = herdr_check_process_executable(fd);
+    if (error) { close(fd); reply(error, nil); return; }
+    reply(0, [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES]);
+}
+- (void)configureNamedInputs:(NSArray<NSString *> *)argv {
+    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    if (!documents) return;
+    int fd = open(documents.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    NSFileHandle *directory = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    char actualPath[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, actualPath) == -1) return;
+    NSString *root = [[NSFileManager.defaultManager stringWithFileSystemRepresentation:actualPath length:strlen(actualPath)] stringByAppendingString:@"/"];
+    NSString *alias = [documents.path stringByAppendingString:@"/"];
+    NSMutableDictionary<NSString *, NSString *> *inputs = [NSMutableDictionary new];
+    for (NSString *argument in argv) {
+        if (!argument.isAbsolutePath || [argument.pathComponents containsObject:@".."]) continue;
+        NSString *prefix = [argument hasPrefix:root] ? root : ([argument hasPrefix:alias] ? alias : nil);
+        if (!prefix || argument.length == prefix.length) continue;
+        NSString *relative = [argument substringFromIndex:prefix.length];
+        if (!relative.length || relative.isAbsolutePath || relative.length >= PATH_MAX) continue;
+        inputs[[argument substringFromIndex:1]] = relative;
+    }
+    if (inputs.count) {
+        self.namedInputDirectory = directory;
+        self.namedInputs = inputs;
+    }
 }
 - (NSXPCListenerEndpoint *)openAttachments {
     NSXPCListener *listener = NSXPCListener.anonymousListener;
@@ -561,6 +624,19 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         }, ^(SpawnBroker *lease) {
             lease.processDomain = domain;
             lease.process = child;
+            if (directory) {
+                NSMutableArray<NSFileHandle *> *roots = [NSMutableArray arrayWithObject:directory];
+                if (slots.length > handles.count * sizeof(herdr_process_slot)) {
+                    // The complete metadata validator already rejected any
+                    // directory handle without a matching directory record.
+                    for (NSFileHandle *handle in handles) {
+                        struct stat identity;
+                        if (!herdr_directory_identity(handle, &identity)) [roots addObject:handle];
+                    }
+                }
+                lease.readDirectories = roots;
+                [lease configureNamedInputs:argv];
+            }
         });
         free(values);
     }

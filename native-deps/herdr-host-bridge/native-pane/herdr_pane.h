@@ -150,6 +150,8 @@ typedef struct {
 } herdr_wasi_spawn_setup;
 #define HERDR_PRIORITY_BIAS 20
 int herdr_worker_process_control(int operation, pid_t target, int value);
+// Success returns a caller-owned, read-only CLOEXEC file descriptor in opened.
+int herdr_worker_open_readonly_file(int directory, const char *path, bool follow, int *opened);
 int herdr_host_process_control(void *scope, int operation, pid_t target, int value);
 // Duplicate the typed root's admitted cwd, not the executor's ambient cwd.
 // The caller owns the CLOEXEC result; ESRCH means no active typed root.

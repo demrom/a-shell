@@ -160,8 +160,7 @@ case $mode in
                     printf 'wasm-child:\n\t%s\nnative-child:\n\t%s\n' './control.wasm' 'echo process-make-native-ok' > Makefile
                     touch -t 200001010000 Makefile
                     printf '%s\n' process-control-ok process-make-native-ok > expected-native
-                    # Resolve the fixture through the worker's delegated cwd.
-                    run make-recipes "$engines" "$PWD/run-on-worker.wasm" "$payload" -sk -f Makefile wasm-child native-child
+                    run make-recipes "$engines" "$PWD/run-on-worker.wasm" "$payload" -sk -f "$PWD/Makefile" wasm-child native-child
                     if ! grep -qx 0 make-recipes.status || ! diff expected-native make-recipes.out || [ -s make-recipes.err ]; then
                         failed=1
                     fi
