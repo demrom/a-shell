@@ -45,6 +45,14 @@ Before installing, run `codesign --verify --deep --strict APP`. Check the arm64 
 
 A successful `pkg` exit can still leave an older command when the install destination exists. Verify the installed SHA-256 against the catalog receipt before executing a consumer. If the disposable install step stalls, use an already verified exact-digest payload and record how it was staged. A fresh package build can produce different bytes: requalify the payload that will ship instead of reusing a receipt from an incremental build.
 
+## Physical matrix receipts
+
+Copy the complete pinned fixture directory to a fresh Documents path. Verify the full input manifest on the host and again in the app before running any row. Do not reuse a diagnostic directory as the source for a full replay.
+
+Load the row list before launching child commands. On iPhone, a driver reading its row list through a loop-level stdin redirection stopped after the first row, even when that row's command had its own stdin redirection. Keep the row plan separate from child stdin and verify the exact per-engine row counts, including repetitions.
+
+Retain each engine's bridge command exit code, matrix table, and individual command statuses, stdout, stderr and monotonic start/end timestamps. Report the bridge exit and row verdicts separately: a successful archive or driver process does not turn a failed or missing row into a pass.
+
 ## WebView descriptor boundary
 
 `node tests/process-api/webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags]` runs the actual worker, page scripts and bundled Wasmer. Only the outer WebKit prompt is stubbed. Use `Resources_mini` and `Resources` to check both vendored bundles. The `pipe` row takes the compact descriptor ABI WAT smoke; `popen` takes the compiled `popen.c` overlay guest. Build `webview-fd-table.c` with the same overlay for `table`: it checks that a path-only preopen uses a path stat rather than a fake host FD, then opens an ordinary file after a pipe was duplicated over stdin and checks that neither stdout nor stderr is replaced. `errors` takes `webview-fd-errors.c` and requires a malformed pipe reply to publish no guest FDs and a close error to release the guest FD slot. The Node rows do not prove Swift host I/O or ExtensionKit admission.
