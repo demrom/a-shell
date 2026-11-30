@@ -193,13 +193,24 @@ case $mode in
                     run nice-adjusted "$engines" "$launcher" "$payload" -n 1 "$payload"
                     run nice-after "$engines" "$launcher" "$payload"
                     for check in nice-before nice-adjusted nice-after; do
-                        if ! grep -qx 0 "$check.status" || [ -s "$check.err" ]; then failed=1; fi
+                        if ! grep -qx 0 "$check.status"; then failed=1; fi
                     done
-                    if ! diff nice-before.out nice-after.out ||
-                       ! awk 'FNR != 1 || $0 !~ /^-?[0-9]+$/ { bad=1 }
+                    if [ -s nice-before.err ] || [ -s nice-after.err ] || ! diff nice-before.out nice-after.out; then
+                        failed=1
+                    fi
+                    if [ "${PROCESS_TEST_NICE_EPERM:-0}" = 1 ]; then
+                        # Physical iOS denies even setting the current priority in the same process.
+                        if ! awk '$0 != "gnu-nice.wasm3: cannot set niceness: Operation not permitted" { bad=1 }
+                                  END { exit (bad || NR != 1) }' nice-adjusted.err; then failed=1; fi
+                        delta=0
+                    else
+                        if [ -s nice-adjusted.err ]; then failed=1; fi
+                        delta=1
+                    fi
+                    if ! awk -v delta="$delta" 'FNR != 1 || $0 !~ /^-?[0-9]+$/ { bad=1 }
                               FILENAME == ARGV[1] { initial=$0+0 }
                               FILENAME == ARGV[2] { adjusted=$0+0 }
-                              END { exit !(!bad && NR == 2 && adjusted == initial + 1) }' nice-before.out nice-adjusted.out; then
+                              END { exit !(!bad && NR == 2 && adjusted == initial + delta) }' nice-before.out nice-adjusted.out; then
                         failed=1
                     fi
                 else
