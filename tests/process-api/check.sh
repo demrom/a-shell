@@ -14,9 +14,10 @@ case $mode in
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
     root-create) fixtures='root-create:root-create:0' ;;
     root-exec-at) fixtures='root-exec-at:root-exec-at:37' ;;
+    busy-loop-signal) fixtures='busy-loop-signal:busy-loop-signal:0' ;;
     child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session) fixtures="$mode:child-setup:0" ;;
     timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|root-create|root-exec-at|fd-flags|native-fork-rejection|native-spawn-setup|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|root-create|root-exec-at|busy-loop-signal|fd-flags|native-fork-rejection|native-spawn-setup|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -270,6 +271,19 @@ for engine in $engines; do
                 cd "$row" ;;
             *) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" ;;
         esac
+        if [ "$mode" = busy-loop-signal ]; then
+            if ! grep -qx 0 "$engine-$name.status" || [ -s "$engine-$name.err" ] ||
+               ! awk '
+                 NR == 1 && /^signal 2 handler exit 81 in [0-9]+ ns$/ && $7 > 0 && $7 < 2000000000 { int = 1 }
+                 NR == 2 && /^signal 15 handler exit 82 in [0-9]+ ns$/ && $7 > 0 && $7 < 2000000000 { term = 1 }
+                 NR == 3 && /^process-busy-loop-signal-ok$/ { done = 1 }
+                 END { exit !(int && term && done && NR == 3) }
+               ' "$engine-$name.out"; then
+                printf '%s: %s failed\n' "$engine" "$name" >&2
+                failed=1
+            fi
+            continue
+        fi
         case $mode in
             bootstrap|overlay) reference='expected-worker' ;;
             root-create)
