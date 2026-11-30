@@ -5,8 +5,9 @@ const { createRequire } = require('node:module');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|root-create [SCRIPTS_DIR]]');
+const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..'), replacement] = process.argv.slice(2);
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create', 'root-exec-at'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [MODE [SCRIPTS_DIR [REPLACEMENT_WASM]]]');
+const execImage = mode === 'root-exec-at' ? fs.readFileSync(replacement) : null;
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
@@ -41,6 +42,11 @@ const page = vm.createContext({
                     open.delete(204);
                 }
                 return '';
+            }
+            if (execImage && op === 'fstat') {
+                assert.equal(value, '202');
+                assert.ok(open.has(202));
+                return stat(33261, execImage.length); // 0100755
             }
             if (capabilityTest && op === 'fstat') {
                 const handle = Number(value);
@@ -100,7 +106,7 @@ const page = vm.createContext({
         requests.push(request);
         switch (request.op) {
         case 'preopens':
-            assert.ok(capabilityTest);
+            assert.ok(capabilityTest || execImage);
             assert.equal(open.size, 0);
             open.add(200);
             open.add(201);
@@ -112,6 +118,15 @@ const page = vm.createContext({
             open.add(204);
             return '0 204';
         case 'open-at':
+            if (execImage) {
+                assert.ok(open.has(203));
+                assert.equal(request.fd, 203);
+                assert.equal(request.flags, 4); // Darwin O_NONBLOCK
+                if (request.path === 'absent') return '-44 0';
+                assert.equal(request.path, 'replacement');
+                open.add(202);
+                return '0 202';
+            }
             assert.ok(capabilityTest);
             assert.equal(request.fd, 200);
             assert.ok(open.has(request.fd));
@@ -136,7 +151,7 @@ const page = vm.createContext({
             open.add(101);
             return '0 100 101';
         case 'dup': {
-            if (mode === 'registered') {
+            if (mode === 'registered' || execImage) {
                 assert.equal(request.fd, 200);
                 assert.ok(open.has(200));
                 open.add(203);
@@ -214,6 +229,13 @@ const page = vm.createContext({
             return `0 ${fileOffset}`;
         }
         case 'read': {
+            if (execImage) {
+                assert.equal(request.fd, 202);
+                assert.ok(open.has(202));
+                const offset = Number(request.offset);
+                const chunk = execImage.subarray(offset, offset + request.length);
+                return `0 ${chunk.length} ${chunk.toString('base64')}`;
+            }
             if (capabilityTest && mode !== 'registered') {
                 assert.ok(request.fd >= 202 && open.has(request.fd));
                 const offset = request.offset === undefined ? fileOffset : BigInt(request.offset);
@@ -266,12 +288,18 @@ try {
 } finally {
     delete globalThis.prompt;
 }
-assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
+assert.deepEqual(terminal, { status: execImage ? 37 : 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
+if (execImage) {
+    // Generation teardown owns the two preopens and the private cwd.
+    assert.deepEqual([...open], [200, 201, 203]);
+    open.clear();
+}
 const expected = {
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
     popen: ['process-popen-ok\n', ['pipe', 'spawn', 'close', 'read', 'read', 'close', 'wait']],
     table: ['process-fd-table-ok\n', ['pipe', 'dup', 'close', 'close', 'close']],
     'root-create': ['', []],
+    'root-exec-at': ['ER\n', ['preopens', 'dup', 'open-at', 'open-at', 'read', 'close']],
     errors: ['process-fd-errors-ok\n', ['pipe', 'close', 'pipe', 'close', 'dup', 'close', 'close']],
     flags: ['process-fd-flags-ok\n', ['pipe', 'dup', 'close', 'dup', 'close', 'close', 'close']],
     'fork-exec-rejected': ['process-fork-exec-rejected\n', ['spawn']],
