@@ -274,10 +274,10 @@ for engine in $engines; do
         if [ "$mode" = busy-loop-signal ]; then
             if ! grep -qx 0 "$engine-$name.status" || [ -s "$engine-$name.err" ] ||
                ! awk '
-                 NR == 1 && /^signal 2 handler exit 81 in [0-9]+ ns$/ && $7 > 0 && $7 < 2000000000 { int = 1 }
-                 NR == 2 && /^signal 15 handler exit 82 in [0-9]+ ns$/ && $7 > 0 && $7 < 2000000000 { term = 1 }
-                 NR == 3 && /^process-busy-loop-signal-ok$/ { done = 1 }
-                 END { exit !(int && term && done && NR == 3) }
+                 NR == 1 && /^signal 2 handler exit 81 in [0-9]+ ns$/ && $7 > 0 && $7 < 2000000000 { saw_interrupt = 1 }
+                 NR == 2 && /^signal 15 handler exit 82 in [0-9]+ ns$/ && $7 > 0 && $7 < 2000000000 { saw_terminate = 1 }
+                 NR == 3 && /^process-busy-loop-signal-ok$/ { saw_success = 1 }
+                 END { exit !(saw_interrupt && saw_terminate && saw_success && NR == 3) }
                ' "$engine-$name.out"; then
                 printf '%s: %s failed\n' "$engine" "$name" >&2
                 failed=1

@@ -115,6 +115,14 @@ static BOOL nativeSignalSetup;
 static ios_worker_spawn_setup nativeSignals;
 static sigset_t pendingNativeSignals;
 static pthread_t nativeCommandThread;
+// Protected by nativeSignalLock; only an active WASI lease can subscribe.
+static unsigned wasiSignalInterest, wasiSignalPending;
+
+static unsigned wasi_signal_bit(int signal) {
+    if (signal == SIGINT) return 1;
+    if (signal == SIGTERM) return 2;
+    return 0;
+}
 
 static void signal_executor(int signal) {
     int (*send)(int) = dlsym(RTLD_DEFAULT, "ios_signal_executor");
@@ -164,6 +172,15 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
         BrokerAttachment *attachment;
         @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
         if (!attachment) return -ENOTSUP;
+        if (operation == HERDR_PROCESS_SIGNAL_POLL) {
+            if (target != 0 || value < 0 || value > 3) return -EINVAL;
+            pthread_mutex_lock(&nativeSignalLock);
+            unsigned pending = wasiSignalPending;
+            wasiSignalPending = 0;
+            wasiSignalInterest = (unsigned)value;
+            pthread_mutex_unlock(&nativeSignalLock);
+            return (int)pending;
+        }
         __block int result = -EPIPE;
         [[attachment proxy] processControlV1:operation target:target value:value reply:^(int status) { result = status; }];
         return result;
@@ -795,16 +812,24 @@ static int set_hangup_ignored(BOOL ignored) {
     pthread_mutex_lock(&nativeSignalLock);
     nativeSignalSetup = NO;
     sigemptyset(&pendingNativeSignals);
+    wasiSignalInterest = wasiSignalPending = 0;
     pthread_mutex_unlock(&nativeSignalLock);
     for (NSURL *directory in directories) [directory stopAccessingSecurityScopedResource];
 }
 - (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply {
     if (!_pane || ![_request isEqual:request]) { reply(ESRCH); return; }
     if (signal < 0 || signal >= NSIG) { reply(EINVAL); return; }
+    // A subscribed guest executes its own handler at a computation safepoint.
+    // The broker still uses the native path for unsubscribed or fatal signals.
+    unsigned bit = wasi_signal_bit(signal);
+    pthread_mutex_lock(&nativeSignalLock);
+    BOOL queued = (wasiSignalInterest & bit) != 0;
+    if (queued) wasiSignalPending |= bit;
+    pthread_mutex_unlock(&nativeSignalLock);
     // The broker selected this exact lease. The extension signals itself, so
     // no Darwin PID or group from the guest ever becomes a kill target.
     reply(0);
-    if (signal) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    if (signal && !queued) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         pthread_mutex_lock(&nativeSignalLock);
         BOOL handled = nativeSignalSetup && signal != SIGKILL && signal != SIGSTOP;
         if (handled) {
