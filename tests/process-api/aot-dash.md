@@ -1,5 +1,7 @@
 # Dash AOT feasibility probe
 
+All receipt paths are relative to the `task-sw1qf.13.54/` receipts root.
+
 Verdict for the current documented lane: **do not adopt**. Pristine Dash did not reach the fork-profile producer. A separate compile-through control shows that Dash's C `setjmp`/`longjmp` requirement also hits a fork toolchain boundary, independent of the missing libc declarations. This is not a rejection of signing or `wasm2c` itself.
 
 ## Source build
@@ -29,7 +31,7 @@ make -j4 V=1
 
 ## Profile gate independent of the Dash build
 
-Use `aot-sjlj.c` with the real process overlay's `fork`. It keeps a valid `setjmp` target active across `fork` and uses `longjmp` on success. The test boundary here is the compiler/profile/translator CLI and its emitted module; successful translation alone does not exercise runtime behavior. Set `PROFILE` to the locked `ashell-fork-profile` producer from a-Shell-commands `75c3b9797195143593fc229a2e9b77145f199454`, and `WASM2C` to WABT `1.0.42`. Run with Binaryen `133` and wasm-tools `1.263.0`.
+Use `aot-sjlj.c` with the real process overlay's `fork`. It keeps a valid `setjmp` target active across `fork`, uses `longjmp` on success and requires exit 37 for the child, 38 for the parent. The test boundary here is the compiler/profile/translator CLI and its emitted module; successful translation alone does not exercise runtime behavior. Set `PROFILE` to the locked `ashell-fork-profile` producer from a-Shell-commands `75c3b9797195143593fc229a2e9b77145f199454`, and `WASM2C` to WABT `1.0.42`. Run with Binaryen `133` and wasm-tools `1.263.0`.
 
 ```sh
 compile() {
@@ -71,9 +73,9 @@ wasm-opt "$OUT/legacy.wasm" --all-features --asyncify \
 wasm-tools validate "$OUT/translated.async.wasm"
 ```
 
-The stock producer still rejects that valid module at offset 119. In a **scratch copy** of the pinned producer, validating with `(WasmFeatures::WASM2 | WasmFeatures::EXCEPTIONS).difference(WasmFeatures::SIMD)` allowed the translated control to be indexed. The resulting module (`8572dc8e431a82fbc6c0815de3b33e0e098c36299faa6f35a9396ea2ea05ac25`) passed `wasm-tools validate`, WABT 1.0.42 translation, and arm64 macOS object linking. A hosted copy/restore diagnostic reached the child-side rewind hook exactly once without reentering on the unwind path; its exit oracle incorrectly required `proc_exit(0)` when the SDK can return normally from `_start`, so it did not establish a post-rewind `longjmp` or the parent branch.
+The stock producer still rejects the translated control. In a **scratch copy** of the pinned producer, validating with `(WasmFeatures::WASM2 | WasmFeatures::EXCEPTIONS).difference(WasmFeatures::SIMD)` allowed indexing. The current module (`31594c560d4ff1ea5e802a872987040492e2598cbddb995723f141b6dace5f82`) passed `wasm-tools validate`, `wasm2c -n sjlj`, and arm64 macOS linking. The hosted `host-sjlj.c` diagnostic copied linear memory and the three indexed mutable globals into a fresh instance and rewound each instance once. The fresh instance received fork result 0 and returned 37 via `longjmp`; the original received 17 and returned 38. Exact output is in `sjlj-host-status.log` under the receipts root. An earlier oracle expected `proc_exit(0)` and failed even though the SDK can return normally from `_start`; nonzero exit witnesses distinguish both branches.
 
-Before reopening this route for Dash or zsh, provide the missing shared POSIX APIs and prove `longjmp` after restore in a real worker with distinct nonzero exit statuses for the parent and child. Then run F1/F2 and the Dash `$!`/pipe witness before timing it. Neither the experimental validator change nor the pass reordering is backed by signed worker evidence.
+The hosted control handles only `proc_exit` and `process_fork`, with a supplied fork result. It proves SJLJ after a copied store, not broker admission, inherited descriptors, a real worker PID or a signed app. To reopen the Dash/zsh route, provide the missing shared POSIX APIs and prove the same continuation in the signed worker. Run F1/F2 and the Dash `$!`/pipe witness before timing it.
 
 ## Signed app results
 
