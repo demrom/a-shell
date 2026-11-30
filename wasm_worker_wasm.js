@@ -710,11 +710,11 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 			if (prelude) return -errno.notSupported;
 			try {
 				if (flags === 2) return request({ op: 'peek', child })[0];
-				if (flags & ~1) return -errno.invalid;
+				if (flags & ~13) return -errno.invalid;
 				const view = viewAt(status);
 				// Do not block the UI actor while the worker is running.
 				for (;;) {
-					const [result, encoded] = request({ op: 'wait', child });
+					const [result, encoded] = request({ op: 'wait', child, flags: flags & 12 });
 					if (result > 0) view.setInt32(status >>> 0, encoded, true);
 					if (result !== 0 || flags & 1) return result;
 					Atomics.wait(sharedArray, 0, Atomics.load(sharedArray, 0), 20);
