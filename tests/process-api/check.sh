@@ -12,9 +12,10 @@ case $mode in
     fork) fixtures='fork-copy:fork-copy:0 fork-server:fork-server:0 fork-exec-group:fork-exec-group:0' ;;
     fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection|native-spawn-setup|resources) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
+    root-create) fixtures='root-create:root-create:0' ;;
     child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session) fixtures="$mode:child-setup:0" ;;
     timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|fd-flags|native-fork-rejection|native-spawn-setup|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|root-create|fd-flags|native-fork-rejection|native-spawn-setup|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -30,6 +31,12 @@ run() {
     python3 -c 'import time; print(time.monotonic_ns())' >> "$label.ns"
     printf '%s\n' "$status" > "$label.status"
 }
+
+run_in_directory() (
+    cd "$1" || exit 125
+    shift
+    "$@"
+)
 
 check_timeout_sleep() {
     "$@" --version > timeout.version || return 1
@@ -257,10 +264,17 @@ for engine in $engines; do
         expected=${module#*:}
         case $mode in
             child-setup-*) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" "${mode##*-}" ;;
+            root-create)
+                mkdir "$engine-files"
+                run "$engine-$name" run_in_directory "$engine-files" "$engine" "$PWD/${module%:*}.wasm" ;;
             *) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" ;;
         esac
         case $mode in
             bootstrap|overlay) reference='expected-worker' ;;
+            root-create)
+                reference=/dev/null
+                printf 'process-root-create-ok\n' > expected-created
+                if ! cmp expected-created "$engine-files/root-created.txt"; then failed=1; fi ;;
             child-setup-*)
                 reference='expected-fixture'
                 printf 'process-child-setup-ok\n' > "$reference" ;;
