@@ -3,6 +3,7 @@
 #import "ios_system.h"
 #include <assert.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <signal.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,18 +20,26 @@ static NSString *indexedWorkerService;
 static atomic_uint workerDisconnects;
 static atomic_uint workerObservations;
 static void (^executorExit)(int);
+extern int herdr_host_process_control(void *scope, int operation, pid_t target, int value);
 static void (^unused_terminal)(NSData *, void (^)(NSInteger, NSData *, NSString *)) = ^(NSData *request, void (^reply)(NSInteger, NSData *, NSString *)) { abort(); };
 void herdr_extension_connect(void (^reply)(NSXPCConnection *, NSError *)) {
-    workerConnection = indexedWorkerService
-        ? [[NSXPCConnection alloc] initWithMachServiceName:indexedWorkerService options:0]
-        : [[NSXPCConnection alloc] initWithListenerEndpoint:workerEndpoint];
+#if TARGET_OS_OSX
+    if (indexedWorkerService) {
+        workerConnection = [[NSXPCConnection alloc] initWithMachServiceName:indexedWorkerService options:0];
+    } else
+#endif
+    {
+        workerConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:workerEndpoint];
+    }
     workerConnection.exportedInterface = herdr_spawn_broker_wire_interface();
     workerConnection.exportedObject = herdr_spawn_broker(unused_terminal);
     reply(workerConnection, nil);
 }
 int herdr_extension_observe(NSXPCConnection *connection, pid_t pid, void (^onExit)(int)) {
     atomic_fetch_add(&workerObservations, 1);
-    if (!connection || pid != connection.processIdentifier || (indexedWorkerService ? pid == getpid() : pid != getpid())) return ESRCH;
+    int physicalPID = 0;
+    if (pid_for_task(mach_task_self(), &physicalPID) != KERN_SUCCESS || !connection ||
+        pid != connection.processIdentifier || (indexedWorkerService ? pid == physicalPID : pid != physicalPID)) return ESRCH;
     executorExit = onExit;
     return 0;
 }
@@ -365,6 +374,7 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
 @property(atomic, strong) NSFileHandle *substituteDirectory;
 @property(atomic, strong) NSData *substituteSlots;
 @property(nonatomic) BOOL simulateExecutorDeath;
+@property(nonatomic) BOOL deathAfterSignal;
 @property(nonatomic) int executorStatus;
 @end
 @implementation DropCommitReply
@@ -380,8 +390,8 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
     [self.worker prepareRegisteredPaneV2:request image:image pid:pid argv:argv cwd:cwd directory:self.substituteDirectory ?: directory
                                    env:env handles:handles slots:self.substituteSlots ?: slots executable:executable continuation:continuation reply:reply];
 }
-- (void)bindBrokerEndpointV1:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint reply:(void (^)(int))reply {
-    [self.worker bindBrokerEndpointV1:request endpoint:endpoint reply:^(int error) {
+- (void)bindBrokerEndpointV2:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint mask:(int)mask priority:(NSNumber *)priority ignoreHup:(BOOL)ignoreHup reply:(void (^)(int))reply {
+    [self.worker bindBrokerEndpointV2:request endpoint:endpoint mask:mask priority:priority ignoreHup:ignoreHup reply:^(int error) {
         if (!error) leasedEndpoint = endpoint;
         reply(error);
     }];
@@ -390,6 +400,14 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
     // Termination is the ExtensionFoundation boundary here: the service and
     // fixture share a process. releasePane still runs on the real service.
     reply();
+}
+- (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply {
+    if (self.deathAfterSignal) {
+        // The fixture and worker share a Darwin process. Acknowledge delivery
+        // at the worker boundary; the test separately supplies kernel death.
+        assert(signal == SIGTERM || signal == 0);
+        reply(0);
+    } else [self.worker signalPaneV1:request signal:signal reply:reply];
 }
 - (void)commitTrackedPaneV1:(NSUUID *)request completion:(NSFileHandle *)writer reply:(void (^)(int))reply {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
@@ -413,6 +431,7 @@ static id<HerdrSpawnBrokerWire> broker_proxy(NSXPCConnection *connection) {
         NSData *expected = [NSData dataWithBytes:"B" length:1];
         for (unsigned i = 0; i < 100 && ![[NSData dataWithContentsOfFile:self.marker] isEqualToData:expected]; i++) usleep(10000);
         assert([[NSData dataWithContentsOfFile:self.marker] isEqualToData:expected]);
+        if (self.deathAfterSignal) { reply(0); return; }
         if (self.simulateExecutorDeath) {
             // The co-process fixture cannot kill just the worker. The real
             // kqueue source is tested independently by worker-observer.swift.
@@ -463,6 +482,7 @@ extern int fixture_webview_producer(const char *cwd, const char *parent, const c
 static void deadline(int signal) { (void)signal; _Exit(124); }
 int main(int argc, char **argv) {
     @autoreleasepool {
+#if TARGET_OS_OSX
         if (argc == 2 && !strcmp(argv[1], "--indexed-worker")) {
             const char *name = getenv("BROKER_INDEXED_SERVICE");
             assert(name);
@@ -475,13 +495,16 @@ int main(int argc, char **argv) {
             [listener resume];
             dispatch_main();
         }
+#endif
         bool legacy = argc == 3 && strcmp(argv[2], "legacy") == 0;
         bool dropWorkerReply = argc == 3 && strcmp(argv[2], "drop-worker-reply") == 0;
         bool dropBeforeClaim = argc == 3 && strcmp(argv[2], "drop-before-claim") == 0;
         bool invalidCompletion = argc == 3 && strcmp(argv[2], "invalid-completion") == 0;
         bool wrongPeerPID = argc == 3 && strcmp(argv[2], "wrong-peer-pid") == 0;
-        bool missingDeathStatus = argc == 3 && strcmp(argv[2], "death-unobserved-status") == 0;
-        bool simulateExecutorDeath = missingDeathStatus || (argc == 3 && strcmp(argv[2], "executor-death") == 0);
+        bool observedAfterSignal = argc == 3 && !strcmp(argv[2], "observed-death-after-signal");
+        bool deathAfterSignal = observedAfterSignal || (argc == 3 && !strcmp(argv[2], "death-after-signal"));
+        bool missingDeathStatus = (deathAfterSignal && !observedAfterSignal) || (argc == 3 && !strcmp(argv[2], "death-unobserved-status"));
+        bool simulateExecutorDeath = deathAfterSignal || missingDeathStatus || (argc == 3 && !strcmp(argv[2], "executor-death"));
         bool reconnectLease = argc == 3 && strcmp(argv[2], "reconnect-lease") == 0;
         bool reexecLive = argc == 3 && strcmp(argv[2], "typed-exec-live-fds") == 0;
         bool preopenExecEmpty = argc == 3 && strcmp(argv[2], "typed-exec-preopen-empty") == 0;
@@ -587,6 +610,7 @@ int main(int argc, char **argv) {
             fault.invalidCompletion = invalidCompletion;
             fault.wrongPeerPID = wrongPeerPID;
             fault.simulateExecutorDeath = simulateExecutorDeath;
+            fault.deathAfterSignal = deathAfterSignal;
             fault.executorStatus = missingDeathStatus ? -1 : SIGKILL;
             workerService = fault;
         }
@@ -1109,13 +1133,24 @@ int main(int argc, char **argv) {
             assert(code == 0);
             struct pollfd pending = { .fd = fd, .events = POLLIN };
             assert(poll(&pending, 1, 0) == 0); // The extra writer still suppresses EOF.
+            if (deathAfterSignal) {
+                void *scope = (__bridge void *)broker;
+                assert(herdr_host_process_control(scope, HERDR_PROCESS_SIGNAL, logicalPID, SIGTERM) == 0);
+                assert(herdr_host_process_control(scope, HERDR_PROCESS_SIGNAL, logicalPID, 0) == 0);
+                [workerConnection invalidate];
+                [recovered reapPidV1:logicalPID reply:^(int result, int status) { code = result; assert(status == 0); }];
+                assert(code == 0); // Transport loss alone must not finish wait.
+                executorExit(observedAfterSignal ? SIGKILL : -1);
+            }
             [recovered reapPidV1:logicalPID reply:^(int result, int status) {
                 code = result;
-                if (result == 1) assert(status == (simulateExecutorDeath ? SIGKILL : W_EXITCODE(3, 0)));
+                if (result == 1 && simulateExecutorDeath) {
+                    assert(WIFSIGNALED(status) && WTERMSIG(status) == (deathAfterSignal && !observedAfterSignal ? SIGTERM : SIGKILL));
+                } else if (result == 1) assert(WIFEXITED(status) && WEXITSTATUS(status) == 3);
             }];
-            assert(code == (missingDeathStatus ? -EPIPE : 1));
+            assert(code == 1);
             [recovered reapPidV1:logicalPID reply:^(int result, int status) { code = result; }];
-            assert(code == (missingDeathStatus ? -EPIPE : -ECHILD));
+            assert(code == -ECHILD);
             assert([[NSData dataWithContentsOfFile:marker] isEqualToData:[NSData dataWithBytes:"B" length:1]]);
             const char *line = simulateExecutorDeath ? "process-broker-executor-death-ok\n" : "process-broker-final-hop-status-ok\n";
             assert(write(STDOUT_FILENO, line, strlen(line)) == (ssize_t)strlen(line));

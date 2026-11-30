@@ -50,7 +50,9 @@ static void log_host_library(const char *phase) {
 @property(nonatomic, copy) void (^retireBroker)(void);
 // Zero: not observed. -1: observed without status. Otherwise kernel status + 1.
 @property(atomic) int executorExit;
-@property(atomic) BOOL signalSent;
+// Last acknowledged potentially terminating signal for this exact lease.
+// Read and write under @synchronized(pane) to order it with the XPC reply.
+@property(nonatomic) int acknowledgedSignal;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
@@ -294,11 +296,15 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     int failure = selfSignal ? (value ? ENOTSUP : 0) : ESRCH;
     for (RemotePane *pane in targets) {
         __block int error = ESRCH;
-        [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
-        if (!error) {
-            if (value) pane.signalSent = YES;
-            failure = 0;
-        } else if (failure == ESRCH) failure = error;
+        @synchronized (pane) {
+            [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
+            // Probes and default stop/ignore signals must not replace a death fallback.
+            if (!error && value && value != SIGSTOP && value != SIGCONT && value != SIGTSTP &&
+                value != SIGTTIN && value != SIGTTOU && value != SIGCHLD && value != SIGURG &&
+                value != SIGWINCH && value != SIGINFO) pane.acknowledgedSignal = value;
+        }
+        if (!error) failure = 0;
+        else if (failure == ESRCH) failure = error;
     }
     return -failure;
 }
@@ -966,18 +972,24 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
         if (waitStatus) *waitStatus = W_EXITCODE(*status_out, 0);
         return completion;
     }
-    if (executorExit > 0) {
+    BOOL tracked = pane.completionReader != nil;
+    if (executorExit != 0) {
         int raw = executorExit - 1;
+        if (executorExit < 0) {
+            // NOTE_EXIT confirms this generation is dead, even when Darwin
+            // withholds NOTE_EXITSTATUS. Report the broker's death fallback,
+            // not a transport error and not a claimed kernel exit status.
+            @synchronized (pane) { raw = W_EXITCODE(0, pane.acknowledgedSignal ?: SIGKILL); }
+        }
         if (WIFSIGNALED(raw)) *status_out = 128 + WTERMSIG(raw);
         else if (WIFEXITED(raw)) *status_out = WEXITSTATUS(raw);
         else return -EIO;
         if (waitStatus) *waitStatus = raw;
         return 1;
     }
-    if (executorExit < 0) return -EPIPE;
-    if (completion < 0 && !(waitStatus && pane.signalSent)) return completion;
+    if (completion < 0 && !(tracked && completion == -EPIPE)) return completion;
     if (pane.cancelled && !waitStatus) { *status_out = 137; return 1; }
-    if (pane.interrupted) return waitStatus && pane.signalSent ? 0 : -EPIPE;
+    if (pane.interrupted) return tracked ? 0 : -EPIPE;
     // The worker closes its socket streams before publishing completion. A
     // hangup is observable even with unread output; keep polling local until
     // then instead of waking the worker with an XPC request on every poll.
@@ -1002,8 +1014,10 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
     }];
     // XPC can notice the dead process before the kernel exit event. A
     // registered wait must not replace its pending POSIX status with EPIPE.
-    if (result == -EPIPE && waitStatus && pane.signalSent) return 0;
-    if (result == -EPIPE) pane.interrupted = YES;
+    if (result == -EPIPE) {
+        pane.interrupted = YES;
+        if (tracked) return 0;
+    }
     return result;
 }
 int herdr_pane_state(void *job, char *command, size_t capacity, int *pid_out) {
