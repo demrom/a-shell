@@ -146,6 +146,12 @@ For individual rows run `dash check.sh fork-copy wasmkit`, `dash check.sh fork-c
 
 `busy-loop-signal.c` checks delivery of `SIGINT` and `SIGTERM` to separate forked children. Build with the indexed recipe above, adding `wasm-process/signals.c -lwasi-emulated-signal`. With `control.wasm` and the indexed `busy-loop-signal.wasm` in a fresh Documents directory, run `dash check.sh busy-loop-signal wasm` and `dash check.sh busy-loop-signal wasmkit` under an outer watchdog. The test requires both children to exit normally with the handler-specific status within two seconds of `kill`. A host-generated signaled wait status fails the test. A native macOS run is only a control.
 
+## Dash job control
+
+From the live mini terminal, run `dash -im job-control.sh` in a fresh directory under an outer watchdog. The child reports readiness before receiving `SIGTSTP`; the shell must report it stopped, resume it with `bg`, and reap it in `fg`. Expect `process-job-control-ok` and status 0. For the host control, use a real PTY (`script -q /dev/null /bin/dash -im job-control.sh` on macOS, with the fixture's absolute path if needed). This checks the shell UI; it does not inspect `waitpid` status words.
+
+For those words, build `wait-job-state.c` with the indexed fork recipe and run `dash check.sh wait-job-state wasm` and `dash check.sh wait-job-state wasmkit`. Use the outer watchdog. A live child must not be reported as stopped; after a stop and a continue, the corresponding wait events must arrive separately before the final normal exit. A macOS C build is an independent control. The WASI fixture temporarily uses the proposed Linux-style flag values when the overlay does not publish them; `EINVAL` is a failing result, not a skip.
+
 ## Shell consumers
 
 Run each of `dash check.sh timeout`, `env`, `xargs`, `nice`, `nohup`, `git`, and `make` in its own fresh directory in the same app. These modes use the installed native commands, not a host executable. `timeout` requires GNU `--version`, exit 124 before the literal `sleep 5` completes, and a separate ready-child/grandchild run with no late writes from the target group and a late write from its neighbor. `git` uses `-c core.pager=cat log` plus `gc`: redirected `log` alone cannot prove it started a helper, so the check also requires the `pack-objects` trace and a pack file. Each mode records `.out`, `.err`, `.status`, two monotonic `.ns` timestamps, and the aggregate `result` (0 = pass). Use the Simulator driver's external watchdog; a missing result is not a failed assertion or a pass.
