@@ -146,6 +146,10 @@ For individual rows run `dash check.sh fork-copy wasmkit`, `dash check.sh fork-c
 
 `busy-loop-signal.c` checks delivery of `SIGINT` and `SIGTERM` to separate forked children. Build with the indexed recipe above, adding `wasm-process/signals.c -lwasi-emulated-signal`. With `control.wasm` and the indexed `busy-loop-signal.wasm` in a fresh Documents directory, run `dash check.sh busy-loop-signal wasm` and `dash check.sh busy-loop-signal wasmkit` under an outer watchdog. The test requires both children to exit normally with the handler-specific status within two seconds of `kill`. A host-generated signaled wait status fails the test. A native macOS run is only a control.
 
+## Herdr pane terminal witness
+
+Compile `herdr-pane-tty.c` as a native command, then launch it in the foreground of two live Herdr panes. Each must open its controlling `/dev/tty`, report a distinct SID and foreground PGID, and start with canonical input and `ISIG` enabled. Resize only the first pane to 101 columns by 39 rows and require exactly `WINCH 101 39` there. Press Ctrl-C in the second pane and require `INT` there with no event in the first. In the second pane enter `0` and Return to disable `ISIG`, then Ctrl-C and Return must produce `BYTE 3` rather than another `INT`. Send Ctrl-D to both empty canonical input lines; require `EOF`, normal exit, and closure of the corresponding pane streams. A Darwin PTY oracle can check the witness, but only the actual Herdr pane path in the signed Simulator qualifies it.
+
 ## Dash job control
 
 From the live mini terminal, run `dash -im job-control.sh` in a fresh directory under an outer watchdog. The child reports readiness before receiving `SIGTSTP`; the shell must report it stopped, resume it with `bg`, and reap it in `fg`. Expect `process-job-control-ok` and status 0. For the host control, use a real PTY (`script -q /dev/null /bin/dash -im job-control.sh` on macOS, with the fixture's absolute path if needed). This checks the shell UI; it does not inspect `waitpid` status words.
