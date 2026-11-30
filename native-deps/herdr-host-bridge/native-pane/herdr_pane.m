@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <TargetConditionals.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -59,7 +60,7 @@ typedef struct {
     int initialized, startup_error, done, status, completion_error;
     struct rusage usage;
     int usage_available;
-    int peer_control, input_closed, is_pty;
+    int peer_control, input_closed, is_pty, kernel_pty;
     int completion_writer, directory_fd, executable_fd;
     unsigned char eof_key;
     FILE *streams[3];
@@ -1105,12 +1106,15 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         int wants_pty = 0;
         if (!argv) for (size_t i = 0; i < env_count; i++)
             if (!strcmp(envp[i], "HERDR_IOS_PTY=1")) wants_pty = 1;
+        // Only a parked extension command, never a legacy app-thread pane,
+        // can own a Simulator kernel terminal for its whole process.
+        job->kernel_pty = TARGET_OS_SIMULATOR && wants_pty && admission == PANE_PARKED;
         if (wants_pty) {
             struct winsize size = {.ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows};
             if (openpty(&fds[0], &fds[1], NULL, NULL, &size)) {
                 error = errno;
                 NSLog(@"Herdr pane: openpty failed errno=%d (%s)", error, strerror(error));
-                if (error != EPERM) goto failed;
+                if (error != EPERM || job->kernel_pty) goto failed;
                 // Sandboxed devices may deny PTYs. Keep the existing socket transport
                 // explicit and let Dash print its non-TTY prompt; never claim PTY semantics.
                 wants_pty = 0;
@@ -1128,8 +1132,10 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
             if (tcgetattr(child, &settings)) { error = errno; close(child); goto failed; }
             if (settings.c_cc[VEOF] == _POSIX_VDISABLE) { error = ENOTSUP; close(child); goto failed; }
             job->eof_key = settings.c_cc[VEOF];
-            // Commands share an application process: never enable kernel process-group signals.
-            settings.c_lflag &= ~ISIG;
+            // Legacy app-thread panes share a kernel process. Only a worker
+            // with its own controlling terminal can use kernel ISIG delivery.
+            if (job->kernel_pty) settings.c_lflag |= ISIG;
+            else settings.c_lflag &= ~ISIG;
             settings.c_iflag |= ICRNL;
             settings.c_oflag |= OPOST | ONLCR;
             error = tcsetattr(child, TCSANOW, &settings) ? errno : 0;
@@ -1172,6 +1178,17 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (!job->is_pty) error = prepare_input_relay(job);
         if (!error) error = ashell_register_owned_streams(job->streams[0], job->streams[1], job->streams[2], &job->registration);
         if (error) goto failed;
+        if (job->kernel_pty) {
+            int slave = fileno(job->streams[0]);
+            // Darwin permits TIOCSCTTY only for a session leader. Check
+            // foreground ownership against the real PID, not ios_system's
+            // broker-scoped getpid/getpgrp wrappers before a lease is bound.
+            pid_t pid = NSProcessInfo.processInfo.processIdentifier;
+            if (ioctl(slave, TIOCSCTTY, 0)) { error = errno; goto failed; }
+            pid_t foreground = tcgetpgrp(slave);
+            if (foreground != pid) { error = foreground < 0 ? errno : EIO; goto failed; }
+            NSLog(@"Herdr pane: controlling PTY sid=%d foreground=%d", pid, foreground);
+        }
         pthread_attr_t attributes;
         error = pthread_attr_init(&attributes);
         if (error) goto failed;
@@ -1359,6 +1376,16 @@ int herdr_pane_interrupt(void *handle) {
     struct termios settings;
     if (!error && job->is_pty) {
         if (tcgetattr(job->peer_control, &settings)) error = errno;
+        else if (job->kernel_pty) {
+            if (!(settings.c_lflag & ISIG) || settings.c_cc[VINTR] == _POSIX_VDISABLE) error = ENOTSUP;
+            else {
+                ssize_t sent;
+                do { sent = write(job->peer_control, &settings.c_cc[VINTR], 1); } while (sent < 0 && errno == EINTR);
+                if (sent != 1) error = sent < 0 ? errno : EIO;
+            }
+            pthread_mutex_unlock(&job->mutex);
+            return error;
+        }
         // Raw readers (libedit, Codex, Helix) own their Ctrl-C binding.
         else if (!(settings.c_lflag & ICANON)) error = ENOTSUP;
     }
