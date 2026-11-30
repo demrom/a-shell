@@ -167,7 +167,7 @@ __attribute__((used, visibility("default"))) int broker_replacement_fixture(int 
 }
 
 __attribute__((used, visibility("default"))) int broker_admission_fixture(int argc, char **argv) {
-    if (argc == 4) {
+    if (argc == 4 && !ios_getenv("TYPED_NAMED_FILE")) {
         pid_t pid = herdr_worker_logical_pid();
         assert(pid > 0);
         char originalPID[32];
@@ -258,7 +258,7 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
         ios_execve("broker-replacement-fixture", args, env);
         return 95; // An admitted exec cannot return to this image.
     }
-    if (argc == 3) {
+    if (argc == 3 || (argc == 4 && ios_getenv("TYPED_NAMED_FILE"))) {
         const char *value = ios_getenv("TYPED_ARGUMENT");
         assert(!strcmp(argv[0], "literal 'argv zero'") && !argv[1][0] && !strcmp(argv[2], "quoted ; $HOME"));
         assert(value && !strcmp(value, "value 'with quotes'") && !ios_getenv("ASHELL_IOS_SOCKET_INPUT"));
@@ -316,6 +316,23 @@ __attribute__((used, visibility("default"))) int broker_admission_fixture(int ar
             assert(!memcmp((char *)metadata + sizeof(expected), preopenLabel, sizeof(preopenLabel)));
             free(metadata);
             check_preopen(inherited[2].fd);
+            if (ios_getenv("TYPED_NAMED_FILE")) {
+                int opened = -1;
+                char witness = 0;
+                assert(herdr_worker_open_readonly_file(inherited[2].fd, "alias", true, &opened) == 0);
+                assert(fcntl(opened, F_GETFD) == FD_CLOEXEC && (fcntl(opened, F_GETFL) & O_ACCMODE) == O_RDONLY);
+                assert(read(opened, &witness, 1) == 1 && witness == 'R' && close(opened) == 0);
+                assert(herdr_worker_open_readonly_file(inherited[2].fd, "escape", true, &opened) == EPERM && opened == -1);
+                int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                assert(root >= 0 && argv[3][0] == '/');
+                assert(herdr_worker_open_readonly_file(root, argv[3] + 1, true, &opened) == 0);
+                assert(read(opened, &witness, 1) == 1 && witness == 'N' && close(opened) == 0);
+                char *unlisted;
+                assert(asprintf(&unlisted, "%s-unlisted", argv[3] + 1) >= 0);
+                assert(herdr_worker_open_readonly_file(root, unlisted, true, &opened) == EPERM && opened == -1);
+                free(unlisted);
+                assert(close(root) == 0);
+            }
             assert(close(inherited[2].fd) == 0);
             char *args[] = {argv[0], NULL};
             assert(herdr_worker_prepare_exec_with_descriptors("broker-replacement-fixture", args, NULL, inherited, 2) == ENOTSUP);
@@ -511,7 +528,8 @@ int main(int argc, char **argv) {
         bool preopenExec = preopenExecEmpty || (argc == 3 && strcmp(argv[2], "typed-exec-preopen") == 0);
         bool exactExec = argc == 3 && strcmp(argv[2], "typed-exec-exact-fds") == 0;
         bool reexec = preopenExec || reexecLive || exactExec || (argc == 3 && strcmp(argv[2], "typed-exec") == 0);
-        bool preopen = preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
+        bool namedFile = argc == 3 && !strcmp(argv[2], "typed-named-file");
+        bool preopen = namedFile || preopenExec || (argc == 3 && strcmp(argv[2], "typed-preopen") == 0);
         bool dropClientCommit = argc == 3 && strcmp(argv[2], "typed-client-reconnect") == 0;
         bool guestProducer = argc == 3 && strcmp(argv[2], "typed-guest-wasmkit") == 0;
 #ifdef BROKER_WEBVIEW_PRODUCER
@@ -712,6 +730,19 @@ int main(int argc, char **argv) {
         NSUUID *refused = NSUUID.UUID;
         if (typed) {
             NSArray<NSString *> *arguments = @[@"literal 'argv zero'", @"", @"quoted ; $HOME"];
+            NSString *namedInput = nil;
+            NSString *unlistedInput = nil;
+            if (namedFile) {
+                NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+                assert([NSFileManager.defaultManager createDirectoryAtURL:documents withIntermediateDirectories:YES attributes:nil error:NULL]);
+                namedInput = [documents.path stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+                unlistedInput = [namedInput stringByAppendingString:@"-unlisted"];
+                for (NSString *path in @[namedInput, unlistedInput]) {
+                    int input = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
+                    assert(input >= 0 && write(input, "N", 1) == 1 && close(input) == 0);
+                }
+                arguments = [arguments arrayByAddingObject:namedInput];
+            }
             if (reexec) arguments = [arguments arrayByAddingObject:preopenExecEmpty ? @"reexec-preopen-empty" :
                 preopenExec ? @"reexec-preopen" : reexecLive ? @"reexec-live" : exactExec ? @"reexec-exact-fds" : @"reexec"];
             NSArray<NSString *> *environment = @[@"TYPED_ARGUMENT=value 'with quotes'"];
@@ -816,6 +847,7 @@ int main(int argc, char **argv) {
                 assert(code == EINVAL && atomic_load(&workerObservations) == 0);
                 fault.substituteSlots = nil;
                 environment = [environment arrayByAddingObject:@"TYPED_PREOPEN=1"];
+                if (namedFile) environment = [environment arrayByAddingObject:@"TYPED_NAMED_FILE=1"];
                 slots = annotated;
             }
             if (exactFDs || exactExec) {
@@ -935,6 +967,44 @@ int main(int argc, char **argv) {
                 assert(code == 0 && output && errors);
                 assert(herdr_copy_pane_channels(output, errors, YES, &fd, &err) == 0);
             }
+            if (namedFile) {
+                NSFileHandle *capability = handles.lastObject;
+                assert(symlinkat("../moved/cwd-witness", capability.fileDescriptor, "escape") == 0);
+                assert(symlinkat("cap-witness", capability.fileDescriptor, "alias") == 0);
+                NSXPCConnection *attached = connect_endpoint(leasedEndpoint);
+                id<HerdrSpawnBrokerWire> grant = broker_proxy(attached);
+                for (NSString *path in @[@"cap-witness", @"alias"]) {
+                    [grant openReadOnlyFileV1:capability path:path follow:YES reply:^(int result, NSFileHandle *opened) {
+                        char witness = 0;
+                        code = result;
+                        assert(!result && opened && pread(opened.fileDescriptor, &witness, 1, 0) == 1 && witness == 'R');
+                        assert((fcntl(opened.fileDescriptor, F_GETFL) & O_ACCMODE) == O_RDONLY);
+                    }];
+                    assert(code == 0);
+                }
+                [grant openReadOnlyFileV1:capability path:@"alias" follow:NO reply:^(int result, NSFileHandle *opened) {
+                    code = result; assert(!opened);
+                }];
+                assert(code == ELOOP || code == EMLINK);
+                for (NSString *path in @[@"escape", @"../moved/cwd-witness", moved]) {
+                    [grant openReadOnlyFileV1:capability path:path follow:YES reply:^(int result, NSFileHandle *opened) {
+                        code = result; assert(!opened);
+                    }];
+                    assert(code == EPERM || code == EINVAL);
+                }
+                int outsideFD = open(cwd.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                assert(outsideFD >= 0);
+                NSFileHandle *outside = [[NSFileHandle alloc] initWithFileDescriptor:outsideFD closeOnDealloc:YES];
+                [grant openReadOnlyFileV1:outside path:@"cwd-witness" follow:YES reply:^(int result, NSFileHandle *opened) {
+                    code = result; assert(!opened);
+                }];
+                assert(code == EPERM);
+                [initial openReadOnlyFileV1:capability path:@"cap-witness" follow:YES reply:^(int result, NSFileHandle *opened) {
+                    code = result; assert(!opened);
+                }];
+                assert(code == ESRCH);
+                [attached invalidate];
+            }
             assert(access(movedMarker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             if (hostRetired) {
                 herdr_host_release_registered_child(hostJob);
@@ -1008,6 +1078,7 @@ int main(int argc, char **argv) {
             assert(access(marker.fileSystemRepresentation, F_OK) == -1 && errno == ENOENT);
             NSString *witness = reexec ? [NSString stringWithFormat:@"%d", logicalPID] : @"B";
             assert([[NSData dataWithContentsOfFile:movedMarker] isEqualToData:[witness dataUsingEncoding:NSUTF8StringEncoding]]);
+            if (namedFile) assert(unlink(namedInput.fileSystemRepresentation) == 0 && unlink(unlistedInput.fileSystemRepresentation) == 0);
             close(fd); close(err);
             const char *line = preopenExecEmpty ? "process-broker-typed-exec-preopen-empty-ok\n" :
                 preopenExec ? "process-broker-typed-exec-preopen-ok\n" :

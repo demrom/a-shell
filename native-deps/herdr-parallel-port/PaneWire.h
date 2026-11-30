@@ -120,6 +120,8 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)reapPidV1:(pid_t)pid reply:(void (^)(int, int))reply;
 - (void)reapPidUsageV1:(pid_t)pid reply:(void (^)(int, int, NSData *))reply;
 - (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply;
+// Open one regular file within a directory already delegated to this lease.
+- (void)openReadOnlyFileV1:(NSFileHandle *)directory path:(NSString *)path follow:(BOOL)follow reply:(void (^)(int, NSFileHandle * _Nullable))reply;
 - (void)terminal:(NSData * _Nonnull)request reply:(void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull))reply;
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply;
 - (void)pollChild:(NSString *)token reply:(void (^)(int, int))reply;
