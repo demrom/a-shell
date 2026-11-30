@@ -1021,7 +1021,12 @@ static int remote_pane_completion(RemotePane *pane, int *status, struct rusage *
             // on current sender structures being the same in a future build.
             unsigned char bytes[sizeof(record) + 1];
             ssize_t count = recv(pane.completionReader.fileDescriptor, bytes, sizeof(bytes), MSG_DONTWAIT);
-            if (count < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -errno;
+            if (count < 0) {
+                int error = errno;
+                // Darwin resets the datagram socket when the worker drops
+                // its peer. The kernel death notification may still be pending.
+                return (error == EAGAIN || error == EINTR || error == ECONNRESET) ? 0 : -error;
+            }
             if (!count) return 0; // Death may precede a completion frame.
             if (count != sizeof(record)) return -EPROTO;
             pane.completion = [NSData dataWithBytes:bytes length:sizeof(record)];
