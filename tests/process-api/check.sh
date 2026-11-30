@@ -13,9 +13,10 @@ case $mode in
     fork-copy|fork-server|fork-exec-group|fork-killpg|fd-flags|native-fork-rejection|native-spawn-setup|resources) fixtures="$mode:$mode:0" ;;
     reexec) fixtures='fork-reexec:fork-reexec:0' ;;
     root-create) fixtures='root-create:root-create:0' ;;
+    root-exec-at) fixtures='root-exec-at:root-exec-at:37' ;;
     child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session) fixtures="$mode:child-setup:0" ;;
     timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make) fixtures= ;;
-    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|root-create|fd-flags|native-fork-rejection|native-spawn-setup|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [bootstrap|overlay|fork|fork-copy|fork-server|fork-exec-group|fork-killpg|reexec|root-create|root-exec-at|fd-flags|native-fork-rejection|native-spawn-setup|resources|child-setup-native|child-setup-wasm|child-setup-pgroup|child-setup-session|timeout|env|xargs|nice|nohup|git|make|gnu-install|gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make] [wasm|wasmkit]\n' "$0" >&2; exit 2 ;;
 esac
 case $engines in
     wasm|wasmkit|'wasm wasmkit') ;;
@@ -248,6 +249,9 @@ case $mode in
         printf 'C\n' > setup-child/child-only
         cp child-setup-image.wasm setup-child/
         chmod +x setup-child/child-setup-image.wasm ;;
+    root-exec-at)
+        cp root-exec-at-image.wasm replacement
+        chmod +x replacement ;;
 esac
 for engine in $engines; do
     run "$engine-control" "$engine" "$PWD/control.wasm"
@@ -275,6 +279,9 @@ for engine in $engines; do
                 reference=/dev/null
                 printf 'process-root-create-ok\n' > expected-created
                 if ! cmp expected-created "$engine-files/root-created.txt"; then failed=1; fi ;;
+            root-exec-at)
+                reference='expected-fixture'
+                printf 'ER\n' > "$reference" ;;
             child-setup-*)
                 reference='expected-fixture'
                 printf 'process-child-setup-ok\n' > "$reference" ;;
