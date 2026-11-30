@@ -3,6 +3,7 @@
 #include "ios_spawn.h"
 
 #include "herdr_pane.h"
+#include <TargetConditionals.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -626,13 +627,17 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     const char *locale = setlocale(LC_CTYPE, "UTF-8");
     if (!locale) { [self releasePane]; reply(EINVAL, nil, nil, getpid()); return; }
     NSLog(@"Herdr worker locale: real_pid=%d ctype=%s", getpid(), locale);
-    // The physical device has no kernel tty. Use the same socket-backed route
-    // on Simulator so its acceptance cannot pass through a desktop-only PTY.
-    if (setenv("HERDR_IOS_PTY", "0", 1)) { int error = errno; [self releasePane]; reply(error, nil, nil, getpid()); return; }
+    // Keep the device socket route. Only isolated interactive Simulator panes
+    // that explicitly request a PTY can acquire a kernel controlling terminal.
+    BOOL kernelTTY = NO;
+#if TARGET_OS_SIMULATOR
+    kernelTTY = tty && !separateStderr && [env containsObject:@"HERDR_IOS_PTY=1"];
+#endif
+    if (setenv("HERDR_IOS_PTY", kernelTTY ? "1" : "0", 1)) { int error = errno; [self releasePane]; reply(error, nil, nil, getpid()); return; }
     const char **values = calloc(env.count + 5, sizeof(char *));
     if (!values) { [self releasePane]; reply(ENOMEM, nil, nil, getpid()); return; }
     for (NSUInteger i = 0; i < env.count; i++)
-        values[i] = [env[i] hasPrefix:@"HERDR_IOS_PTY="] ? "HERDR_IOS_PTY=0" :
+        values[i] = [env[i] hasPrefix:@"HERDR_IOS_PTY="] ? (kernelTTY ? "HERDR_IOS_PTY=1" : "HERDR_IOS_PTY=0") :
             [env[i] hasPrefix:@"LC_CTYPE="] ? "LC_CTYPE=UTF-8" : env[i].UTF8String;
     NSString *identity = [NSString stringWithFormat:@"HERDR_WORKER_PID=%d", getpid()];
     values[env.count] = identity.UTF8String;
