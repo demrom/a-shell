@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 int kill(pid_t, int);
+int killpg(pid_t, int);
 
 #if defined(_POSIX_SOURCE) || defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
 // The SDK supplies the signal numbers, but not POSIX masks or dispositions.
