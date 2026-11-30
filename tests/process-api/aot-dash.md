@@ -62,7 +62,18 @@ transform "$OUT/standard.wasm" "$OUT/standard.async.wasm"
 | SDK 34 default Wasm SJLJ (legacy EH) | Transformed module valid with `legacy-exceptions` | Exit 0 | Rejected: `exceptions proposal not enabled` at offset 119 | Translated the **unindexed** module |
 | SDK 34 standardized Wasm SJLJ (`try_table`) | Raw module valid by default | Aborted: `unexpected expr type` / `UNREACHABLE executed at src/passes/Flatten.cpp:231!` | Not reached | Translated the **untransformed** module |
 
-The EH feature being supported in a translator or runtime does not establish that a frame using it can cross the current Asyncify/indexed-snapshot pipeline. The legacy profile validator uses `WASM2` without exceptions. A feature flag alone is not a continuation check. Before reopening this route for Dash or zsh, supply the missing shared POSIX APIs without program-specific adapters, then prove a profile that supports SJLJ both before and after a real worker fork, including a `longjmp` after rewind. After that, run F1/F2 and the Dash `$!`/pipe witness before timing it.
+The legacy profile validator uses `WASM2` without exceptions. An alternative pass order avoids the `Flatten` abort: run Asyncify on legacy EH, then `--translate-to-exnref` in the same Binaryen 133 invocation.
+
+```sh
+wasm-opt "$OUT/legacy.wasm" --all-features --asyncify \
+    --pass-arg=asyncify-imports@ashell_v1.process_fork --translate-to-exnref \
+    -o "$OUT/translated.async.wasm"
+wasm-tools validate "$OUT/translated.async.wasm"
+```
+
+The stock producer still rejects that valid module at offset 119. In a **scratch copy** of the pinned producer, validating with `(WasmFeatures::WASM2 | WasmFeatures::EXCEPTIONS).difference(WasmFeatures::SIMD)` allowed the translated control to be indexed. The resulting module (`8572dc8e431a82fbc6c0815de3b33e0e098c36299faa6f35a9396ea2ea05ac25`) passed `wasm-tools validate`, WABT 1.0.42 translation, and arm64 macOS object linking. A hosted copy/restore diagnostic reached the child-side rewind hook exactly once without reentering on the unwind path; its exit oracle incorrectly required `proc_exit(0)` when the SDK can return normally from `_start`, so it did not establish a post-rewind `longjmp` or the parent branch.
+
+Before reopening this route for Dash or zsh, provide the missing shared POSIX APIs and prove `longjmp` after restore in a real worker with distinct nonzero exit statuses for the parent and child. Then run F1/F2 and the Dash `$!`/pipe witness before timing it. Neither the experimental validator change nor the pass reordering is backed by signed worker evidence.
 
 ## Signed app results
 
