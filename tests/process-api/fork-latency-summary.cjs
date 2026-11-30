@@ -4,8 +4,21 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 
-const [modulePath, tracePath, expectedMiB] = process.argv.slice(2);
-assert(modulePath && tracePath, 'usage: node fork-latency-summary.cjs MODULE TRACE [MIB]');
+const [modulePath, tracePath, ...options] = process.argv.slice(2);
+assert(modulePath && tracePath, 'usage: node fork-latency-summary.cjs MODULE TRACE [MIB] [--asw2-page=BYTES]');
+let expectedMiB;
+let pageBytes;
+for (const option of options) {
+    const page = /^--asw2-page=(\d+)$/.exec(option);
+    if (page && pageBytes === undefined) {
+        pageBytes = Number(page[1]);
+        assert(Number.isSafeInteger(pageBytes) && pageBytes >= 4096 && pageBytes <= 65536 && Number.isInteger(Math.log2(pageBytes)),
+            'ASW2 page size must be a power of two between 4096 and 65536 bytes');
+    } else {
+        assert(expectedMiB === undefined && /^(1|8|32)$/.test(option), `unexpected option: ${option}`);
+        expectedMiB = Number(option);
+    }
+}
 const wat = execFileSync('wasm-tools', ['print', modulePath], { encoding: 'utf8', maxBuffer: 64 * 2 ** 20 });
 // ASJ1/ASW1 (16 bytes) + ASFK v1 (60-byte header). Count the payload
 // fields in the validated module; the fixture does not grow tables.
@@ -16,6 +29,9 @@ for (const [, type] of wat.matchAll(/^  \(global \(;\d+;\) \(mut (i32|i64)\)/gm)
 for (const [, length] of wat.matchAll(/^  \(table \(;\d+;\) (\d+) /gm))
     overhead += 4 * (1 + Number(length));
 overhead += [...wat.matchAll(/^  \((?:data|elem) \(;\d+;\)/gm)].length;
+// ASW2 adds the metadata length and memory offset, then aligns the memory
+// to a host page for mmap. ASW1 and ASJ1 keep the original dense envelope.
+if (pageBytes !== undefined) overhead = Math.ceil((overhead + 8) / pageBytes) * pageBytes;
 
 const pairs = new Map();
 for (const line of fs.readFileSync(tracePath, 'utf8').trim().split('\n')) {
