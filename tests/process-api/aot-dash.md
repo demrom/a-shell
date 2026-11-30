@@ -1,0 +1,69 @@
+# Dash AOT feasibility probe
+
+Verdict for the current documented lane: **do not adopt**. Pristine Dash did not reach the fork-profile producer. A separate compile-through control shows that Dash's C `setjmp`/`longjmp` requirement also hits a fork toolchain boundary, independent of the missing libc declarations. This is not a rejection of signing or `wasm2c` itself.
+
+## Source build
+
+Build stock [Dash](https://git.kernel.org/pub/scm/utils/dash/dash.git) `v0.5.13.6` (`0a896bfccbefdd5e79ae8ef6061f7e17e20c03f4`) in a clean directory with `./autogen.sh` and out-of-tree Autoconf. For the commands below, set `ASHELL` to this checkout, `DASH_SOURCE` to the generated upstream checkout, `WASI_SDK_PATH` to SDK 34 and `OUT` to an empty absolute scratch directory. The overlay archive avoids supplying guest source to Autoconf's native build-time generators.
+
+```sh
+set -eu
+cc=$WASI_SDK_PATH/bin/clang
+flags="-D_DEFAULT_SOURCE -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_PROCESS_CLOCKS -I$ASHELL/wasm-process/include -Oz -mllvm -wasm-enable-sjlj"
+mkdir -p "$OUT/overlay" "$OUT/dash"
+for c in "$ASHELL"/wasm-process/*.c; do
+    "$cc" $flags -DASHELL_WASI_IMAGE_EXEC -DASHELL_WASI_IMAGE_SPAWN -c "$c" \
+        -o "$OUT/overlay/$(basename "$c" .c).o"
+done
+"$WASI_SDK_PATH/bin/llvm-ar" rcs "$OUT/overlay/libashell-process.a" "$OUT"/overlay/*.o
+(cd "$DASH_SOURCE" && ./autogen.sh)
+cd "$OUT/dash"
+CC="$cc" CC_FOR_BUILD=cc CFLAGS="$flags" \
+    LDFLAGS='-Wl,--wrap=fcntl,--wrap=chdir,--wrap=__wasilibc_find_relpath,--wrap=__wasilibc_find_relpath_alloc,--export=__stack_pointer' \
+    LIBS="-L$OUT/overlay -lashell-process -lsetjmp -lwasi-emulated-process-clocks" \
+    "$DASH_SOURCE/configure" --build=arm64-apple-darwin --host=wasm32-unknown-wasi --disable-memfd-create
+make -j4 V=1
+```
+
+`configure` succeeded. `make` returned 2: `input.c:40:10` and `jobs.c:53:10`, `fatal error: 'termios.h' file not found`. `input.c` needs `tcgetattr` and `ICANON` even with `JOBS=0`; that switch controls Berkeley terminal job control, not all shell background jobs. Pristine `v0.5.12` (`4bbf8721a3ac6401ced6a0454956801f6ba37256`) with `-DJOBS=0 -std=gnu17` bypassed terminal headers but returned 2 at `jobs.c:1179`: undeclared `wait3`. A disposable diagnostic `wait3(status, options, NULL)` → `waitpid(-1, status, options)` mapping (non-null rusage refused) exposed the next compile errors at `main.c:160`: undeclared `getuid`, `geteuid`, `getgid`, and `getegid`. It was not integrated or counted as a supported build route. Both upstream source trees were unchanged (`git status --porcelain` empty).
+
+## Profile gate independent of the Dash build
+
+Use `aot-sjlj.c` with the real process overlay's `fork`. It keeps a valid `setjmp` target active across `fork` and uses `longjmp` on success. The test boundary here is the compiler/profile/translator CLI and its emitted module; successful translation alone does not exercise runtime behavior. Set `PROFILE` to the locked `ashell-fork-profile` producer from a-Shell-commands `75c3b9797195143593fc229a2e9b77145f199454`, and `WASM2C` to WABT `1.0.42`. Run with Binaryen `133` and wasm-tools `1.263.0`.
+
+```sh
+compile() {
+    "$WASI_SDK_PATH/bin/clang" -Oz -D_DEFAULT_SOURCE -D_WASI_EMULATED_SIGNAL \
+        -D_WASI_EMULATED_GETPID -I"$ASHELL/wasm-process/include" \
+        "$ASHELL/tests/process-api/aot-sjlj.c" "$ASHELL/wasm-process/fork.c" \
+        -Wl,--export=__stack_pointer "$@"
+}
+transform() {
+    wasm-opt "$1" --all-features --asyncify \
+        --pass-arg=asyncify-imports@ashell_v1.process_fork -o "$2"
+}
+
+# Run the legacy and standardized EH sequences independently; some steps fail.
+compile -mllvm -wasm-enable-sjlj -lsetjmp -o "$OUT/legacy.wasm"
+transform "$OUT/legacy.wasm" "$OUT/legacy.async.wasm"
+wasm-tools validate --features legacy-exceptions "$OUT/legacy.async.wasm"
+"$PROFILE" "$OUT/legacy.async.wasm" "$OUT/legacy.indexed.wasm"
+"$WASM2C" "$OUT/legacy.async.wasm" -o "$OUT/legacy.c"
+
+compile -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
+    -lsetjmp -o "$OUT/standard.wasm"
+wasm-tools validate "$OUT/standard.wasm"
+transform "$OUT/standard.wasm" "$OUT/standard.async.wasm"
+"$WASM2C" "$OUT/standard.wasm" -o "$OUT/standard-untransformed.c"
+```
+
+| Variant | Validation | Asyncify | Indexed fork profile | `wasm2c` |
+| --- | --- | --- | --- | --- |
+| SDK 34 default Wasm SJLJ (legacy EH) | Transformed module valid with `legacy-exceptions` | Exit 0 | Rejected: `exceptions proposal not enabled` at offset 119 | Translated the **unindexed** module |
+| SDK 34 standardized Wasm SJLJ (`try_table`) | Raw module valid by default | Aborted: `unexpected expr type` / `UNREACHABLE executed at src/passes/Flatten.cpp:231!` | Not reached | Translated the **untransformed** module |
+
+The EH feature being supported in a translator or runtime does not establish that a frame using it can cross the current Asyncify/indexed-snapshot pipeline. The legacy profile validator uses `WASM2` without exceptions. A feature flag alone is not a continuation check. Before reopening this route for Dash or zsh, supply the missing shared POSIX APIs without program-specific adapters, then prove a profile that supports SJLJ both before and after a real worker fork, including a `longjmp` after rewind. After that, run F1/F2 and the Dash `$!`/pipe witness before timing it.
+
+## Signed app results
+
+No indexed Dash AOT candidate was emitted or signed. F1/F2 through AOT and the Dash `$!`/pipe cycle are untested. Simulator and iPhone medians against the two WASM engines and native Dash, and signed app-size delta, have no qualified candidate to measure. No app was installed or switched on the phone in this probe. Neither the earlier isolated arm64 double-return smoke nor the size of the generated unindexed C is a substitute.
