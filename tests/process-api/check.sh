@@ -33,12 +33,6 @@ run() {
     printf '%s\n' "$status" > "$label.status"
 }
 
-run_in_directory() (
-    cd "$1" || exit 125
-    shift
-    "$@"
-)
-
 check_timeout_sleep() {
     "$@" --version > timeout.version || return 1
     grep -q 'GNU coreutils' timeout.version || return 1
@@ -269,8 +263,11 @@ for engine in $engines; do
         case $mode in
             child-setup-*) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" "${mode##*-}" ;;
             root-create)
+                row=$PWD
                 mkdir "$engine-files"
-                run "$engine-$name" run_in_directory "$engine-files" "$engine" "$PWD/${module%:*}.wasm" ;;
+                cd "$engine-files"
+                run "$row/$engine-$name" "$engine" "$row/${module%:*}.wasm"
+                cd "$row" ;;
             *) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" ;;
         esac
         case $mode in
@@ -278,7 +275,7 @@ for engine in $engines; do
             root-create)
                 reference=/dev/null
                 printf 'process-root-create-ok\n' > expected-created
-                if ! cmp expected-created "$engine-files/root-created.txt"; then failed=1; fi ;;
+                if ! diff expected-created "$engine-files/root-created.txt"; then failed=1; fi ;;
             root-exec-at)
                 reference='expected-fixture'
                 printf 'ER\n' > "$reference" ;;
