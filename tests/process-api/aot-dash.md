@@ -77,6 +77,8 @@ wasm-tools validate "$OUT/translated.async.wasm"
 
 The stock producer still rejects the translated control. In a **scratch copy** of the pinned producer, validating with `(WasmFeatures::WASM2 | WasmFeatures::EXCEPTIONS).difference(WasmFeatures::SIMD)` allowed indexing. The current module (`31594c560d4ff1ea5e802a872987040492e2598cbddb995723f141b6dace5f82`) passed `wasm-tools validate`, `wasm2c -n sjlj`, and arm64 macOS linking. The hosted `host-sjlj.c` diagnostic copied linear memory and the three indexed mutable globals into a fresh instance and rewound each instance once. The fresh instance received fork result 0 and returned 37 via `longjmp`; the original received 17 and returned 38. Exact output is in `sjlj-host-status.log` under the receipts root. An earlier oracle expected `proc_exit(0)` and failed even though the SDK can return normally from `_start`; nonzero exit witnesses distinguish both branches.
 
+The companion producer commit `8126ff3` makes this pass sequence available with `--standard-eh`. Its `check-sjlj.sh` verifies both hosted statuses against the exact assigned producer base and rejects legacy EH, reference tag payloads, and reference-producing catches. The table above records the historical default-mode failures; default mode is unchanged.
+
 The hosted control handles only `proc_exit` and `process_fork`, with a supplied fork result. It proves SJLJ after a copied store, not broker admission, inherited descriptors, a real worker PID or a signed app. To reopen the Dash/zsh route, provide the missing shared POSIX APIs and prove the same continuation in the signed worker. Run F1/F2 and the Dash `$!`/pipe witness before timing it.
 
 ## Signed app results

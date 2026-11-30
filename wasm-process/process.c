@@ -298,6 +298,15 @@ pid_t wait(int *status) {
     return waitpid(-1, status, 0);
 }
 
+pid_t wait3(int *status, int options, struct rusage *usage) {
+    // The broker supplies status, not per-child resource counters.
+    if (usage) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    return waitpid(-1, status, options);
+}
+
 // Optional handoff for the emulated signal library. Caught handlers stay
 // local; only SIG_IGN for SIGHUP needs to survive an image switch.
 int ashell_signal_hangup_ignored(int value) {

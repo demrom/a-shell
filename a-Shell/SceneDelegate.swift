@@ -7111,6 +7111,10 @@ extension SceneDelegate: WKUIDelegate {
             guard result.error == 0 else { return reply(webAssemblyProcessError(result.error)) }
             let encoded = Data(String(describing: result.attributes).utf8).base64EncodedString()
             return reply("0 0 \(encoded)")
+        case "identity":
+            let ids = [getuid(), geteuid(), getgid(), getegid()].map(\.littleEndian)
+            let encoded = ids.withUnsafeBytes { Data($0).base64EncodedString() }
+            return reply("0 0 \(encoded)")
         case "control":
             guard let operation = request.flags, (0...10).contains(operation), operation != 6,
                   let target = request.child, let value = request.signal else {
