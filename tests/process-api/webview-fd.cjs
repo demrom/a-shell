@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|root-create [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
@@ -46,6 +46,28 @@ const page = vm.createContext({
                 const handle = Number(value);
                 assert.ok(open.has(handle));
                 return handle >= 202 ? stat(33188, mode === 'offset' ? 3 : 1) : stat(16832, 0);
+            }
+            if (mode === 'root-create') {
+                if (op === 'open') {
+                    assert.equal(value, 'root-created.txt');
+                    assert.equal(Number(payload), 1 | 512 | 2048); // Darwin O_WRONLY | O_CREAT | O_EXCL
+                    if (bytes.length !== 0) return '-17'; // Darwin EEXIST
+                    assert.equal(open.size, 0);
+                    open.add(202);
+                    return '202';
+                }
+                assert.equal(value, '202');
+                assert.ok(open.has(202));
+                if (op === 'fstat') return stat(33188, bytes.length);
+                if (op === 'write') {
+                    assert.equal(rest[0], '0');
+                    bytes = Buffer.from(payload.split(',').map(Number));
+                    assert.equal(bytes.length, Number(length));
+                    return length;
+                }
+                assert.equal(op, 'close');
+                open.delete(202);
+                return '0';
             }
             if (mode === 'table') {
                 if (op === 'stat') {
@@ -249,6 +271,7 @@ const expected = {
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
     popen: ['process-popen-ok\n', ['pipe', 'spawn', 'close', 'read', 'read', 'close', 'wait']],
     table: ['process-fd-table-ok\n', ['pipe', 'dup', 'close', 'close', 'close']],
+    'root-create': ['', []],
     errors: ['process-fd-errors-ok\n', ['pipe', 'close', 'pipe', 'close', 'dup', 'close', 'close']],
     flags: ['process-fd-flags-ok\n', ['pipe', 'dup', 'close', 'dup', 'close', 'close', 'close']],
     'fork-exec-rejected': ['process-fork-exec-rejected\n', ['spawn']],
@@ -261,4 +284,5 @@ const expected = {
 assert.equal(Buffer.from(stdout).toString(), expected[mode][0]);
 assert.deepEqual(calls, expected[mode][1]);
 assert.equal(open.size, 0);
+if (mode === 'root-create') assert.equal(bytes.toString(), 'process-root-create-ok\n');
 console.log(`Wasmer ${mode} passed`);
