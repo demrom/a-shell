@@ -168,6 +168,37 @@ static int dispatch(void) {
     return 0;
 }
 
+#if defined(__wasm__) && defined(ASHELL_WASI_SIGNAL_SAFEPOINTS)
+// The compiler emits this callback on loop backedges as well as at function
+// entry. Throttle the host calls and let a handler run without reentering it.
+static unsigned safepoint_ticks;
+static int safepoint_active;
+
+__attribute__((no_sanitize("coverage")))
+static void poll_directed_signals(void) {
+    if (safepoint_active) return;
+    safepoint_active = 1;
+    unsigned interest = (actions[SIGINT].sa_handler != SIG_DFL ? 1 : 0) |
+                        (actions[SIGTERM].sa_handler != SIG_DFL ? 2 : 0);
+    int saved_errno = errno;
+    int received = ashell_process_control(ASHELL_PROCESS_SIGNAL_POLL, 0, (int32_t)interest);
+    if (received > 0 && received <= 3) {
+        if (received & 1) pending |= ASHELL_SIGNAL_BIT(SIGINT);
+        if (received & 2) pending |= ASHELL_SIGNAL_BIT(SIGTERM);
+        while (dispatch()) {}
+    }
+    errno = saved_errno;
+    safepoint_active = 0;
+}
+
+__attribute__((no_sanitize("coverage")))
+void __sanitizer_cov_trace_pc(void) {
+    if (safepoint_active || (++safepoint_ticks & 1023)) return;
+    if (actions[SIGINT].sa_handler != SIG_DFL || actions[SIGTERM].sa_handler != SIG_DFL)
+        poll_directed_signals();
+}
+#endif
+
 int sigaction(int number, const struct sigaction *action, struct sigaction *old) {
     if (!valid_signal(number) || (action && (number == SIGKILL || number == SIGSTOP))) return failure(EINVAL);
     struct sigaction previous = load_action(number);
@@ -182,6 +213,9 @@ int sigaction(int number, const struct sigaction *action, struct sigaction *old)
         if (action->sa_handler == SIG_IGN || (action->sa_handler == SIG_DFL && default_ignored(number))) {
             pending &= ~ASHELL_SIGNAL_BIT(number);
         }
+#if defined(__wasm__) && defined(ASHELL_WASI_SIGNAL_SAFEPOINTS)
+        if (number == SIGINT || number == SIGTERM) poll_directed_signals();
+#endif
     }
     if (old) *old = previous;
     return 0;
