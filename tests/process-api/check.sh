@@ -270,6 +270,10 @@ for engine in $engines; do
         expected=${module#*:}
         case $mode in
             child-setup-*) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" "${mode##*-}" ;;
+            resources)
+                set --
+                if [ "${PROCESS_TEST_NICE_EPERM:-0}" = 1 ]; then set -- expect-priority-eperm; fi
+                run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" "$@" ;;
             *) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" ;;
         esac
         case $mode in

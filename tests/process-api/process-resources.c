@@ -30,7 +30,9 @@ int main(int argc, char **argv) {
     return puts("process-resources-ok") < 0;
 }
 #else
-int main(void) {
+int main(int argc, char **argv) {
+    int expect_denial = argc == 2 && !strcmp(argv[1], "expect-priority-eperm");
+    if (argc != 1 && !expect_denial) return fail("arguments");
     errno = 0;
     if (umask(077) == (mode_t)-1) return fail("root umask");
     pid_t child = fork();
@@ -40,14 +42,18 @@ int main(void) {
         errno = 0;
         int priority = getpriority(PRIO_PROCESS, 0);
         if (errno || priority >= 19) _Exit(fail("read initial worker priority"));
-        if (setpriority(PRIO_PROCESS, 0, priority + 1) || getpriority(PRIO_PROCESS, 0) != priority + 1)
-            _Exit(fail("change and read worker priority"));
+        int changed = setpriority(PRIO_PROCESS, 0, priority + 1);
+        int expected_priority = priority + (expect_denial ? 0 : 1);
+        if (expect_denial ? (changed != -1 || errno != EPERM) : changed != 0)
+            _Exit(fail("change worker priority"));
+        errno = 0;
+        if (getpriority(PRIO_PROCESS, 0) != expected_priority || errno) _Exit(fail("read worker priority"));
         errno = 0;
         if (setpriority(PRIO_PROCESS, 0, 21) != -1 || errno != EINVAL)
             _Exit(fail("out-of-range priority"));
         char pid[24], nice[24];
         snprintf(pid, sizeof(pid), "%d", (int)getpid());
-        snprintf(nice, sizeof(nice), "%d", priority + 1);
+        snprintf(nice, sizeof(nice), "%d", expected_priority);
         char *args[] = {"process-resources-image", pid, nice, NULL};
         execv("./process-resources-image", args);
         _Exit(fail("exec"));
