@@ -34,8 +34,10 @@ run() {
 check_timeout_sleep() {
     "$@" --version > timeout.version || return 1
     grep -q 'GNU coreutils' timeout.version || return 1
-    run timeout-sleep "$@" 1 sleep 5
-    grep -qx 124 timeout-sleep.status && [ ! -s timeout-sleep.out ] && [ ! -s timeout-sleep.err ] || return 1
+    # Status 124 and a short runtime cannot prove that the target ever started.
+    printf 'process-timeout-child-ready\n' > expected-timeout-sleep
+    run timeout-sleep "$@" 1 dash -c 'printf "process-timeout-child-ready\n"; exec sleep 5'
+    grep -qx 124 timeout-sleep.status && diff expected-timeout-sleep timeout-sleep.out && [ ! -s timeout-sleep.err ] || return 1
     awk 'NR == 1 { start = $1 } END { exit !(NR == 2 && $1 >= start && $1 - start < 5000000000) }' timeout-sleep.ns
 }
 
