@@ -169,6 +169,28 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
     }
 }
 
+__attribute__((used, visibility("default")))
+int herdr_worker_open_null_device(int access, int *opened) {
+    if (!opened) return EINVAL;
+    *opened = -1;
+    @autoreleasepool {
+        BrokerAttachment *attachment;
+        @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
+        if (!attachment) return ENOTSUP;
+        __block int error = EPIPE;
+        __block int fd = -1;
+        [[attachment proxy] openNullDeviceV1:access reply:^(int status, NSFileHandle *file) {
+            error = status;
+            if (status) return;
+            if (!file) { error = EPROTO; return; }
+            fd = fcntl(file.fileDescriptor, F_DUPFD_CLOEXEC, 0);
+            if (fd < 0) error = errno;
+        }];
+        *opened = fd;
+        return error;
+    }
+}
+
 static id<HerdrSpawnBrokerWire> native_broker(BrokerAttachment **attachment, id<HerdrSpawnBrokerWire> *fallback) {
     @synchronized (BrokerAttachment.class) { *attachment = boundBroker; *fallback = spawnBroker; }
     return *attachment ? [*attachment proxy] : *fallback;

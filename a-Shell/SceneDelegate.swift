@@ -6747,6 +6747,14 @@ extension SceneDelegate: WKUIDelegate {
         guard rights & ~supported == 0, rights & O_ACCMODE != O_ACCMODE else { return -EINVAL }
         guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
               webAssemblyNextProcessHandle < Int32.max else { return -EMFILE }
+        if (path == "dev/null" || path == "/dev/null"), rights & ~(O_ACCMODE | O_NOFOLLOW) == 0 {
+            var root = stat(), directoryInfo = stat()
+            if stat("/", &root) == 0, fstat(base, &directoryInfo) == 0,
+               root.st_dev == directoryInfo.st_dev, root.st_ino == directoryInfo.st_ino {
+                let fd = open("/dev/null", (rights & O_ACCMODE) | O_NOFOLLOW | O_CLOEXEC)
+                return fd < 0 ? -errno : allocateWebAssemblyProcessHandle(fd)
+            }
+        }
         let flags = rights | O_RESOLVE_BENEATH | O_CLOEXEC
         let fd = flags & O_CREAT != 0 ? openat(base, path, flags, 0o644) : openat(base, path, flags)
         return fd < 0 ? -errno : allocateWebAssemblyProcessHandle(fd)
