@@ -437,6 +437,24 @@ __attribute__((used, visibility("default"))) void herdr_worker_release_registere
 
 static void release_pane_wasi(void *job) { herdr_worker_release_registered_child(job); }
 
+static int open_null_namespace(void) {
+    char *path = strdup([NSTemporaryDirectory() stringByAppendingPathComponent:@"herdr-null.XXXXXX"].fileSystemRepresentation);
+    if (!path) { errno = ENOMEM; return -1; }
+    int fd = -1;
+    if (mkdtemp(path)) {
+        fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = fd < 0 ? errno : 0;
+        // Detach the empty directory before giving it to the guest. WasmKit
+        // maps only /dev/null through the lease-bound broker callback.
+        if (rmdir(path) && !error) { error = errno; close(fd); fd = -1; }
+        errno = error;
+    }
+    int error = errno;
+    free(path);
+    errno = error;
+    return fd;
+}
+
 static int run_pane_wasi(const char *engine, int argc, char **argv) {
     if (argc < 2 || !argv[1]) {
         fputs("Usage: wasm[kit] file.wasm [arguments...]\n", thread_stderr);
@@ -449,9 +467,9 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
         int image = error ? -1 : openat(cwd, argv[1], O_RDONLY | O_CLOEXEC);
         if (!error && image < 0) error = errno;
         int dev = error ? -1 : open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        // Signed ExtensionKit workers can open their image and cwd but cannot
-        // open /dev as a directory. A device preopen is not required to run it.
-        if (!error && dev < 0 && errno != EPERM && errno != EACCES) error = errno;
+        BOOL nullOnly = !error && dev < 0 && (errno == EPERM || errno == EACCES);
+        if (nullOnly) dev = open_null_namespace();
+        if (!error && dev < 0) error = errno;
         void *job = NULL;
         if (!error) {
             // Reuse the pane's streams and give the new worker directory
@@ -462,7 +480,7 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
                 {fileno(thread_stderr), 2, HERDR_PROCESS_WRITE},
                 {cwd, 3, 0}, {dev, 4, 0},
             };
-            const struct __attribute__((packed)) PaneDirectories {
+            struct __attribute__((packed)) PaneDirectories {
                 herdr_process_directory_slot exact, cwd;
                 char dot[2];
                 herdr_process_directory_slot devices;
@@ -470,9 +488,10 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
             } metadata = {{-1, HERDR_PROCESS_EXACT_FDS}, {3, sizeof(".")}, ".", {4, sizeof("/dev")}, "/dev"};
             size_t slotCount = sizeof(slots) / sizeof(slots[0]);
             size_t metadataSize = sizeof(metadata);
-            if (dev < 0) {
-                --slotCount;
-                metadataSize = offsetof(struct PaneDirectories, devices);
+            if (nullOnly) {
+                metadata.devices.name_size = sizeof("/");
+                metadata.dev[1] = '\0';
+                metadataSize = offsetof(struct PaneDirectories, dev) + sizeof("/");
             }
             NSArray<NSString *> *environment = environmentAsArray();
             const char **env = calloc(environment.count + 1, sizeof(*env));
