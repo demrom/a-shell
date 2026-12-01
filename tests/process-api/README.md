@@ -65,7 +65,7 @@ Retain each engine's bridge command exit code, matrix table, and individual comm
 
 ## Root WASI to native exec
 
-The signed Simulator candidate pairs the app source with WasmKitCommand `0add74167936c0667d0e0ec96eb7753630d83b64` (WasmKit `4a403dd`).
+The signed Simulator candidate pairs the app source with WasmKitCommand `0add74167936c0667d0e0ec96eb7753630d83b64` (WasmKit `4a403dd`) and `ios_system` `52c0b09` (branch `fix/task-sw1qf.13.50-native-stdin`).
 
 Build `root-native-exec.c` as a WASI guest with the overlay's `ASHELL_WASI_IMAGE_EXEC`, `_WASI_EMULATED_GETPID`, and relative-path wrappers. Build the same source as `NativeExecWitness.framework` for the installed Simulator architecture with `-dynamiclib -framework ios_system -install_name @rpath/NativeExecWitness.framework/NativeExecWitness`. Register `native-exec-witness` with entry `native_exec_witness`, mode `file`, in the disposable app and all of its worker command dictionaries. Sign the diagnostic framework, workers, and app. Do not include the witness in the production composition.
 
@@ -193,7 +193,7 @@ From the live mini terminal, run `dash -im job-control.sh` in a fresh directory 
 
 For the signed app's stream terminal, build pristine Dash 0.5.12 with `JOBS=1`, this worktree's process overlay and the [indexed recipe](aot-dash.md). Build the blocking child with WASI SDK 34: `"$WASI_SDK_PATH/bin/clang" -Oz -I wasm-process/include -Wl,--wrap=__wasilibc_find_relpath,--wrap=__wasilibc_find_relpath_alloc tests/process-api/foreground-job.c wasm-process/cwd.c -o blocked-job.wasm`. After settling and focusing the terminal in the owned Simulator, run `bash tests/process-api/foreground-terminal.sh SIMULATOR BUNDLE wasm DASH.wasm blocked-job.wasm RECEIPTS` and repeat with `wasmkit` and a different receipts directory. `axe`, `gdate`, and `gtimeout` are host tools. The driver sends hardware Ctrl-Z only after the actual worker writes `ready`, checks status 148 and the same job PID in `Stopped` and `Running`, then requires `fg` to reap exit 42. The stop is kernel-observed; the broker synthesizes the default action for a virtual terminal whose isolated worker is in an orphaned Darwin group. This does not qualify native-child or caught `SIGTSTP`, uninstrumented loops, or an AOT image replacement.
 
-For the same signed composition, the local dependency tips are WasmKitCommand `d266a3f` and its WasmKit gitlink `4a403dd` (`fix/task-sw1qf.13.50-job-control` in each repository). The command tip already includes the TTY wiring from the diagnostic producer patch. Do not apply it a second time.
+Use the signed composition pins in the root native replacement section above. WasmKitCommand and WasmKit use `fix/task-sw1qf.13.50-job-control` in each repository. The command tip already includes the TTY wiring from the diagnostic producer patch. Do not apply it a second time.
 
 For the raw wait words, build `wait-job-state.c` with the indexed fork recipe and run `dash check.sh wait-job-state wasm` and `dash check.sh wait-job-state wasmkit`. Use the outer watchdog. A live child must not be reported as stopped; after a stop and a continue, the corresponding wait events must arrive separately before the final normal exit. A macOS C build is an independent control. The WASI fixture temporarily uses the proposed Linux-style flag values when the overlay does not publish them; `EINVAL` is a failing result, not a skip.
 
