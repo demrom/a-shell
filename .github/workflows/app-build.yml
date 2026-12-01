@@ -91,8 +91,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: holzschu/SwiftTerm
-          ref: dcbd49d7555cab5b76fd3b786a99808f6cb6f71e
+          repository: demrom/SwiftTerm
+          ref: 68066c635a52310a562be90d914360ef859577ad
           path: process-inputs/app/SwiftTerm
           persist-credentials: false
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
