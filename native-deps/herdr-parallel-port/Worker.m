@@ -188,6 +188,29 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
 }
 
 __attribute__((used, visibility("default")))
+int herdr_worker_stream_terminal(int fd, int operation, int value, void *attrs) {
+    @autoreleasepool {
+        BrokerAttachment *attachment;
+        @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
+        if (!attachment) return -ENOTTY;
+        if (fd < 0) return -EBADF;
+        if (operation < HERDR_TTY_GETPGRP && !attrs) return -EFAULT;
+        NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+        NSData *input = operation == HERDR_TTY_SETATTR
+            ? [NSData dataWithBytes:attrs length:sizeof(herdr_terminal_state)] : [NSData data];
+        __block int result = -EPIPE;
+        [[attachment proxy] streamTerminalV1:file operation:operation value:value input:input reply:^(int status, NSData *output) {
+            result = status;
+            if (!status && operation == HERDR_TTY_GETATTR) {
+                if (output.length != sizeof(herdr_terminal_state)) { result = -EPROTO; return; }
+                [output getBytes:attrs length:sizeof(herdr_terminal_state)];
+            }
+        }];
+        return result;
+    }
+}
+
+__attribute__((used, visibility("default")))
 int herdr_worker_open_null_device(int access, int *opened) {
     if (!opened) return EINVAL;
     *opened = -1;

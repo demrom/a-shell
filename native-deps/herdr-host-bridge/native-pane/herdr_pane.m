@@ -328,12 +328,7 @@ int herdr_worker_prepare_native_exec(const char *image, char *const argv[], char
 // parent's PID after waiting. lastThreadId instead names the first descendant,
 // which can be a shell blocked in ios_waitpid rather than the running command.
 // Keep native termios (which uses unsigned long on Darwin) off the guest wire.
-typedef struct {
-    uint32_t iflag, oflag, cflag, lflag;
-    uint8_t cc[20];
-    uint32_t ispeed, ospeed;
-} HerdrTerminalAttributes;
-_Static_assert(sizeof(HerdrTerminalAttributes) == HERDR_TERMIOS_SIZE && NCCS == 20, "termios wire layout");
+_Static_assert(sizeof(herdr_terminal_state) == HERDR_TERMIOS_SIZE && NCCS == 20, "termios wire layout");
 
 __attribute__((used, visibility("default")))
 int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uint32_t *device) {
@@ -351,7 +346,7 @@ int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uin
     switch (operation) {
         case HERDR_TTY_GETATTR: {
             if (!attrs) return -EFAULT;
-            HerdrTerminalAttributes result = {
+            herdr_terminal_state result = {
                 .iflag = native.c_iflag, .oflag = native.c_oflag,
                 .cflag = native.c_cflag, .lflag = native.c_lflag,
                 .ispeed = cfgetispeed(&native), .ospeed = cfgetospeed(&native),
@@ -363,7 +358,7 @@ int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uin
         case HERDR_TTY_SETATTR: {
             if (!attrs) return -EFAULT;
             if (value != TCSANOW && value != TCSADRAIN && value != TCSAFLUSH) return -EINVAL;
-            HerdrTerminalAttributes input;
+            herdr_terminal_state input;
             memcpy(&input, attrs, sizeof(input));
             // The kernel does not know our logical groups; do not change its
             // signal generation or background-output stopping policy.
