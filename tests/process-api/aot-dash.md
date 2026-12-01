@@ -2,7 +2,7 @@
 
 All receipt paths are relative to the `task-sw1qf.13.54/` receipts root.
 
-Adoption is not yet qualified. The initial Dash 0.5.13.6 build hit libc and exception-profile barriers. Pristine Dash 0.5.12 passes the signed Simulator ExtensionKit fork witnesses below; comparative timings and device verification are tracked separately.
+Adopt the AOT build lane for Dash 0.5.12 and use it for a separate zsh probe. The signed Simulator and iPhone fork witnesses pass after the shared null-device fix. This qualifies the lane, not the diagnostic app as a release. The initial Dash 0.5.13.6 build hit libc and exception-profile barriers.
 
 ## Source build
 
@@ -149,6 +149,24 @@ The follow-up preserves the 621 package's resources, `ios_system`, and native Da
 | `wasmkit` | 424.177 | `/dev/null`: EPERM | 10529.819 | 196.395 |
 | WebView `wasm` | 131.685 | `/dev/null`: EPERM | 13454.666 | 379.433 |
 
-Each numeric cell is the median of 20 validated runs after warm-up. All nine warm-ups and all 180 measured runs behind the numeric cells had status 0, exact `ok` stdout and empty stderr. Native Dash results above are from 621, not a rerun on 622. The guest background warm-ups each returned 2 with empty stdout and `cannot open /dev/null: Operation not permitted`; there are no valid background medians. The combined AOT PID/wait/pipe witness also returned 2 before validating the child status. Dash 0.5.12 `src/jobs.c` opens the null device for the first background child when job control is disabled. The foreground pipeline and substitution now pass, so this is a narrower blocker than 621's worker-admission failure. Do not adopt 622 or start the zsh lane until the shared runtime supports this ordinary background stdin open on iPhone and a repeat confirms PID, wait, and inherited pipes there.
+Each numeric cell is the median of 20 validated runs after warm-up. All nine warm-ups and all 180 measured runs behind the numeric cells had status 0, exact `ok` stdout and empty stderr. Native Dash results above are from 621, not a rerun on 622. The guest background warm-ups each returned 2 with empty stdout and `cannot open /dev/null: Operation not permitted`; there are no valid background medians. The combined AOT PID/wait/pipe witness also returned 2 before validating the child status. Dash 0.5.12 `src/jobs.c` opens the null device for the first background child when job control is disabled. The foreground pipeline and substitution now pass, so this is a narrower blocker than 621's worker-admission failure. Do not adopt 622: the shared runtime needs an exact null-device open. Build 623 below retests that specific failure.
 
 After 622, restore again returned 2.2.2 (585) in two independent installed-app queries, `DASHBASELINE585_622_OK` verified the restored terminal, and the lease was released. Receipts: `follow-up-merge-check/` (`signed-diff.txt`, `device-size-622.tsv`, `size-622-diff.txt`, `622.signed.sha256`, `installed-622.json`, `launch-622.json`, `final-622-readback`, `585-readback-1.json`, `585-readback-2.json`, `585-health-review.typed.json`).
+
+## Physical iPhone: signed build 623 (fixed null device)
+
+Build 623 keeps the embedded Dash image and the resources, native Dash and `ios_system` from 622. The shared WASI runtime opens exactly `/dev/null` from the root preopen through a lease-bound request; it sends only the access mode, not a guest-supplied path. The signed Simulator `null-device.c` fixture passed both `wasmkit` and `wasm` inside fresh workers, covering all three access modes, EOF and discarded writes; the unchanged Simulator also passes this fixture. The behavioral RED is the physical 622 run.
+
+| Engine | `true & wait` median (ms) | Valid samples |
+| --- | ---: | ---: |
+| `wasm-aot` | 62.546 | 20 |
+| `wasmkit` | 95.285 | 20 |
+| WebView `wasm` | 175.792 | 20 |
+
+All 60 measured runs and three warm-ups had status 0, exact `ok` stdout and empty stderr. The signed 623 AOT Dash witness returned status 0 and empty stderr, observed logical PID 129 in `$!`, reaped exit status 37 and read `P` from an inherited pipe. The CPU, substitution and pipeline medians above are from 622, not 623. The native background and pipeline controls did not produce valid medians; this comparison does not claim those rows passed.
+
+After the trial, 2.2.2 (585) was restored and confirmed by two independent installed-app queries. The terminal printed `DASHBASELINE585_623_OK` and the lease was released.
+
+Use the same lane to probe unmodified permissively licensed zsh sources, excluding GPL shell functions. First establish a stock-SDK build and qualify the indexed image on both WASM interpreters. Then link the image through wasm2c and require signed F1/F2, background/pipe and PID/wait witnesses on Simulator and iPhone before embedding zsh. Keep Bash as a pkg WASM guest, not linked into the app.
+
+Receipts: `null-device-623/` (`623.signed.sha256`, `installed-623.json`, `launch-623.json`, `final-623-readback`, `background-623.tsv`, `585-readback-1.json`, `585-readback-2.json`, `585-health-review.typed.json`).
