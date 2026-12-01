@@ -65,7 +65,7 @@ Retain each engine's bridge command exit code, matrix table, and individual comm
 
 ## Root WASI to native exec
 
-The signed Simulator candidate pairs the app source with WasmKitCommand `0add74167936c0667d0e0ec96eb7753630d83b64` (WasmKit `4a403dd`) and `ios_system` `52c0b09` (branch `fix/task-sw1qf.13.50-native-stdin`).
+Reproduce the signed Simulator candidate with WasmKitCommand `12c1ef3a414c264850822d9405e128ebeb4b6157` (WasmKit `1419ebad6117a8c11c47c471ff50ab93380d180a`) and `ios_system` `52c0b09` (branch `fix/task-sw1qf.13.50-native-stdin`). The updated WasmKit pins preserve the qualified source trees; only commit metadata and the gitlink changed.
 
 Build `root-native-exec.c` as a WASI guest with the overlay's `ASHELL_WASI_IMAGE_EXEC`, `_WASI_EMULATED_GETPID`, and relative-path wrappers. Build the same source as `NativeExecWitness.framework` for the installed Simulator architecture with `-dynamiclib -framework ios_system -install_name @rpath/NativeExecWitness.framework/NativeExecWitness`. Register `native-exec-witness` with entry `native_exec_witness`, mode `file`, in the disposable app and all of its worker command dictionaries. Sign the diagnostic framework, workers, and app. Do not include the witness in the production composition.
 
