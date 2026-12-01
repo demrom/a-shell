@@ -29,6 +29,8 @@ pid_t getsid(pid_t);
 pid_t setsid(void);
 pid_t tcgetpgrp(int);
 int tcsetpgrp(int, pid_t);
+char *ttyname(int);
+int ttyname_r(int, char *, size_t);
 
 #ifdef __cplusplus
 }

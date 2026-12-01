@@ -1,7 +1,9 @@
 #include <ashell/process.h>
 #include <errno.h>
 #include <stddef.h>
+#include <string.h>
 #include <termios.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(struct termios) == 44 && offsetof(struct termios, c_ispeed) == 36,
                "ashell_v1 termios wire layout");
@@ -27,3 +29,22 @@ int tcsetattr(int fd, int action, const struct termios *attrs) {
 
 pid_t tcgetpgrp(int fd) { return tty(ASHELL_TTY_GETPGRP, fd, 0, NULL); }
 int tcsetpgrp(int fd, pid_t group) { return tty(ASHELL_TTY_SETPGRP, fd, group, NULL); }
+
+#define GUEST_TTY_NAME "/dev/tty"
+
+int ttyname_r(int fd, char *name, size_t length) {
+    struct termios attrs;
+    if (tcgetattr(fd, &attrs) != 0) return errno;
+    if (length < sizeof(GUEST_TTY_NAME)) return ERANGE;
+    if (!name) return EFAULT;
+    memcpy(name, GUEST_TTY_NAME, sizeof(GUEST_TTY_NAME));
+    return 0;
+}
+
+char *ttyname(int fd) {
+    static char name[sizeof(GUEST_TTY_NAME)];
+    int result = ttyname_r(fd, name, sizeof(name));
+    if (result == 0) return name;
+    errno = result;
+    return NULL;
+}
