@@ -120,6 +120,7 @@ static int observe_job_state(RemotePane *pane) {
 }
 
 @class SpawnBroker;
+static NSData *terminal_stream_identity(int fd);
 static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, NSFileHandle *, NSFileHandle *, BOOL, int (^)(void), void (^)(SpawnBroker *));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
@@ -172,6 +173,7 @@ static pid_t reserve_broker_pid(void) {
 @property(nonatomic) pid_t terminalSession, foregroundGroup;
 @property(nonatomic, strong) NSNumber *terminalDevice;
 @property(nonatomic, copy) NSArray<NSData *> *terminalStreams;
+@property(nonatomic, copy) NSData *commandTerminalInput;
 @property(nonatomic) herdr_terminal_state terminalAttributes;
 @end
 @implementation ProcessDomain
@@ -507,6 +509,22 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         self.namedInputDirectory = directory;
         self.namedInputs = inputs;
     }
+}
+- (void)commandTerminalV1:(NSFileHandle *)input attach:(BOOL)attach reply:(void (^)(int))reply {
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    ProcessDomain *domain = self.processDomain;
+    if (!connection || connection != self.leaseConnection || connection.processIdentifier != self.leasePID ||
+        self.process != self.rootProcess || !domain) { reply(ESRCH); return; }
+    NSData *identity = terminal_stream_identity(input.fileDescriptor);
+    if (!identity) { reply(ENOTTY); return; }
+    int error = 0;
+    @synchronized (domain) {
+        if (!domain.terminalStreams || !self.process.processAdmitted) error = ENOTTY;
+        else if (attach && domain.commandTerminalInput) error = EBUSY;
+        else if (!attach && ![domain.commandTerminalInput isEqual:identity]) error = ESRCH;
+        else domain.commandTerminalInput = attach ? identity : nil;
+    }
+    reply(error);
 }
 - (void)streamTerminalV1:(NSFileHandle *)file operation:(int)operation value:(int)value
                     input:(NSData *)input reply:(void (^)(int, NSData *))reply {
@@ -1157,7 +1175,22 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         if (pane.probeDirectory && rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;
         // A claimed PID is not authority to observe a different OS process.
-        if (!error && lease && pane.connection.processIdentifier != workerPid) error = EPROTO;
+        BOOL interactive = !argv && options->tty && !separate;
+        if (!error && (lease || interactive) && pane.connection.processIdentifier != workerPid) error = EPROTO;
+        if (!error && interactive) {
+            error = EPIPE;
+            [pane.proxy copyLogicalTerminalV1:pane.request reply:^(int code, NSFileHandle *input, NSFileHandle *output) {
+                error = code;
+                if (error || (!input && !output)) return;
+                if (!input || !output) { error = EPROTO; return; }
+                SpawnBroker *owner = pane.connection.exportedObject;
+                if (![owner isKindOfClass:SpawnBroker.class]) { error = EPROTO; return; }
+                owner.leaseConnection = pane.connection;
+                owner.leasePID = workerPid;
+                error = -herdr_host_attach_terminal((__bridge void *)owner, fd, output.fileDescriptor, -1, input.fileDescriptor);
+                if (!error) owner.process.executor = pane;
+            }];
+        }
         if (!error) {
             void (^onExit)(int) = nil;
             if (lease) onExit = ^(int status) {
@@ -1446,7 +1479,7 @@ int herdr_host_stream_terminal(void *scope, int fd, int operation, int value, vo
     NSData *identity = terminal_stream_identity(fd);
     if (!identity || !domain) return -ENOTTY;
     @synchronized (domain) {
-        if (![domain.terminalStreams containsObject:identity] ||
+        if ((![domain.terminalStreams containsObject:identity] && ![domain.commandTerminalInput isEqual:identity]) ||
             !broker.process.processAdmitted || broker.process.session != domain.terminalSession) return -ENOTTY;
         switch (operation) {
             case HERDR_TTY_GETATTR: {

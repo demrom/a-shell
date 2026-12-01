@@ -79,6 +79,7 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
 - (void)preparePaneV1:(NSUUID *)request command:(NSString *)command cwd:(NSData *)cwd home:(NSData *)home documents:(NSData *)documents probe:(NSString *)probe env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separateStderr reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)prepareRegisteredPaneV2:(NSUUID *)request image:(NSString *)image pid:(pid_t)pid argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots executable:(NSFileHandle * _Nullable)executable continuation:(NSFileHandle * _Nullable)continuation reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
 - (void)prepareNativePaneV1:(NSUUID *)request image:(NSString *)image pid:(pid_t)logicalPID argv:(NSArray<NSString *> *)argv cwd:(NSData *)cwd directory:(NSFileHandle *)directory env:(NSArray<NSString *> *)env handles:(NSArray<NSFileHandle *> *)handles slots:(NSData *)slots setup:(NSData *)setup reply:(void (^)(int, NSFileHandle *, NSFileHandle *, int))reply;
+- (void)copyLogicalTerminalV1:(NSUUID *)request reply:(void (^)(int, NSFileHandle * _Nullable, NSFileHandle * _Nullable))reply;
 - (void)bindBrokerEndpointV2:(NSUUID *)request endpoint:(NSXPCListenerEndpoint *)endpoint mask:(int)mask priority:(NSNumber *)priority ignoreHup:(BOOL)ignoreHup reply:(void (^)(int))reply;
 - (void)processResourceV1:(NSUUID *)request operation:(int)operation value:(int)value reply:(void (^)(int))reply;
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply;
@@ -120,6 +121,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)reapPidV1:(pid_t)pid reply:(void (^)(int, int))reply;
 - (void)reapPidUsageV1:(pid_t)pid reply:(void (^)(int, int, NSData *))reply;
 - (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply;
+- (void)commandTerminalV1:(NSFileHandle *)input attach:(BOOL)attach reply:(void (^)(int))reply;
 - (void)streamTerminalV1:(NSFileHandle *)file operation:(int)operation value:(int)value input:(NSData *)input reply:(void (^)(int, NSData *))reply;
 // Fixed device, not a path lookup. Only O_RDONLY, O_WRONLY and O_RDWR are accepted.
 - (void)openNullDeviceV1:(int)access reply:(void (^)(int, NSFileHandle * _Nullable))reply;

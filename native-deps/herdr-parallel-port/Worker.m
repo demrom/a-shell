@@ -190,25 +190,40 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
 }
 
 __attribute__((used, visibility("default")))
+int herdr_worker_command_terminal(int fd, bool attach) {
+    @autoreleasepool {
+        id<HerdrSpawnBrokerWire> broker;
+        @synchronized (BrokerAttachment.class) { broker = spawnBroker; }
+        if (!broker) return EPIPE;
+        NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+        __block int result = EPIPE;
+        [broker commandTerminalV1:file attach:attach reply:^(int status) { result = status; }];
+        return result;
+    }
+}
+
+__attribute__((used, visibility("default")))
 int herdr_worker_stream_terminal(int fd, int operation, int value, void *attrs) {
     @autoreleasepool {
         BrokerAttachment *attachment;
-        @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
-        if (!attachment) return -ENOTTY;
+        id<HerdrSpawnBrokerWire> fallback;
+        @synchronized (BrokerAttachment.class) { attachment = boundBroker; fallback = spawnBroker; }
+        id<HerdrSpawnBrokerWire> broker = attachment ? [attachment proxy] : fallback;
+        if (!broker) return -ENOTTY;
         if (fd < 0) return -EBADF;
         if (operation < HERDR_TTY_GETPGRP && !attrs) return -EFAULT;
         NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
         NSData *input = operation == HERDR_TTY_SETATTR
             ? [NSData dataWithBytes:attrs length:sizeof(herdr_terminal_state)] : [NSData data];
         __block int result = -EPIPE;
-        [[attachment proxy] streamTerminalV1:file operation:operation value:value input:input reply:^(int status, NSData *output) {
+        [broker streamTerminalV1:file operation:operation value:value input:input reply:^(int status, NSData *output) {
             result = status;
             if (!status && operation == HERDR_TTY_GETATTR) {
                 if (output.length != sizeof(herdr_terminal_state)) { result = -EPROTO; return; }
                 [output getBytes:attrs length:sizeof(herdr_terminal_state)];
             }
         }];
-        return result;
+        return !attachment && result == -ESRCH ? -ENOTTY : result;
     }
 }
 
@@ -882,6 +897,15 @@ static int set_hangup_ignored(BOOL ignored) {
         }
     }
     reply(result);
+}
+- (void)copyLogicalTerminalV1:(NSUUID *)request reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    int input = -1, output = -1;
+    int error;
+    @synchronized (self) {
+        error = [_request isEqual:request] ? herdr_worker_pane_copy_logical_terminal(_pane, &input, &output) : ESRCH;
+    }
+    reply(error, input < 0 ? nil : [[NSFileHandle alloc] initWithFileDescriptor:input closeOnDealloc:YES],
+        output < 0 ? nil : [[NSFileHandle alloc] initWithFileDescriptor:output closeOnDealloc:YES]);
 }
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
     int error;
