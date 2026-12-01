@@ -9,6 +9,10 @@ int main(int argc, char **argv) {
     struct termios original, changed, observed;
     if (tcgetattr(-1, &original) != -1 || errno != EBADF) return 1;
     if (tcgetpgrp(-1) != -1 || errno != EBADF) return 2;
+    char name[sizeof("/dev/tty")];
+    if (ttyname_r(-1, name, sizeof(name)) != EBADF) return 14;
+    errno = 0;
+    if (ttyname(-1) != NULL || errno != EBADF) return 15;
     if (argc == 2 && !strcmp(argv[1], "-")) {
         int result = tcgetattr(STDIN_FILENO, &original);
         if (result != -1 || errno != ENOTTY) {
@@ -20,6 +24,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "tcgetpgrp on redirected stdin: result=%d errno=%d\n", result, errno);
             return 4;
         }
+        if (ttyname_r(STDIN_FILENO, name, sizeof(name)) != ENOTTY) return 16;
+        errno = 0;
+        if (ttyname(STDIN_FILENO) != NULL || errno != ENOTTY) return 17;
         puts("process-tty-redirect-ok");
         return 0;
     }
@@ -39,6 +46,10 @@ int main(int argc, char **argv) {
     int status = tcgetattr(STDOUT_FILENO, &observed);
     if (tcsetattr(STDIN_FILENO, TCSANOW, &original) != 0 || status != 0 ||
         observed.c_lflag != changed.c_lflag) return 11;
+    if (ttyname_r(STDIN_FILENO, name, sizeof(name) - 1) != ERANGE) return 18;
+    if (ttyname_r(STDIN_FILENO, name, sizeof(name)) || strcmp(name, "/dev/tty")) return 19;
+    const char *alias = ttyname(STDOUT_FILENO);
+    if (!alias || strcmp(alias, name)) return 20;
     puts("process-tty-ok");
     return 0;
 }

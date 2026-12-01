@@ -308,8 +308,8 @@ try {
 }
 assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
 const expected = {
-    tty: ['process-tty-ok\n', Array(9).fill('tty')],
-    'tty-redirect': ['process-tty-redirect-ok\n', Array(2).fill('tty')],
+    tty: ['process-tty-ok\n', Array(12).fill('tty')],
+    'tty-redirect': ['process-tty-redirect-ok\n', Array(4).fill('tty')],
     identity: ['process-identity-ok\n', Array(18).fill('identity')],
     'identity-same': ['process-identity-ok\n', Array(18).fill('identity')],
     dup: ['process-dup-ok\n', ['pipe', 'pipe', 'close', 'dup', 'dup', 'close', 'close', 'dup', 'close', 'write', 'close', 'read', 'read', 'close', 'close']],
