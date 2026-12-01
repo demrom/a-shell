@@ -1411,6 +1411,25 @@ int herdr_pane_interrupt(void *job) {
     [pane.proxy interrupt:^(int error) { result = error; }];
     return result;
 }
+static void hangup_logical_terminal(RemotePane *pane) {
+    SpawnBroker *broker = pane.connection.exportedObject;
+    ProcessDomain *domain = [broker isKindOfClass:SpawnBroker.class] ? broker.processDomain : nil;
+    pid_t foreground = 0;
+    @synchronized (domain) {
+        if (domain.terminalStreams && broker.rootProcess.executor == pane && domain.foregroundGroup > 0) {
+            foreground = domain.foregroundGroup;
+            // A pane hangs up once even if cancel is followed by release.
+            domain.foregroundGroup = 0;
+        }
+    }
+    if (!foreground || [broker processControl:HERDR_PROCESS_SIGNAL target:-foreground value:SIGHUP]) return;
+    // Give caught handlers time to finish, but do not keep the worker lease
+    // forever when nohup, SIG_IGN or a handler chooses to keep running.
+    // Do not query the worker while closing it. It may be inside the handler
+    // or unable to service XPC; the stream itself reports when it has closed.
+    struct pollfd stream = {.fd = pane.output.fileDescriptor, .events = 0};
+    (void)poll(&stream, 1, 250);
+}
 static void terminate_stopped_executor(RemotePane *pane) {
     @synchronized (pane) {
         if (!observe_job_state(pane) && (pane.kernelStopped || pane.kernelStopRequested)) kill(pane.kernelPID, SIGKILL);
@@ -1419,6 +1438,7 @@ static void terminate_stopped_executor(RemotePane *pane) {
 int herdr_pane_cancel(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane) return EINVAL;
+    hangup_logical_terminal(pane);
     terminate_stopped_executor(pane);
     pane.cancelled = YES;
     pane.interrupted = YES;
@@ -1429,6 +1449,7 @@ int herdr_pane_cancel(void *job) {
 void herdr_pane_release(void *job) {
     if (!job) return;
     RemotePane *pane = (__bridge_transfer RemotePane *)job;
+    if (!pane.cancelled) hangup_logical_terminal(pane);
     if (pane.retireBroker) pane.retireBroker();
     terminate_stopped_executor(pane);
     [pane.proxy releasePane];
