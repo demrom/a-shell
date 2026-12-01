@@ -285,6 +285,11 @@ static int32_t wait_for_readiness(int32_t child, uint32_t flags, int32_t *status
     return ashell_process_wait(child, flags, status);
 }
 
+void ashell_signal_watch_fork(void) {
+    // A parent can suspend for SIGCHLD before its first call to waitpid.
+    if (ashell_signal_watch_child) ashell_signal_watch_child(-1, 0, wait_for_readiness);
+}
+
 pid_t waitpid(pid_t child, int *status, int options) {
     if (options & ~(WNOHANG | WUNTRACED | WCONTINUED)) {
         errno = EINVAL;

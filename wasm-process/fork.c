@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <unistd.h>
 
+#include "process-signals.h"
+
 static int fork_child;
 
 static pid_t process_control(int operation, pid_t target, int value) {
@@ -46,6 +48,7 @@ pid_t fork(void) {
         return -1;
     }
     if (result == 0) fork_child = 1;
+    else if (ashell_signal_watch_fork) ashell_signal_watch_fork();
     return result;
 }
 
