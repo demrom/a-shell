@@ -454,7 +454,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     if (continuation && NSXPCConnection.currentConnection) { reply(ENOTSUP, nil, nil); return; }
     int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error && continuation && (!executable ||
-        (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"]))) error = EINVAL;
+        (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"] && ![image isEqualToString:@"wasm-aot"]))) error = EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
     if (!error) error = herdr_decode_process_descriptors(handles, slots, NULL);
@@ -1128,6 +1128,12 @@ __attribute__((used, visibility("default")))
 int herdr_host_prepare_indexed_jsc_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
     return prepare_host_indexed_fork(scope, "wasm-jsc", argv, cwd, executable, continuation, envp, descriptors, count, metadata, size, out);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_prepare_indexed_aot_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+    return prepare_host_indexed_fork(scope, "wasm-aot", argv, cwd, executable, continuation, envp, descriptors, count, metadata, size, out);
 }
 
 __attribute__((used, visibility("default"))) int herdr_host_commit_registered_child(void *handle, pid_t *pid) {
