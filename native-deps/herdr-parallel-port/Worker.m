@@ -228,6 +228,12 @@ int herdr_worker_stream_terminal(int fd, int operation, int value, void *attrs) 
     }
 }
 
+__attribute__((used, visibility("default")))
+int herdr_worker_is_logical_terminal(int fd) {
+    herdr_terminal_state state;
+    return herdr_worker_stream_terminal(fd, HERDR_TTY_GETATTR, 0, &state) == 0;
+}
+
 // ios_system POSIX shims share the broker's terminal state with both WASI engines.
 __attribute__((used, visibility("default")))
 int ashell_worker_native_terminal_control(int fd, int operation, int value, struct termios *attrs) {
