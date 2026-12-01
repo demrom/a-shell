@@ -1169,26 +1169,35 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (!argv) for (size_t i = 0; i < env_count; i++)
             if (!strcmp(envp[i], "HERDR_IOS_PTY=1")) wants_pty = 1;
         // Only a parked extension command, never a legacy app-thread pane,
-        // can own a Simulator kernel terminal for its whole process.
-        job->kernel_pty = TARGET_OS_SIMULATOR && wants_pty && admission == PANE_PARKED;
+        // can own a controlling terminal for its whole process.
+        job->kernel_pty = wants_pty && admission == PANE_PARKED;
         if (wants_pty) {
             struct winsize size = {.ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows};
-            if (openpty(&fds[0], &fds[1], NULL, NULL, &size)) {
-                error = errno;
-                NSLog(@"Herdr pane: openpty failed errno=%d (%s)", error, strerror(error));
-                if (error != EPERM || job->kernel_pty) goto failed;
-                // Sandboxed devices may deny PTYs. Keep the existing socket transport
-                // explicit and let Dash print its non-TTY prompt; never claim PTY semantics.
-                wants_pty = 0;
+            const char *operation = "openpty";
+            error = openpty(&fds[0], &fds[1], NULL, NULL, &size) ? errno : 0;
+            if (!error && job->kernel_pty) {
+                operation = "TIOCSCTTY";
+                if (ioctl(fds[1], TIOCSCTTY, 0)) {
+                    error = errno;
+                    close(fds[0]); close(fds[1]);
+                }
+            }
+            if (error) {
+                NSLog(@"Herdr pane: %s failed errno=%d (%s)", operation, error, strerror(error));
+                if (error != EPERM || (TARGET_OS_SIMULATOR && job->kernel_pty)) goto failed;
+                // A sandbox refusal remains a socket pane, not a controlling tty.
+                wants_pty = job->kernel_pty = 0;
                 for (size_t i = 0; i < env_count; i++)
                     if (!strcmp(job->env[i], "HERDR_IOS_PTY=1"))
                         memcpy(job->env[i], "HERDR_IOS_PTY=0", sizeof("HERDR_IOS_PTY=0"));
-                NSLog(@"Herdr pane: using socket transport; kernel PTY signals and ioctls unavailable");
             } else job->is_pty = 1;
         }
         if (!wants_pty && socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { error = errno; goto failed; }
         peer = fds[0];
         int child = fds[1];
+        if (admission == PANE_PARKED && !argv && setenv("HERDR_IOS_PTY", job->kernel_pty ? "1" : "0", 1)) {
+            error = errno; close(child); goto failed;
+        }
         if (job->is_pty) {
             struct termios settings;
             if (tcgetattr(child, &settings)) { error = errno; close(child); goto failed; }
@@ -1242,11 +1251,9 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (error) goto failed;
         if (job->kernel_pty) {
             int slave = fileno(job->streams[0]);
-            // Darwin permits TIOCSCTTY only for a session leader. Check
-            // foreground ownership against the real PID, not ios_system's
-            // broker-scoped getpid/getpgrp wrappers before a lease is bound.
+            // Check against the real PID, not ios_system's broker-scoped
+            // getpid/getpgrp wrappers, before a lease is bound.
             pid_t pid = NSProcessInfo.processInfo.processIdentifier;
-            if (ioctl(slave, TIOCSCTTY, 0)) { error = errno; goto failed; }
             pid_t foreground = tcgetpgrp(slave);
             if (foreground != pid) { error = foreground < 0 ? errno : EIO; goto failed; }
             NSLog(@"Herdr pane: controlling PTY sid=%d foreground=%d", pid, foreground);

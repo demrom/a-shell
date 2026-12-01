@@ -388,7 +388,6 @@ __attribute__((used, visibility("default"))) void herdr_worker_release_registere
     @autoreleasepool { (void)(__bridge_transfer HerdrRegisteredChild *)handle; }
 }
 
-#if TARGET_OS_SIMULATOR
 static void release_pane_wasi(void *job) { herdr_worker_release_registered_child(job); }
 
 static int run_pane_wasi(const char *engine, int argc, char **argv) {
@@ -463,7 +462,6 @@ __attribute__((used, visibility("default"))) int herdr_pane_wasm(int argc, char 
 __attribute__((used, visibility("default"))) int herdr_pane_wasmkit(int argc, char **argv) {
     return run_pane_wasi("wasmkit", argc, argv);
 }
-#endif
 
 @interface BrokerRemoteChild : NSObject
 @property(nonatomic, strong) id<HerdrSpawnBrokerWire> fallback;
@@ -798,21 +796,16 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     const char *locale = setlocale(LC_CTYPE, "UTF-8");
     if (!locale) { [self releasePane]; reply(EINVAL, nil, nil, getpid()); return; }
     NSLog(@"Herdr worker locale: real_pid=%d ctype=%s", getpid(), locale);
-    // Keep the device socket route. Only isolated interactive Simulator panes
-    // that explicitly request a PTY can acquire a kernel controlling terminal.
-    BOOL kernelTTY = NO;
-#if TARGET_OS_SIMULATOR
-    kernelTTY = tty && !separateStderr && [env containsObject:@"HERDR_IOS_PTY=1"];
-    if (kernelTTY) {
+    BOOL interactivePane = tty && !separateStderr && [env containsObject:@"HERDR_IOS_PTY=1"];
+    // Image ownership and command lookup do not depend on the pane transport.
+    if (interactivePane) {
         replaceCommand(@"wasm", @"herdr_pane_wasm", false);
         replaceCommand(@"wasmkit", @"herdr_pane_wasmkit", false);
     }
-#endif
-    if (setenv("HERDR_IOS_PTY", kernelTTY ? "1" : "0", 1)) { int error = errno; [self releasePane]; reply(error, nil, nil, getpid()); return; }
     const char **values = calloc(env.count + 5, sizeof(char *));
     if (!values) { [self releasePane]; reply(ENOMEM, nil, nil, getpid()); return; }
     for (NSUInteger i = 0; i < env.count; i++)
-        values[i] = [env[i] hasPrefix:@"HERDR_IOS_PTY="] ? (kernelTTY ? "HERDR_IOS_PTY=1" : "HERDR_IOS_PTY=0") :
+        values[i] = [env[i] hasPrefix:@"HERDR_IOS_PTY="] ? (interactivePane ? "HERDR_IOS_PTY=1" : "HERDR_IOS_PTY=0") :
             [env[i] hasPrefix:@"LC_CTYPE="] ? "LC_CTYPE=UTF-8" : env[i].UTF8String;
     NSString *identity = [NSString stringWithFormat:@"HERDR_WORKER_PID=%d", getpid()];
     values[env.count] = identity.UTF8String;

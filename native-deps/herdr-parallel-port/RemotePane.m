@@ -9,15 +9,12 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <termios.h>
-#include <TargetConditionals.h>
-#if TARGET_OS_SIMULATOR
-#include <sys/proc.h>
-#include <sys/sysctl.h>
-#endif
 #include <unistd.h>
 
 // Same transaction in both binaries; distinct ObjC class names also let the
@@ -63,12 +60,11 @@ static void log_host_library(const char *phase) {
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic) BOOL wasPreparedAsWASI;
-#if TARGET_OS_SIMULATOR
 @property(nonatomic) pid_t kernelPID;
+@property(nonatomic) int kernelIdentityError;
 @property(nonatomic) struct timeval kernelStart;
-@property(nonatomic) BOOL kernelStopped, continuedPending;
+@property(nonatomic) BOOL kernelStopped, kernelStopRequested, continuedPending;
 @property(nonatomic) int stoppedPending, logicalStopSignal;
-#endif
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
 @property(nonatomic, copy) NSString *probeDirectory;
 @end
@@ -88,7 +84,6 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-#if TARGET_OS_SIMULATOR
 static int executor_info(pid_t pid, struct kinfo_proc *info) {
     int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
     size_t size = sizeof(*info);
@@ -102,6 +97,7 @@ static int executor_info(pid_t pid, struct kinfo_proc *info) {
 static int observe_job_state(RemotePane *pane) {
     struct kinfo_proc info = {0};
     if (pane.executorExit || pane.cancelled || pane.interrupted) return ESRCH;
+    if (pane.kernelIdentityError) return pane.kernelIdentityError;
     int error = executor_info(pane.kernelPID, &info);
     if (error) return error;
     struct timeval expected = pane.kernelStart;
@@ -116,12 +112,12 @@ static int observe_job_state(RemotePane *pane) {
         }
         pane.logicalStopSignal = 0;
     } else if (!stopped && pane.kernelStopped) {
+        pane.kernelStopRequested = NO;
         pane.continuedPending = YES;
     }
     pane.kernelStopped = stopped;
     return 0;
 }
-#endif
 
 @class SpawnBroker;
 static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, NSFileHandle *, NSFileHandle *, BOOL, int (^)(void), void (^)(SpawnBroker *));
@@ -333,7 +329,6 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     }
     if (operation == HERDR_PROCESS_WAIT_JOB_EVENT) {
         if (target <= 0 || !value || (value & ~12)) return -EINVAL;
-#if TARGET_OS_SIMULATOR
         RemotePane *pane;
         @synchronized (domain) {
             BrokerChild *child = [domain.processes objectForKey:@(target)];
@@ -355,9 +350,6 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             }
         }
         return 0;
-#else
-        return -ENOTSUP;
-#endif
     }
     NSMutableArray<RemotePane *> *targets = [NSMutableArray new];
     BOOL selfSignal = NO;
@@ -405,35 +397,36 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     int failure = selfSignal ? (value ? ENOTSUP : 0) : ESRCH;
     for (RemotePane *pane in targets) {
         __block int error = ESRCH;
-#if TARGET_OS_SIMULATOR
         BOOL virtualStop;
         @synchronized (domain) {
-            // A Simulator extension is an orphaned kernel process group. The
-            // kernel discards default TSTP there; implement its default stop
-            // in the broker-owned WASI terminal. Do not change native PTYs.
+            // A dedicated extension can be in an orphaned kernel process
+            // group, where Darwin discards default TSTP. The broker owns the
+            // WASI stream terminal's default action, not native PTY signals.
             virtualStop = value == SIGTSTP && domain.terminalStreams && pane.wasPreparedAsWASI;
         }
-#endif
-        if (value == SIGSTOP || value == SIGCONT
-#if TARGET_OS_SIMULATOR
-            || value == SIGKILL || virtualStop
-#endif
-        ) {
-#if TARGET_OS_SIMULATOR
-            @synchronized (pane) {
+        @synchronized (pane) {
+            BOOL useWorker = YES;
+            if (value == SIGSTOP || value == SIGCONT || value == SIGKILL || virtualStop) {
+                // A stopped extension cannot answer XPC, so send job-control
+                // signals only to the authenticated, generation-checked PID.
                 error = observe_job_state(pane);
                 if (!error) {
                     const int nativeSignal = virtualStop ? SIGSTOP : value;
                     if (kill(pane.kernelPID, nativeSignal)) error = errno;
-                    else if (virtualStop && !pane.kernelStopped) pane.logicalStopSignal = SIGTSTP;
-                    else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
+                    else if (nativeSignal == SIGSTOP) {
+                        pane.kernelStopRequested = YES;
+                        if (virtualStop && !pane.kernelStopped) pane.logicalStopSignal = SIGTSTP;
+                    } else if (nativeSignal == SIGCONT) {
+                        pane.kernelStopRequested = NO;
+                        if (!pane.kernelStopped) pane.logicalStopSignal = 0;
+                    } else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
                 }
+                // Keep the existing lease's self-kill route if the sandbox
+                // refuses a host syscall and the worker can still answer XPC.
+                useWorker = value == SIGKILL && error && !pane.kernelStopped && !pane.kernelStopRequested &&
+                    !pane.executorExit && !pane.cancelled && !pane.interrupted;
             }
-#else
-            error = ENOTSUP; // XPC cannot resume a stopped extension.
-#endif
-        } else {
-            @synchronized (pane) {
+            if (useWorker) {
                 [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
                 // Probes and default stop/ignore signals must not replace a death fallback.
                 if (!error && value && value != SIGSTOP && value != SIGCONT && value != SIGTSTP &&
@@ -1180,13 +1173,12 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         }
         if (!error && lease) {
             lease.leasePID = workerPid;
-#if TARGET_OS_SIMULATOR
             struct kinfo_proc info = {0};
-            if (!executor_info(workerPid, &info)) {
+            pane.kernelIdentityError = executor_info(workerPid, &info);
+            if (!pane.kernelIdentityError) {
                 pane.kernelStart = info.kp_proc.p_starttime;
                 pane.kernelPID = workerPid;
             }
-#endif
             pane.retireBroker = ^{ [lease closeAttachments]; };
             NSXPCListenerEndpoint *endpoint = [lease openAttachments];
             error = EPIPE;
@@ -1355,11 +1347,9 @@ int herdr_pane_interrupt(void *job) {
     return result;
 }
 static void terminate_stopped_executor(RemotePane *pane) {
-#if TARGET_OS_SIMULATOR
     @synchronized (pane) {
-        if (!observe_job_state(pane) && pane.kernelStopped) kill(pane.kernelPID, SIGKILL);
+        if (!observe_job_state(pane) && (pane.kernelStopped || pane.kernelStopRequested)) kill(pane.kernelPID, SIGKILL);
     }
-#endif
 }
 int herdr_pane_cancel(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
