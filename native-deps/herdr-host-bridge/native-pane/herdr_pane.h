@@ -140,14 +140,24 @@ pid_t herdr_worker_logical_pid(void);
 enum { HERDR_PROCESS_GETPID, HERDR_PROCESS_GETPPID, HERDR_PROCESS_GETPGID,
        HERDR_PROCESS_SETPGID, HERDR_PROCESS_GETSID, HERDR_PROCESS_SETSID, HERDR_PROCESS_SIGNAL,
        HERDR_PROCESS_UMASK, HERDR_PROCESS_GETPRIORITY, HERDR_PROCESS_SETPRIORITY,
-       HERDR_PROCESS_IGNORE_HUP, HERDR_PROCESS_SPAWN_SIGNAL_STATE,
-       HERDR_PROCESS_TTY_GETPGRP = 13, HERDR_PROCESS_TTY_SETPGRP };
+       HERDR_PROCESS_IGNORE_HUP, HERDR_PROCESS_SPAWN_SIGNAL_STATE, HERDR_PROCESS_SIGNAL_POLL,
+       HERDR_PROCESS_TTY_GETPGRP = 13, HERDR_PROCESS_TTY_SETPGRP,
+       HERDR_PROCESS_WAIT_JOB_EVENT };
 
 // process_tty uses this adapter after resolving a guest fd. The group operations
 // return a device identity for the broker, never a Darwin process group.
 #define HERDR_TERMIOS_SIZE 44
+typedef struct {
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t cc[20];
+    uint32_t ispeed, ospeed;
+} herdr_terminal_state;
 enum { HERDR_TTY_GETATTR, HERDR_TTY_SETATTR, HERDR_TTY_GETPGRP, HERDR_TTY_SETPGRP };
 int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uint32_t *device);
+// Attach only the actual app terminal streams, not a guest-selected descriptor.
+int herdr_host_attach_terminal(void *scope, int input, int output, int error, int tty);
+int herdr_host_stream_terminal(void *scope, int fd, int operation, int value, void *attrs);
+int herdr_host_terminal_key(int input, unsigned char key);
 
 // Prepared child settings for WASI. Signal bits use the guest libc numbering.
 typedef struct {
@@ -157,6 +167,8 @@ typedef struct {
 } herdr_wasi_spawn_setup;
 #define HERDR_PRIORITY_BIAS 20
 int herdr_worker_process_control(int operation, pid_t target, int value);
+// Success returns a caller-owned, read-only CLOEXEC file descriptor in opened.
+int herdr_worker_open_readonly_file(int directory, const char *path, bool follow, int *opened);
 int herdr_host_process_control(void *scope, int operation, pid_t target, int value);
 // Duplicate the typed root's admitted cwd, not the executor's ambient cwd.
 // The caller owns the CLOEXEC result; ESRCH means no active typed root.

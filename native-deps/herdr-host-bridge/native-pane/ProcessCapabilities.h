@@ -19,10 +19,19 @@ static inline int herdr_check_process_executable(int fd) {
     return (flags & O_ACCMODE) == O_WRONLY || (flags & O_EVTONLY) ? EACCES : 0;
 }
 
-static inline int herdr_check_unannotated_descriptor(int fd) {
+static inline int herdr_check_unannotated_descriptor(herdr_process_descriptor entry) {
     struct stat attributes;
-    if (fstat(fd, &attributes)) return errno;
-    return S_ISDIR(attributes.st_mode) ? EINVAL : 0;
+    if (!fstat(entry.fd, &attributes)) return S_ISDIR(attributes.st_mode) ? EINVAL : 0;
+    int error = errno;
+    // ExtensionKit can deny vnode metadata on an already-open output file.
+    // A write-capable Darwin descriptor cannot be a directory. Accept only
+    // inherited output streams here, without reopening or widening access.
+    if (error == EPERM && (entry.slot == 1 || entry.slot == 2)) {
+        int flags = fcntl(entry.fd, F_GETFL);
+        if (flags >= 0 && !(flags & O_EVTONLY) &&
+            ((flags & O_ACCMODE) == O_WRONLY || (flags & O_ACCMODE) == O_RDWR)) return 0;
+    }
+    return error;
 }
 
 static inline bool herdr_process_table_is_exact(const void *metadata, size_t size) {
@@ -60,7 +69,7 @@ static inline int herdr_validate_directory_metadata(const herdr_process_descript
         if (directory.slot <= previous) return EINVAL;
         while (next < count && descriptors[next].slot < directory.slot) {
             if (complete) {
-                int error = herdr_check_unannotated_descriptor(descriptors[next].fd);
+                int error = herdr_check_unannotated_descriptor(descriptors[next]);
                 if (error) return error;
             }
             next++;
@@ -86,7 +95,7 @@ static inline int herdr_validate_directory_metadata(const herdr_process_descript
         previous = directory.slot;
     }
     if (complete) for (; next < count; next++) {
-        int error = herdr_check_unannotated_descriptor(descriptors[next].fd);
+        int error = herdr_check_unannotated_descriptor(descriptors[next]);
         if (error) return error;
     }
     if (retained_size) *retained_size = written;

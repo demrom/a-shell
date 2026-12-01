@@ -1616,6 +1616,11 @@ extension SceneDelegate {
         #endif
         // if a command is running, send the data directly (except for webAssembly commands, who need a string)
         if (currentCommand != "") {
+            if myData.count == 1, let key = myData.first, let input = stdin_file,
+               let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_host_terminal_key") {
+                typealias TerminalKey = @convention(c) (Int32, UInt8) -> Int32
+                if unsafeBitCast(symbol, to: TerminalKey.self)(fileno(input), key) != 0 { return }
+            }
             // Node owns command streams, not a terminal signal-generating process.
             // A surrounding interactive Dash otherwise forwards these as bytes.
             if myData.count == 1, let key = myData.first, key == 3 || key == 4 {
