@@ -902,6 +902,7 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
     private var webAssemblyChildren: Set<pid_t> = []
     private var webAssemblyProcessDirectory: String?
     private var webAssemblyProcessGeneration: UInt64 = 0
+    private(set) var webAssemblyUsesCommandTerminal = false
     private var webAssemblyProcessDescriptors: [Int32: Int32] = [:]
     private var webAssemblyRegisteredScope: WebAssemblyRegisteredScope?
     private var webAssemblyRegisteredChildren: [pid_t: WebAssemblyRegisteredChild] = [:]
@@ -4325,58 +4326,22 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
         commandQueue.async {
             // set up streams for feedback:
             // Create new pipes for our own stdout/stderr
-            // Get file for stdin that can be read from
-            // Create new pipes for our own stdout/stderr
-            var stdin_pipe = Pipe()
-            self.stdin_file = fdopen(stdin_pipe.fileHandleForReading.fileDescriptor, "r")
-            var counter = 0
-            while (self.stdin_file == nil) && (counter < 5) {
+            // Both stdio FILEs refer to one duplex terminal endpoint. Keep
+            // the pager input pipe separate from the command's terminal.
+            guard let terminal = self.openCommandTerminal() else {
                 DispatchQueue.main.async {
-                    self.terminalView?.feed(text: "Could not create an input stream, retrying (\(counter+1))\n")
-                }
-                stdin_pipe = Pipe()
-                self.stdin_file = fdopen(stdin_pipe.fileHandleForReading.fileDescriptor, "r")
-                if (counter > 2) {
-                    let ms: UInt32 = 1000
-                    usleep(150 * ms)
-                }
-                counter += 1
-            }
-            if (self.stdin_file == nil) {
-                DispatchQueue.main.async {
-                    self.terminalView?.feed(text: "Unable to create an input stream. I give up.\n")
+                    self.terminalView?.feed(text: "Unable to create the command terminal.\n")
                 }
                 return
             }
-            self.stdin_file_input = stdin_pipe.fileHandleForWriting
+            self.stdin_file = terminal.input
+            self.stdout_file = terminal.output
+            self.stdin_file_input = terminal.peer
+            self.stdout_active = true
+            terminal.peer.readabilityHandler = self.onStdout
             let tty_pipe = Pipe()
             self.tty_file = fdopen(tty_pipe.fileHandleForReading.fileDescriptor, "r")
             self.tty_file_input = tty_pipe.fileHandleForWriting
-            // Get file for stdout/stderr that can be written to
-            var stdout_pipe = Pipe()
-            counter = 0
-            self.stdout_file = fdopen(stdout_pipe.fileHandleForWriting.fileDescriptor, "w")
-            while (self.stdout_file == nil) && (counter < 5) {
-                DispatchQueue.main.async {
-                    self.terminalView?.feed(text: "Could not create an output stream, retrying (\(counter+1))\n")
-                }
-                stdout_pipe = Pipe()
-                self.stdout_file = fdopen(stdout_pipe.fileHandleForWriting.fileDescriptor, "w")
-                if (counter > 2) {
-                    let ms: UInt32 = 1000
-                    usleep(150 * ms)
-                }
-                counter += 1
-            }
-            if (self.stdout_file == nil) {
-                DispatchQueue.main.async {
-                    self.terminalView?.feed(text: "Unable to create an output stream. I give up.\n")
-                }
-                return
-            }
-            // Call the following functions when data is written to stdout/stderr.
-            stdout_pipe.fileHandleForReading.readabilityHandler = self.onStdout
-            self.stdout_active = true
             // Make sure we're on the right session:
             ios_switchSession(self.persistentIdentifier?.toCString())
             ios_setContext(self.shellContext?.bytes);
@@ -4503,15 +4468,8 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
                 // NSLog("Done executing command: \(command)")
                 // NSLog("Current directory: \(FileManager().currentDirectoryPath)")
             }
-            do {
-                fclose(self.stdin_file)
-                try stdin_pipe.fileHandleForReading.close()
-                try stdin_pipe.fileHandleForWriting.close()
-            }
-            catch {
-                NSLog("Exception in closing stdin_pipe: \(error)")
-            }
             self.stdin_file_input = nil
+            fclose(terminal.input)
             do {
                 fclose(self.tty_file)
                 try tty_pipe.fileHandleForReading.close()
@@ -4522,23 +4480,15 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
             }
             self.tty_file_input = nil
             // Send info to the stdout handler that the command has finished:
-            let writeOpen = fcntl(stdout_pipe.fileHandleForWriting.fileDescriptor, F_GETFD)
-            if (writeOpen >= 0) {
-                // Pipe is still open, send information to close it, once all output has been processed.
-                stdout_pipe.fileHandleForWriting.write(self.endOfTransmission.data(using: .utf8)!)
-                fflush(thread_stdout)
-                while (self.stdout_active) {
-                    fflush(thread_stdout)
+            if fcntl(fileno(terminal.output), F_GETFD) >= 0,
+               fputs(self.endOfTransmission, terminal.output) >= 0, fflush(terminal.output) == 0 {
+                while self.stdout_active {
+                    fflush(terminal.output)
                 }
             }
-            do {
-                fclose(self.stdout_file)
-                try stdout_pipe.fileHandleForWriting.close()
-                try stdout_pipe.fileHandleForReading.close()
-            }
-            catch {
-                NSLog("Exception in closing stdout_pipe: \(error)")
-            }
+            terminal.peer.readabilityHandler = nil
+            fclose(terminal.output)
+            try? terminal.peer.close()
             if (self.closeAfterCommandTerminates) {
                 self.closeAfterCommandTerminates = false
                 let deviceModel = UIDevice.current.model
@@ -6311,6 +6261,34 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
         }
     }
     
+    private func openCommandTerminal() -> (input: UnsafeMutablePointer<FILE>, output: UnsafeMutablePointer<FILE>, peer: FileHandle)? {
+        var sockets: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { return nil }
+        let peer = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
+        let endpoint = sockets[1]
+        var noSignal: Int32 = 1
+        for fd in sockets {
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+                  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                close(endpoint)
+                return nil
+            }
+        }
+        let writer = fcntl(endpoint, F_DUPFD_CLOEXEC, 0)
+        guard writer >= 0 else { close(endpoint); return nil }
+        guard let input = fdopen(endpoint, "r") else {
+            close(endpoint)
+            close(writer)
+            return nil
+        }
+        guard let output = fdopen(writer, "w") else {
+            fclose(input)
+            close(writer)
+            return nil
+        }
+        return (input, output, peer)
+    }
+
     private func onStdout(_ stdout: FileHandle) {
         if (!stdout_active) { return }
         var data = stdout.availableData
@@ -6671,6 +6649,7 @@ extension SceneDelegate: WKUIDelegate {
 
     private func discardWebAssemblyChildren() {
         webAssemblyProcessGeneration &+= 1
+        webAssemblyUsesCommandTerminal = false
         if let scope = webAssemblyRegisteredScope { scope.retire(scope.handle) }
         webAssemblyProcessDirectory = nil
         webAssemblyPreopensIssued = false
@@ -6738,6 +6717,19 @@ extension SceneDelegate: WKUIDelegate {
         return (0, allocateWebAssemblyProcessHandle(cwd), allocateWebAssemblyProcessHandle(root))
     }
 
+    private func webAssemblyTerminalStdio(_ slot: Int32) -> Bool {
+        guard let fd = fileDescriptor(input: String(slot)) else { return false }
+        let terminal = slot == 0 ? stdin_file : stdout_file
+        let stream = slot == 0 ? thread_stdin_copy : slot == 1 ? thread_stdout_copy : thread_stderr_copy
+        let flags = fcntl(fd, F_GETFL)
+        return terminal != nil && stream == terminal && flags >= 0 && (flags & O_ACCMODE) == O_RDWR
+    }
+
+    private func webAssemblyStdioAccess(_ slot: Int32) -> Int32 {
+        if webAssemblyTerminalStdio(slot) { return 0x300 }
+        return slot == 0 ? 0x100 : 0x200
+    }
+
     private func webAssemblyOpenAt(_ directory: Int32, path: String, rights: Int32) -> Int32 {
         guard let base = webAssemblyProcessDescriptors[directory] else { return -EBADF }
         guard !path.utf8.contains(0) else { return -EINVAL }
@@ -6745,11 +6737,21 @@ extension SceneDelegate: WKUIDelegate {
         guard rights & ~supported == 0, rights & O_ACCMODE != O_ACCMODE else { return -EINVAL }
         guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
               webAssemblyNextProcessHandle < Int32.max else { return -EMFILE }
-        if (path == "dev/null" || path == "/dev/null"), rights & ~(O_ACCMODE | O_NOFOLLOW) == 0 {
+        let nullDevice = path == "dev/null" || path == "/dev/null"
+        let terminalDevice = path == "dev/tty" || path == "/dev/tty"
+        if (nullDevice || terminalDevice), rights & ~(O_ACCMODE | O_NOFOLLOW) == 0 {
             var root = stat(), directoryInfo = stat()
             if stat("/", &root) == 0, fstat(base, &directoryInfo) == 0,
                root.st_dev == directoryInfo.st_dev, root.st_ino == directoryInfo.st_ino {
-                let fd = open("/dev/null", (rights & O_ACCMODE) | O_NOFOLLOW | O_CLOEXEC)
+                let fd: Int32
+                if terminalDevice {
+                    guard let input = stdin_file, (0...2).contains(where: { webAssemblyTerminalStdio(Int32($0)) }) else {
+                        return -ENXIO
+                    }
+                    fd = fcntl(fileno(input), F_DUPFD_CLOEXEC, 0)
+                } else {
+                    fd = open("/dev/null", (rights & O_ACCMODE) | O_NOFOLLOW | O_CLOEXEC)
+                }
                 return fd < 0 ? -errno : allocateWebAssemblyProcessHandle(fd)
             }
         }
@@ -6784,7 +6786,9 @@ extension SceneDelegate: WKUIDelegate {
 
     private func webAssemblyDescriptorIO(_ request: WebAssemblyProcessRequest, reply: @escaping @MainActor (String?) -> Void) {
         guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
-        guard let handle = request.fd, let source = webAssemblyProcessDescriptors[handle] else {
+        guard let handle = request.fd else { return reply(webAssemblyProcessError(EINVAL)) }
+        let borrowedTerminal = (0...2).contains(handle) && webAssemblyTerminalStdio(handle)
+        guard let source = borrowedTerminal ? fileDescriptor(input: String(handle)) : webAssemblyProcessDescriptors[handle] else {
             return reply(webAssemblyProcessError(EBADF))
         }
         let position: Int64?
@@ -6896,7 +6900,7 @@ extension SceneDelegate: WKUIDelegate {
             previous = entry.slot
             let source: Int32
             if (0..<3).contains(entry.handle), let stream = streams[Int(entry.handle)] {
-                guard !entry.directory, entry.access == (entry.handle == 0 ? 0x100 : 0x200) else {
+                guard !entry.directory, entry.access == webAssemblyStdioAccess(entry.handle) else {
                     return reply(webAssemblyProcessError(EACCES))
                 }
                 source = fileno(stream)
@@ -6999,7 +7003,7 @@ extension SceneDelegate: WKUIDelegate {
 
     private func webAssemblyExecNative(_ request: WebAssemblyProcessRequest, reply: @escaping @MainActor (String?) -> Void) {
         guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
-        guard let image = request.path, !image.isEmpty, !image.contains("/"), !image.utf8.contains(0),
+        guard let image = request.path, !image.isEmpty, !image.utf8.contains(0),
               let argv = request.argv, !argv.isEmpty, argv.count <= 1024, argv.allSatisfy({ !$0.utf8.contains(0) }),
               let env = request.env, env.count <= 1024,
               env.allSatisfy({ !$0.utf8.contains(0) && !$0.hasPrefix("=") && $0.contains("=") }),
@@ -7022,7 +7026,7 @@ extension SceneDelegate: WKUIDelegate {
                   slot.access != 0, slot.access & ~0x300 == 0 else { return reply(webAssemblyProcessError(EBADF)) }
             let source: Int32
             if (0..<3).contains(slot.handle), let stream = parent[Int(slot.handle)] {
-                guard slot.access == (slot.handle == 0 ? 0x100 : 0x200) else { return reply(webAssemblyProcessError(EACCES)) }
+                guard slot.access == webAssemblyStdioAccess(slot.handle) else { return reply(webAssemblyProcessError(EACCES)) }
                 source = fileno(stream)
             } else if let fd = webAssemblyProcessDescriptors[slot.handle] {
                 source = fd
@@ -7104,10 +7108,13 @@ extension SceneDelegate: WKUIDelegate {
         DispatchQueue.global(qos: .userInitiated).async {
             var results: [(pid_t, Int32, Int32)] = []
             for (pid, job) in jobs {
-                if jobFlags != 0, let control = job.scope.control {
-                    let event = control(job.scope.handle, 15, pid, jobFlags) // WAIT_JOB_EVENT
+                // PEEK drives SIGCHLD. Observe a stop without taking it away
+                // from the shell's subsequent waitpid(WUNTRACED).
+                let eventFlags: Int32 = peek ? 6 : jobFlags
+                if eventFlags != 0, let control = job.scope.control {
+                    let event = control(job.scope.handle, 15, pid, eventFlags) // WAIT_JOB_EVENT
                     if event > 0 { results.append((pid, 2, event)); break }
-                    if event < 0 { results.append((pid, event, 0)); break }
+                    if event < 0 && !peek { results.append((pid, event, 0)); break }
                 }
                 var status: Int32 = 0
                 let result = peek ? job.scope.peek(job.handle) : job.scope.reap(job.handle, &status)
@@ -7208,6 +7215,13 @@ extension SceneDelegate: WKUIDelegate {
             guard result.error == 0 else { return reply(webAssemblyProcessError(result.error)) }
             let encoded = Data(String(describing: result.attributes).utf8).base64EncodedString()
             return reply("0 0 \(encoded)")
+        case "terminal-stdio":
+            guard let slot = request.fd, (0...2).contains(slot) else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            let duplex = webAssemblyTerminalStdio(slot)
+            if duplex { webAssemblyUsesCommandTerminal = true }
+            return reply(duplex ? "0 1" : "0 0")
         case "identity":
             let ids = [getuid(), geteuid(), getgid(), getegid()].map(\.littleEndian)
             let encoded = ids.withUnsafeBytes { Data($0).base64EncodedString() }
@@ -7221,7 +7235,7 @@ extension SceneDelegate: WKUIDelegate {
                 return reply(webAssemblyProcessError(EBADF))
             }
             let global = UnsafeMutableRawPointer(bitPattern: -2)
-            if let input = stdin_file, thread_stdin_copy == input,
+            if let input = stdin_file, (0...2).contains(where: { webAssemblyTerminalStdio(Int32($0)) }),
                let attachSymbol = dlsym(global, "herdr_host_attach_terminal"),
                let streamSymbol = dlsym(global, "herdr_host_stream_terminal"),
                let scope = webAssemblyRegisteredScope ?? WebAssemblyRegisteredScope() {

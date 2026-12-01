@@ -301,6 +301,11 @@ void (*signal(int number, void (*handler)(int)))(int) {
     return sigaction(number, &action, &old) == 0 ? old.sa_handler : SIG_ERR;
 }
 
+int ashell_signal_raise_if_handled(int number) {
+    if (!valid_signal(number) || load_action(number).sa_handler == SIG_DFL) return 0;
+    return raise(number) == 0;
+}
+
 int raise(int number) {
     if (!valid_signal(number)) return failure(EINVAL);
     struct sigaction action = load_action(number);

@@ -695,7 +695,7 @@ extension SceneDelegate {
                     printPrompt()
                     return
                 }
-                if (javascriptRunning) {
+                if (javascriptRunning && !webAssemblyUsesCommandTerminal) {
                     // send the current input to WebAssembly, then terminate the command:
                     // Anything after the cursor is ignored
                     webView?.evaluateJavaScript("inputString += '\(commandBeforeCursor + string)'; commandIsRunning;") { (result, error) in
@@ -710,11 +710,8 @@ extension SceneDelegate {
                     commandAfterCursor = ""
                     return
                 } else {
-                    do {
-                        try stdin_file_input?.close()
-                    }
-                    catch {
-                        // NSLog("Could not close stdin input.")
+                    if let input = stdin_file_input, shutdown(input.fileDescriptor, SHUT_WR) != 0 {
+                        try? input.close()
                     }
                     stdin_file_input = nil
                     commandBeforeCursor = ""
@@ -1426,7 +1423,7 @@ extension SceneDelegate {
                 // webAssembly commands:
                 stdinString = commandLine + "\n"
                 NSLog("webAssembly: \(stdinString)")
-                if (javascriptRunning && (thread_stdin_copy != nil)) {
+                if (javascriptRunning && !webAssemblyUsesCommandTerminal && (thread_stdin_copy != nil)) {
                     // non-interactive WebAssembly commands:
                     webView?.evaluateJavaScript("inputString += '\(stdinString.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "'", with: "\\'").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\n"))'; commandIsRunning;") { (result, error) in
                         // if let error = error { print(error) }
@@ -1674,7 +1671,7 @@ extension SceneDelegate {
                 ios_switchSession(self.persistentIdentifier?.toCString())
                 ios_setContext(self.shellContext?.bytes);
                 ios_setStreams(self.stdin_file, self.stdout_file, self.stdout_file)
-                if (javascriptRunning && (thread_stdin_copy != nil)) {
+                if (javascriptRunning && !webAssemblyUsesCommandTerminal && (thread_stdin_copy != nil)) {
                     // interactive WebAssembly commands
                     if let string = String (bytes: myData, encoding: .utf8) {
                         webView?.evaluateJavaScript("inputString += '\(string.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "'", with: "\\'").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\n"))'; commandIsRunning;") { (result, error) in

@@ -29,6 +29,35 @@ extern int ashell_owned_command_name(FILE *, char *, size_t);
 extern int ios_setenv_pid(const char *, const char *, int, int);
 extern int ios_fchdir(int);
 
+// Both WASI exec bridges accept PATH placeholders only from the signed
+// image. Do not use APPDIR, the guest cwd, or a basename from an arbitrary path.
+static const char *wasi_native_exec_image(const char *path) {
+    if (!path || !*path) return NULL;
+    const char *name = strrchr(path, '/');
+    if (name) {
+        if (*path != '/' || !*++name) return NULL;
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSString *file = [[NSString alloc] initWithUTF8String:path];
+        NSString *bin = [file stringByDeletingLastPathComponent];
+        NSURL *app = bundle.bundleURL;
+        if ([app.pathExtension isEqualToString:@"appex"]) {
+            app = app.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
+        }
+        if (![bin isEqualToString:[bundle.resourcePath stringByAppendingPathComponent:@"bin"]] &&
+            !([app.pathExtension isEqualToString:@"app"] &&
+              [bin isEqualToString:[app.path stringByAppendingPathComponent:@"bin"]])) return NULL;
+        // Compare the original spelling as well: no dot or redundant components.
+        if (![file isEqualToString:[bin stringByAppendingPathComponent:@(name)]]) return NULL;
+        struct stat st;
+        if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size != 0 || (st.st_mode & 0111)) return NULL;
+    } else {
+        name = path;
+    }
+    // "sh" at the typed POSIX boundary is a shell image, not ios_system's
+    // command-string adapter. Dispatch Dash without changing any argv element.
+    return strcmp(name, "sh") ? name : "dash";
+}
+
 typedef enum { PANE_IMMEDIATE, PANE_PARKED, PANE_COMMITTED, PANE_ABORTED } pane_admission;
 
 typedef int (*registered_root_fn)(pid_t *, const char *, char *const *, char *const *);
@@ -322,7 +351,11 @@ __attribute__((used, visibility("default")))
 int herdr_worker_prepare_native_exec(const char *image, char *const argv[], char *const envp[],
                                     const herdr_process_descriptor *descriptors, size_t count,
                                     const void *metadata, size_t metadata_size, int cwd) {
-    return prepare_worker_exec(image, argv, envp, descriptors, count, metadata, metadata_size, EXEC_WASI_TO_NATIVE, cwd);
+    @autoreleasepool {
+        const char *name = wasi_native_exec_image(image);
+        if (!name) return ENOENT;
+        return prepare_worker_exec(name, argv, envp, descriptors, count, metadata, metadata_size, EXEC_WASI_TO_NATIVE, cwd);
+    }
 }
 #endif
 // Dash publishes the synthetic child PID before dispatch and restores its
