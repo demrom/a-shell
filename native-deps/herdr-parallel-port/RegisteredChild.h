@@ -31,6 +31,9 @@ int herdr_host_prepare_indexed_fork(void *scope, const char *const *argv, int cw
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
 int herdr_host_prepare_indexed_jsc_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out);
+// Prepare a native image for the current host root, not a new child PID.
+int herdr_host_prepare_native_exec(void *scope, const char *image, const char *const *argv, int cwd,
+    const char *const *envp, const int streams[3], void **out);
 int herdr_host_commit_registered_child(void *handle, pid_t *pid);
 int herdr_host_reap_registered_child(void *handle, int *status);
 int herdr_host_peek_registered_child(void *handle);
@@ -124,10 +127,13 @@ static NSArray<NSString *> *registered_vector(const char *const *values, BOOL en
     return *error ? nil : result;
 }
 
+typedef void (^HerdrPrepareLocalNative)(NSUUID *, NSString *, NSArray<NSString *> *, NSFileHandle *,
+    NSArray<NSString *> *, NSArray<NSFileHandle *> *, NSData *, void (^)(int, NSFileHandle *, NSFileHandle *));
+
 static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size,
-    NSFileHandle *continuation, NSData *setup, NSData *nativeSetup, int *error) {
+    NSFileHandle *continuation, NSData *setup, NSData *nativeSetup, HerdrPrepareLocalNative localNative, int *error) {
     if (!error) return nil;
     *error = EINVAL;
     if (!proxy || !image || !*image || (count && !descriptors) || (size && !metadata)) return nil;
@@ -176,7 +182,9 @@ static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (
         child.output = stream;
         child.errors = stderrStream;
     };
-    if (nativeSetup) {
+    if (localNative) {
+        localNative(child.request, name, arguments, directory, environment, handles, slots, reply);
+    } else if (nativeSetup) {
         [proxy() prepareNativeChildV1:child.request image:name argv:arguments cwd:directory env:environment handles:handles
                                 slots:slots setup:nativeSetup reply:reply];
     } else if (setup) {
@@ -195,7 +203,7 @@ static HerdrRegisteredChild *prepare_registered_child(id<HerdrSpawnBrokerWire> (
 HerdrRegisteredChild *herdr_prepare_registered_child(id<HerdrSpawnBrokerWire> (^proxy)(void),
     const char *image, const char *const *argv, int cwd, int executable, const char *const *envp,
     const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, NSFileHandle *continuation, int *error) {
-    return prepare_registered_child(proxy, image, argv, cwd, executable, envp, descriptors, count, metadata, size, continuation, nil, nil, error);
+    return prepare_registered_child(proxy, image, argv, cwd, executable, envp, descriptors, count, metadata, size, continuation, nil, nil, nil, error);
 }
 
 #endif

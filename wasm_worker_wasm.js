@@ -132,9 +132,9 @@ function prompt(string) {
 }
 
 // ashell_v1 process imports use the Preview 1 errno numbering.
-function processImports(wasi, memory, env, generation, prelude, closeOnExec, ownedPreopens, registeredSpawn) {
+function processImports(wasi, memory, environment, generation, prelude, closeOnExec, ownedPreopens, registeredSpawn, stageExec) {
 	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33,
-		notSupported: 58, notTTY: 59, overflow: 61 };
+		noExec: 45, notSupported: 58, notTTY: 59, overflow: 61 };
 	const ioLimit = 4096;
 	const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 	const encoder = new TextEncoder();
@@ -513,7 +513,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 					}
 				}
 				const [status, pid] = request({ op: 'fork', directory: opened[0], fd: opened[1], cwd: registeredCwd,
-					argv, env: Object.entries(env).map(([name, value]) => name + '=' + value), slots });
+					argv, env: environment(), slots });
 				return status !== 0 ? status : pid >= 128 && pid <= 0x7fffffff ? pid : -errno.io;
 			} catch (error) {
 				return Number.isInteger(error) ? error : -errno.io;
@@ -627,6 +627,16 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		},
 		process_spawn(path, pathLength, argv, argc, envp, envc, actions, actionCount, flags, child) {
 			try {
+				if (!prelude && flags & 4) {
+					if (flags !== 5 || actionCount !== 0 || registeredCwd === undefined) return -errno.notSupported;
+					const view = viewAt(path, pathLength >>> 0);
+					const slots = childCapabilities(view, 0, 0).filter(entry => entry.slot < 3);
+					const [result, status] = request({ op: 'exec-native', cwd: registeredCwd,
+						path: decode(view, path, pathLength), argv: vector(view, argv, argc), env: vector(view, envp, envc), slots });
+					if (result !== 0) return result;
+					// The broker already moved this logical process. Never return to the old image.
+					throw new WASIExitError(status);
+				}
 				if (Boolean(prelude) !== Boolean(flags & 4)) return -errno.notSupported;
 				if (flags & ~7 || argc === 0 || ((flags & 2) && envc !== 0)) return -errno.invalid;
 				const view = viewAt(child);
@@ -634,8 +644,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 					op: 'spawn',
 					path: decode(view, path, pathLength),
 					argv: vector(view, argv, argc),
-					env: flags & 2 ? Object.entries(env).map(([name, value]) => name + '=' + value)
-					              : vector(view, envp, envc),
+					env: flags & 2 ? environment() : vector(view, envp, envc),
 					searchPath: Boolean(flags & 1),
 					streams: childStreams(view, actions, actionCount),
 				});
@@ -650,12 +659,57 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				}
 				return result;
 			} catch (error) {
-				if (prelude && error === prelude) throw error;
+				if ((prelude && error === prelude) || error instanceof WASIExitError) throw error;
 				return Number.isInteger(error) ? error : -errno.io;
 			}
 		},
-		// Indexed children use the restored executor's descriptor-relative exec.
-		process_exec_at() { return -errno.notSupported; },
+		process_exec_at(directory, path, pathLength, argv, argc, envp, envc) {
+			if (prelude || registeredCwd === undefined) return -errno.notSupported;
+			let commit;
+			try {
+				const source = directory === cwdSelector ? registeredCwd : nativeHandle(wasi.FD_MAP.get(directory));
+				if (source === undefined) return -errno.badFD;
+				const view = viewAt(path, pathLength >>> 0);
+				const args = vector(view, argv, argc), env = vector(view, envp, envc);
+				if (!args.length || env.some(entry => entry.indexOf('=') <= 0)) return -errno.invalid;
+				// O_NONBLOCK makes even a FIFO lookup return; type, permissions
+				// and bytes are checked on this same held file description.
+				const [status, handle] = request({ op: 'open-at', fd: source, flags: 4,
+					path: decode(view, path, pathLength) });
+				if (status !== 0) return status;
+				if (handle < 3 || handle > 0x7fffffff) return -errno.io;
+				try {
+					const info = prompt('libc\nfstat\n' + handle);
+					const mode = /\bst_mode: (\d+)/.exec(info);
+					const length = /\bst_size: (\d+)/.exec(info);
+					if (!mode || !length) return -errno.io;
+					if ((Number(mode[1]) & 0xf000) !== 0x8000 || (Number(mode[1]) & 0o111) === 0) return -2;
+					const size = Number(length[1]);
+					if (size < 8) return -errno.noExec;
+					if (size > 32 * 1024 * 1024) return -errno.tooBig;
+					const bytes = new Uint8Array(size);
+					for (let offset = 0; offset < size;) {
+						const length = Math.min(ioLimit, size - offset);
+						const [error, moved, data] = request({ op: 'read', fd: handle, offset: String(offset), length });
+						if (error !== 0) return error;
+						if (moved === 0 || moved > length) return -errno.noExec;
+						const chunk = base64DecToArr(data ?? '');
+						if (chunk.length !== moved) return -errno.io;
+						bytes.set(chunk, offset);
+						offset += moved;
+					}
+					commit = stageExec(bytes, args, env);
+				} finally {
+					request({ op: 'close', fd: handle });
+				}
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+			// Image construction is complete. No failure may return to the old
+			// instance after the first CLOEXEC slot is consumed.
+			for (const fd of closeOnExec) closeForReplacement(fd);
+			commit();
+		},
 		process_identity(output) {
 			if (prelude) return -errno.notSupported;
 			try {
@@ -721,11 +775,11 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 			if (prelude) return -errno.notSupported;
 			try {
 				if (flags === 2) return request({ op: 'peek', child })[0];
-				if (flags & ~1) return -errno.invalid;
+				if (flags & ~13) return -errno.invalid;
 				const view = viewAt(status);
 				// Do not block the UI actor while the worker is running.
 				for (;;) {
-					const [result, encoded] = request({ op: 'wait', child });
+					const [result, encoded] = request({ op: 'wait', child, flags: flags & 12 });
 					if (result > 0) view.setInt32(status >>> 0, encoded, true);
 					if (result !== 0 || flags & 1) return result;
 					Atomics.wait(sharedArray, 0, Atomics.load(sharedArray, 0), 20);
@@ -752,16 +806,17 @@ function indexedSegmentCounts(bytes) {
 		}
 		throw new Error('Invalid indexed fork section size');
 	};
-	let data = 0, elements = 0;
+	let data = 0, elements = 0, hasStart = false;
 	while (pos < bytes.length) {
 		const section = bytes[pos++];
 		const length = count(bytes.length), end = pos + length;
 		if (end > bytes.length) throw new Error('Truncated indexed fork image');
+		if (section === 8) hasStart = true;
 		if (section === 9) elements = count(end);
 		if (section === 11) data = count(end);
 		pos = end;
 	}
-	return { data, elements };
+	return { data, elements, hasStart };
 }
 
 // ASJ1 frame + ASFK v1 store, matching the registered receiver. Functions
@@ -823,7 +878,10 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 	const unsupported = -58;
 	const maxForkMemory = 32 * 1024 * 1024;
 	const registeredSpawn = Boolean(indexed) || WebAssembly.Module.imports(module).some(({ module, name }) =>
-		module === 'ashell_v1' && name === 'process_spawn_at');
+		module === 'ashell_v1' && (name === 'process_spawn_at' || name === 'process_exec_at'));
+	const environment = () => Array.isArray(env) ? env : Object.entries(env).map(([name, value]) => name + '=' + value);
+	const execSwitch = {};
+	let imageSwitch;
 	const readOnly = new Set(['args_get', 'args_sizes_get', 'environ_get', 'environ_sizes_get',
 		'clock_time_get', 'clock_res_get', 'fd_fdstat_get', 'fd_filestat_get', 'proc_exit']);
 
@@ -831,7 +889,7 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 		const wasi = new WASI({
 			preopens: {'.': cwd, '/': '/'},
 			args,
-			env,
+			envVector: environment,
 			bindings: { ...browserBindings, fs: new WasmFs().fs },
 		});
 		if (tty !== 1) wasi.bindings.isTTY = () => false;
@@ -839,8 +897,25 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 		if (prelude) wasi.FD_MAP = new Map(prelude.fds);
 		const closeOnExec = new Set(prelude?.closeOnExec);
 		let instance, capture, result;
-		const processes = processImports(wasi, () => instance?.exports.memory, env, generation, prelude,
-			closeOnExec, ownedPreopens, registeredSpawn);
+		const processes = processImports(wasi, () => instance?.exports.memory, environment, generation, prelude,
+			closeOnExec, ownedPreopens, registeredSpawn, (bytes, nextArgs, nextEnv) => {
+				let nextModule, nextInstance;
+				try {
+					nextModule = new WebAssembly.Module(bytes);
+					// A start section can call imports before exec commits. A
+					// WASI command starts explicitly at its exported _start.
+					if (indexedSegmentCounts(bytes).hasStart) throw -45;
+					nextInstance = new WebAssembly.Instance(nextModule, { ...wasi.getImports(nextModule), ashell_v1: processes });
+					const { _start, memory } = nextInstance.exports;
+					if (typeof _start !== 'function' || _start.length !== 0 || !(memory instanceof WebAssembly.Memory)) throw -45;
+				} catch (error) {
+					throw Number.isInteger(error) ? error : -45;
+				}
+				return () => {
+					imageSwitch = { module: nextModule, instance: nextInstance, bytes, args: nextArgs, env: nextEnv };
+					throw execSwitch;
+				};
+			});
 		processes.process_fork = (data, length) => {
 			const exports = instance?.exports;
 			if (!exports) return unsupported;
@@ -885,8 +960,15 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 		instance = new WebAssembly.Instance(module, { ...imports, ashell_v1: processes });
 		return {
 			get capture() { return capture; },
-			exports: instance.exports,
+			get exports() { return instance.exports; },
 			start: () => wasi.start(instance),
+			replace(next) {
+				module = next.module;
+				args.splice(0, args.length, ...next.args);
+				env = next.env;
+				instance = next.instance;
+				capture = result = undefined;
+			},
 			rewind(saved, value) {
 				capture = saved;
 				result = value;
@@ -924,11 +1006,32 @@ function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens
 	}
 
 	const parent = makeRun();
-	parent.start();
-	while (parent.capture) {
-		const saved = parent.capture;
-		parent.rewind(saved, parent.cloneBranch(saved));
+	function run() {
+		for (;;) {
+			try {
+				parent.start();
+				while (parent.capture) {
+					const saved = parent.capture;
+					parent.rewind(saved, parent.cloneBranch(saved));
+				}
+			} catch (error) {
+				if (error !== execSwitch) throw error;
+			}
+			if (!imageSwitch) return;
+			const next = imageSwitch;
+			imageSwitch = undefined;
+			if (WebAssembly.Module.exports(next.module).some(({name}) => name === '__ashell_fork_v1_memory')) {
+				return crypto.subtle.digest('SHA-256', next.bytes).then(digest => {
+					indexed = { image: next.bytes, digest: new Uint8Array(digest), ...indexedSegmentCounts(next.bytes) };
+					parent.replace(next);
+					return run();
+				});
+			}
+			indexed = undefined;
+			parent.replace(next);
+		}
 	}
+	return run();
 }
 
 // bufferString: program in base64 format
@@ -958,7 +1061,8 @@ async function executeWebAssemblyWorker(bufferString, args, cwd, tty, env, gener
 			const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', image));
 			indexed = { image, digest, ...indexedSegmentCounts(image) };
 		}
-		runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens, indexed);
+		const switching = runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens, indexed);
+		if (switching) await switching;
 	}
 	catch (error) {
 		// WASI returns an error even in some cases where things went well. 

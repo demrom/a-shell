@@ -1,0 +1,10 @@
+set -o > guest.options
+./blocked-job.wasm
+printf '%s\n' "$?" > foreground.stop
+jobs -l > jobs.stopped
+bg > bg.out
+printf '%s\n' "$?" > bg.status
+jobs -l > jobs.running
+fg > fg.out
+printf '%s\n' "$?" > fg.status
+jobs -l > jobs.final
