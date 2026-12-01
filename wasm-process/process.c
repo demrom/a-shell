@@ -278,6 +278,13 @@ int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *actions, int f
     return push_action(actions, (ashell_process_action){ASHELL_PROCESS_CLOSE, fd, 0});
 }
 
+// WABT 1.0.42 supplies the address of the import-instance field when
+// calling a table entry for an imported function. Use a guest-defined
+// table entry for the SIGCHLD readiness callback instead.
+static int32_t wait_for_readiness(int32_t child, uint32_t flags, int32_t *status) {
+    return ashell_process_wait(child, flags, status);
+}
+
 pid_t waitpid(pid_t child, int *status, int options) {
     if (options & ~WNOHANG) {
         errno = EINVAL;
@@ -285,7 +292,7 @@ pid_t waitpid(pid_t child, int *status, int options) {
     }
     int32_t encoded;
     int32_t result = ashell_process_wait(child, options & WNOHANG ? ASHELL_WAIT_NOHANG : 0, &encoded);
-    if (ashell_signal_watch_child) ashell_signal_watch_child(child, result, ashell_process_wait);
+    if (ashell_signal_watch_child) ashell_signal_watch_child(child, result, wait_for_readiness);
     if (result < 0) {
         errno = -result;
         return -1;
