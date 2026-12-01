@@ -215,6 +215,7 @@ int herdr_worker_prepare_exec_with_capabilities(const char *image, char *const a
 // Before commit, duplicate the actual command streams of an interactive socket pane.
 // A non-logical pane succeeds with both outputs set to -1.
 int herdr_worker_pane_copy_logical_terminal(void *job, int *input_out, int *output_out);
+int herdr_worker_pane_signal_foreground(void *job, int signal);
 int herdr_worker_pane_commit(void *job);
 
 // A tracked worker sends one terminal record on a dedicated connected Unix

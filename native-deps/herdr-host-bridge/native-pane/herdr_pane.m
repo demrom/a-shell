@@ -1473,6 +1473,24 @@ int herdr_pane_close_stdin(void *handle) {
     return error;
 }
 
+#ifndef ASHELL_HOST_PANE
+int herdr_worker_pane_signal_foreground(void *handle, int signal) {
+    if (!handle) return ESRCH;
+    pane_job *job = handle;
+    pthread_mutex_lock(&job->mutex);
+    int error = !job->logical_terminal ? ENOTSUP : job->done ? ESRCH : 0;
+    pthread_t thread = NULL;
+    if (!error) {
+        int pid = atomic_load(&foreground_command_pid);
+        if (pid > 0) thread = ios_getThreadId(pid);
+    }
+    if (!error && (!thread || thread == (pthread_t)-1)) error = ESRCH;
+    if (!error) error = pthread_kill(thread, signal);
+    pthread_mutex_unlock(&job->mutex);
+    return error;
+}
+#endif
+
 int herdr_pane_interrupt(void *handle) {
     if (!handle) return EINVAL;
     pane_job *job = handle;

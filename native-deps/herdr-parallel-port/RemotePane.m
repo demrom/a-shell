@@ -1375,6 +1375,16 @@ int herdr_pane_close_stdin(void *job) {
 int herdr_pane_interrupt(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane || pane.interrupted) return ESRCH;
+    SpawnBroker *broker = pane.connection.exportedObject;
+    ProcessDomain *domain = [broker isKindOfClass:SpawnBroker.class] ? broker.processDomain : nil;
+    pid_t foreground = 0;
+    @synchronized (domain) {
+        if (domain.terminalStreams && broker.process.executor == pane) {
+            if (!(domain.terminalAttributes.lflag & ISIG) || domain.terminalAttributes.cc[VINTR] != 3) return ENOTSUP;
+            foreground = domain.foregroundGroup;
+        }
+    }
+    if (foreground) return -[broker processControl:HERDR_PROCESS_SIGNAL target:-foreground value:SIGINT];
     __block int result = EPIPE;
     [pane.proxy interrupt:^(int error) { result = error; }];
     return result;
