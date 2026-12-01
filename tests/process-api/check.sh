@@ -287,7 +287,9 @@ for engine in $engines; do
         case $mode in
             bootstrap|overlay) reference='expected-worker' ;;
             root-create)
-                reference=/dev/null
+                # The physical app need not grant sandboxed diff access to /dev/null.
+                reference='expected-empty'
+                : > "$reference"
                 printf 'process-root-create-ok\n' > expected-created
                 if ! diff expected-created "$engine-files/root-created.txt"; then failed=1; fi ;;
             root-exec-at)
