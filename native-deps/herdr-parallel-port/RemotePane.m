@@ -311,6 +311,19 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     }
     reply(authorized ? [self processControl:operation target:target value:value] : -ESRCH);
 }
+- (void)openNullDeviceV1:(int)access reply:(void (^)(int, NSFileHandle *))reply {
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    BOOL authorized;
+    @synchronized (self) {
+        authorized = connection && connection.processIdentifier == self.leasePID &&
+            (connection == self.leaseConnection || [self.attachments containsObject:connection]);
+    }
+    if (!authorized) { reply(ESRCH, nil); return; }
+    if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR) { reply(EINVAL, nil); return; }
+    int fd = open("/dev/null", access | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) { reply(errno, nil); return; }
+    reply(0, [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES]);
+}
 - (NSXPCListenerEndpoint *)openAttachments {
     NSXPCListener *listener = NSXPCListener.anonymousListener;
     listener.delegate = self;
