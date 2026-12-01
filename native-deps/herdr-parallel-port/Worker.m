@@ -1041,9 +1041,13 @@ static int set_hangup_ignored(BOOL ignored) {
     BOOL queued = (wasiSignalInterest & bit) != 0;
     if (queued) wasiSignalPending |= bit;
     pthread_mutex_unlock(&nativeSignalLock);
-    if (!queued && signal == SIGINT) {
+    if (!queued && (signal == SIGINT || signal == SIGHUP)) {
         int foreground = herdr_worker_pane_signal_foreground(_pane, signal);
-        if (foreground != ENOTSUP) { reply(foreground); return; }
+        // A shell without an active command still needs the usual hangup.
+        if (foreground != ENOTSUP && !(signal == SIGHUP && foreground == ESRCH)) {
+            reply(foreground);
+            return;
+        }
     }
     // The broker selected this exact lease. The extension signals itself, so
     // no Darwin PID or group from the guest ever becomes a kill target.

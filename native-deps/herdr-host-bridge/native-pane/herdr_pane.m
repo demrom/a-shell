@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <poll.h>
+#include <signal.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -927,11 +928,20 @@ static void *run_pane(void *cookie) {
         thread_context = job->key;
         char observed[PATH_MAX];
         int error = 0;
+        // ExtensionKit starts the service with SIGHUP blocked. The logical
+        // terminal's interactive command should not inherit that service mask.
+        // Registered commands still use their explicit POSIX spawn setup.
+        if (job->logical_terminal) {
+            sigset_t hangup;
+            sigemptyset(&hangup);
+            sigaddset(&hangup, SIGHUP);
+            error = pthread_sigmask(SIG_UNBLOCK, &hangup, NULL);
+        }
         struct stat wanted, actual;
-        if (job->directory_fd >= 0) {
+        if (!error && job->directory_fd >= 0) {
             // Match the open directory, not whatever a path now names.
             if (ios_fchdir(job->directory_fd) || fstat(job->directory_fd, &wanted)) error = errno ?: EIO;
-        } else {
+        } else if (!error) {
             ios_setDirectoryURL([NSURL fileURLWithPath:@(job->cwd) isDirectory:YES]);
             // The legacy setter has no error return; verify its actual cwd.
             if (stat(job->cwd, &wanted)) error = errno;
