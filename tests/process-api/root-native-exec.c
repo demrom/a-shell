@@ -8,7 +8,15 @@ int main(void) {
     pid_t pid = getpid();
     if (pid < 128) return 81;
     char *missing[] = {"ashell-absent-native-exec-witness", NULL};
-    if (execvp(missing[0], missing) != -1 || errno != ENOENT || getpid() != pid) return 83;
+    errno = 0;
+    int result = execvp(missing[0], missing);
+    int exec_errno = errno;
+    pid_t after = getpid();
+    if (result != -1 || exec_errno != ENOENT || after != pid) {
+        fprintf(stderr, "missing execvp: result=%d errno=%d pid_before=%ld pid_after=%ld\n",
+                result, exec_errno, (long)pid, (long)after);
+        return 83;
+    }
     if (printf("%ld\n", (long)pid) < 0 || fflush(stdout)) return 82;
     char *args[] = {"native-exec-witness", "argument with spaces", "", NULL};
     execvp(args[0], args);
