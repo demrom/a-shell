@@ -7,9 +7,16 @@ case $engine in dash|wasm-aot|wasmkit|wasm) ;; *) exit 2 ;; esac
 runs=${2-20}
 case $runs in ''|*[!0-9]*) exit 2 ;; esac
 [ "$runs" -ge 20 ] || exit 2
+selection=${3-all}
+case $selection in
+    all) workloads='clock cpu background substitution pipeline' ;;
+    clock|cpu|background|substitution|pipeline) workloads=$selection ;;
+    *) exit 2 ;;
+esac
 image=$PWD/dash.indexed.wasm
 case $engine in wasm|wasmkit) [ -r "$image" ] || exit 2 ;; esac
 out=$PWD/timing-$engine
+[ "$selection" = all ] || out=$out-$selection
 mkdir "$out"
 
 invoke() {
@@ -23,7 +30,7 @@ clock() { python3 -c 'import time; print(time.monotonic_ns())'; }
 
 printf 'workload\trun\tnanoseconds\tstatus\n' > "$out/samples.tsv"
 failed=0
-for workload in clock cpu background substitution pipeline; do
+for workload in $workloads; do
     case $workload in
         clock) script='' ;;
         cpu) script='i=0; while [ "$i" -lt 10000 ]; do i=$((i+1)); done; [ "$i" = 10000 ] && printf "ok\n"' ;;
