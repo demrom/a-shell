@@ -135,8 +135,9 @@ static int launch(const struct process_api *api, int group) {
         waited = ios_wait4(child, &status, 0, &usage, &available);
         if (waited == child && (!available || usage.ru_maxrss <= 0)) return reject("wait4 usage", EINVAL);
     }
+    if (waited < 0) return reject(group ? "group waitpid" : "wait4", errno);
     if (waited != child || (group ? !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL :
-                                      !WIFEXITED(status) || WEXITSTATUS(status) != 0)) return reject("waitpid", status);
+                                      !WIFEXITED(status) || WEXITSTATUS(status) != 0)) return reject("wait status", status);
     if (api->wait(child, &status, WNOHANG) != -1 || errno != ECHILD) return reject("second waitpid", errno);
     if (api->group(0) != parent_group || api->session(0) != parent_session || !observe_signals(0))
         return reject("parent changed", EINVAL);
