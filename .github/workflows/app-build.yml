@@ -72,13 +72,13 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 9beee59d375b5adbdab712454e615324cb5c5ffa
+          ref: 640ee669c64c2a1ac73ccd9a9827ee56a6ea2631
           path: process-inputs/app
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: demrom/ios_system
-          ref: c1f7f46ab24f06da7a74a19750e8a6ade611acc0
+          ref: c2dd44968a71f223dcde83250e4d4ec94bdaedd8
           path: process-inputs/ios_system
           submodules: true
           persist-credentials: false
