@@ -17,6 +17,16 @@ static unsigned char sentinel(size_t offset) {
     return (unsigned char)(1 + (offset / 4096) % 251);
 }
 
+static int child_writes_page(size_t offset) {
+#ifdef FORK_PRIVATE_SPARSE_WRITES
+    // Touch every page for reads, but do not dirty more than the worker's budget.
+    return offset % (16 * WASM_PAGE) == 0;
+#else
+    (void)offset;
+    return 1;
+#endif
+}
+
 int main(void) {
     size_t initial = __builtin_wasm_memory_size(0);
     if (initial >= MAX_PAGES || __builtin_wasm_memory_grow(0, MAX_PAGES - initial) != initial) return 89;
@@ -43,14 +53,17 @@ int main(void) {
         for (size_t offset = start; offset < end; offset += 4096) {
             volatile unsigned char *byte = (volatile unsigned char *)(uintptr_t)offset;
             if (*byte != sentinel(offset)) _Exit(92);
-            *byte ^= 0xff;
+            if (child_writes_page(offset)) *byte ^= 0xff;
         }
         if (__builtin_wasm_memory_grow(0, 1) != MAX_PAGES) _Exit(93);
         volatile unsigned char *tail = (volatile unsigned char *)(uintptr_t)end;
         if (tail[0] || tail[WASM_PAGE - 1]) _Exit(94);
         tail[WASM_PAGE - 1] = 0x37;
-        for (size_t offset = start; offset < end; offset += 4096)
-            if (*(volatile unsigned char *)(uintptr_t)offset != (unsigned char)(sentinel(offset) ^ 0xff)) _Exit(95);
+        for (size_t offset = start; offset < end; offset += 4096) {
+            unsigned char expected = sentinel(offset);
+            if (child_writes_page(offset)) expected ^= 0xff;
+            if (*(volatile unsigned char *)(uintptr_t)offset != expected) _Exit(95);
+        }
         if (tail[WASM_PAGE - 1] != 0x37) _Exit(96);
         _Exit(3);
     }
@@ -59,7 +72,9 @@ int main(void) {
     pid_t waited;
     do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
     if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 3) {
-        if (waited == child && WIFEXITED(status)) fprintf(stderr, "fork-private-memory: child exit %d\n", WEXITSTATUS(status));
+        if (waited < 0) perror("fork-private-memory: waitpid");
+        else if (waited == child && WIFEXITED(status)) fprintf(stderr, "fork-private-memory: child exit %d\n", WEXITSTATUS(status));
+        else if (waited == child && WIFSIGNALED(status)) fprintf(stderr, "fork-private-memory: child signal %d\n", WTERMSIG(status));
         return 97;
     }
     if (__builtin_wasm_memory_size(0) != MAX_PAGES) return 98;
