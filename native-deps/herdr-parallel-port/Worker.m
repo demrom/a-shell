@@ -121,6 +121,36 @@ static pthread_t nativeCommandThread;
 // Protected by nativeSignalLock; only an active WASI lease can subscribe.
 static unsigned wasiSignalInterest, wasiSignalPending;
 
+// The worker stays runnable; only a leased WASI command parks at a host-call
+// boundary. The control channel never waits for that guest to park.
+static pthread_mutex_t guestJobLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t guestJobResume = PTHREAD_COND_INITIALIZER;
+static BOOL guestJobRequested, guestJobParked;
+
+__attribute__((used, visibility("default"))) void herdr_worker_guest_checkpoint(void) {
+    int cancellation;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+    pthread_mutex_lock(&guestJobLock);
+    while (guestJobRequested) {
+        guestJobParked = YES;
+        pthread_cond_wait(&guestJobResume, &guestJobLock);
+    }
+    guestJobParked = NO;
+    pthread_mutex_unlock(&guestJobLock);
+    pthread_setcancelstate(cancellation, NULL);
+}
+
+__attribute__((used, visibility("default"))) void herdr_worker_guest_wait_readable(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    struct stat info;
+    if (flags < 0 || (flags & O_NONBLOCK) || fstat(fd, &info) ||
+        !(S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode))) return;
+    struct pollfd input = {.fd = fd, .events = POLLIN};
+    // An idle pipe reader still needs to reach STOP without consuming input.
+    do { herdr_worker_guest_checkpoint(); } while (poll(&input, 1, 50) == 0);
+    herdr_worker_guest_checkpoint();
+}
+
 static unsigned wasi_signal_bit(int signal) {
     if (signal == SIGINT) return 1;
     if (signal == SIGTERM) return 2;
@@ -176,6 +206,7 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
         @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
         if (!attachment) return -ENOTSUP;
         if (operation == HERDR_PROCESS_SIGNAL_POLL) {
+            herdr_worker_guest_checkpoint();
             if (target != 0 || value < 0 || value > 3) return -EINVAL;
             pthread_mutex_lock(&nativeSignalLock);
             unsigned pending = wasiSignalPending;
@@ -654,6 +685,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
 @implementation PaneService {
     void *_pane;
     NSUUID *_request;
+    BOOL _guestJobControl;
     NSMutableArray<NSURL *> *_directories;
     BrokerAttachment *_attachment;
 }
@@ -782,6 +814,8 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     else {
         if (scoped) _directories = [NSMutableArray arrayWithObject:directory];
         _request = request;
+        _guestJobControl = !setup && ([image isEqualToString:@"wasm-jsc"] ||
+            [image isEqualToString:@"wasm-aot"] || [image isEqualToString:@"wasmkit"]);
         if (setup) {
             pthread_mutex_lock(&nativeSignalLock);
             [setup getBytes:&nativeSignals length:sizeof(nativeSignals)];
@@ -1037,6 +1071,11 @@ static int set_hangup_ignored(BOOL ignored) {
         pane = _pane;
         _pane = NULL;
         _request = nil;
+        _guestJobControl = NO;
+        pthread_mutex_lock(&guestJobLock);
+        guestJobRequested = guestJobParked = NO;
+        pthread_cond_broadcast(&guestJobResume);
+        pthread_mutex_unlock(&guestJobLock);
         directories = _directories;
         _directories = nil;
     }
@@ -1050,9 +1089,27 @@ static int set_hangup_ignored(BOOL ignored) {
     pthread_mutex_unlock(&nativeSignalLock);
     for (NSURL *directory in directories) [directory stopAccessingSecurityScopedResource];
 }
+- (void)guestJobControlV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int, BOOL))reply {
+    BOOL parked;
+    @synchronized (self) {
+        if (!_pane || ![_request isEqual:request]) { reply(ESRCH, NO); return; }
+        if (!_guestJobControl) { reply(ENOTSUP, NO); return; }
+        if (signal != 0 && signal != SIGSTOP && signal != SIGCONT) { reply(EINVAL, NO); return; }
+        pthread_mutex_lock(&guestJobLock);
+        parked = guestJobParked;
+        if (signal == SIGSTOP) guestJobRequested = YES;
+        else if (signal == SIGCONT) {
+            guestJobRequested = guestJobParked = NO;
+            pthread_cond_broadcast(&guestJobResume);
+        }
+        pthread_mutex_unlock(&guestJobLock);
+    }
+    reply(0, parked);
+}
 - (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply {
     if (!_pane || ![_request isEqual:request]) { reply(ESRCH); return; }
     if (signal < 0 || signal >= NSIG) { reply(EINVAL); return; }
+    if (signal == SIGSTOP || signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU) { reply(ENOTSUP); return; }
     // A subscribed guest executes its own handler at a computation safepoint.
     // The broker still uses the native path for unsubscribed or fatal signals.
     unsigned bit = wasi_signal_bit(signal);
@@ -1073,7 +1130,7 @@ static int set_hangup_ignored(BOOL ignored) {
     reply(0);
     if (signal && !queued) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         pthread_mutex_lock(&nativeSignalLock);
-        BOOL handled = nativeSignalSetup && signal != SIGKILL && signal != SIGSTOP;
+        BOOL handled = nativeSignalSetup && signal != SIGKILL;
         if (handled) {
             if (nativeCommandThread) pthread_kill(nativeCommandThread, signal);
             else sigaddset(&pendingNativeSignals, signal);

@@ -12,7 +12,6 @@
 #include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -62,12 +61,8 @@ static void log_host_library(const char *phase) {
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic) BOOL wasPreparedAsWASI;
-@property(nonatomic) BOOL brokerJobControl;
-@property(nonatomic) pid_t kernelPID;
-@property(nonatomic) int kernelIdentityError;
-@property(nonatomic) struct timeval kernelStart;
-@property(nonatomic) BOOL kernelStopped, kernelStopRequested, continuedPending;
-@property(nonatomic) int stoppedPending, logicalStopSignal;
+@property(nonatomic) BOOL guestStopped, continuedPending;
+@property(nonatomic) int requestedGuestStop, stoppedPending;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
 @property(nonatomic, copy) NSString *probeDirectory;
 @end
@@ -87,42 +82,24 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-static int executor_info(pid_t pid, struct kinfo_proc *info) {
-    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-    size_t size = sizeof(*info);
-    if (pid <= 0) return ESRCH;
-    if (sysctl(query, 4, info, &size, NULL, 0)) return errno;
-    return size == sizeof(*info) && info->kp_proc.p_pid == pid ? 0 : ESRCH;
+// Called under the pane lock. Only a guest acknowledgement can record STOP.
+static void record_guest_stop(RemotePane *pane, BOOL parked) {
+    if (parked && pane.requestedGuestStop && !pane.guestStopped) {
+        pane.guestStopped = YES;
+        pane.stoppedPending = W_STOPCODE(pane.requestedGuestStop);
+    }
 }
 
-// Called under the pane lock. Logical terminals own their job transitions;
-// kernel terminals still observe stops initiated directly by the PTY driver.
-static int observe_job_state(RemotePane *pane) {
-    struct kinfo_proc info = {0};
+static int guest_job_control(RemotePane *pane, int signal) {
     if (pane.executorExit || pane.cancelled || pane.interrupted) return ESRCH;
-    if (pane.brokerJobControl) {
-        return pane.kernelPID > 0 && pane.kernelPID == pane.connection.processIdentifier ? 0 : ESRCH;
-    }
-    if (pane.kernelIdentityError) return pane.kernelIdentityError;
-    int error = executor_info(pane.kernelPID, &info);
-    if (error) return error;
-    struct timeval expected = pane.kernelStart;
-    if (info.kp_proc.p_starttime.tv_sec != expected.tv_sec ||
-        info.kp_proc.p_starttime.tv_usec != expected.tv_usec || info.kp_proc.p_stat == SZOMB) return ESRCH;
-    BOOL stopped = info.kp_proc.p_stat == SSTOP;
-    if (stopped && !pane.kernelStopped) {
-        int reason = info.kp_proc.p_xstat;
-        if (reason > 0 && reason < NSIG) {
-            if (reason == SIGSTOP && pane.logicalStopSignal) reason = pane.logicalStopSignal;
-            pane.stoppedPending = W_STOPCODE(reason);
-        }
-        pane.logicalStopSignal = 0;
-    } else if (!stopped && pane.kernelStopped) {
-        pane.kernelStopRequested = NO;
-        pane.continuedPending = YES;
-    }
-    pane.kernelStopped = stopped;
-    return 0;
+    __block int error = EPIPE;
+    __block BOOL parked = NO;
+    [pane.proxy guestJobControlV1:pane.request signal:signal reply:^(int status, BOOL stopped) {
+        error = status;
+        parked = stopped;
+    }];
+    if (!error) record_guest_stop(pane, parked);
+    return error;
 }
 
 @class SpawnBroker;
@@ -346,7 +323,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         }
         if (!pane) return 0;
         @synchronized (pane) {
-            int error = observe_job_state(pane);
+            int error = pane.requestedGuestStop && !pane.guestStopped ? guest_job_control(pane, 0) : 0;
             if (error && error != ESRCH) return -error;
             if ((value & 4) && pane.stoppedPending) {
                 int status = pane.stoppedPending;
@@ -408,49 +385,25 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         __block int error = ESRCH;
         BOOL virtualStop;
         @synchronized (domain) {
-            // A dedicated extension can be in an orphaned kernel process
-            // group, where Darwin discards default TSTP. The broker owns the
-            // WASI stream terminal's default action, not native PTY signals.
+            // Only the default WASI stream-terminal action parks the guest.
+            // A native command is never suspended by this protocol.
             virtualStop = value == SIGTSTP && domain.terminalStreams && pane.wasPreparedAsWASI;
         }
         @synchronized (pane) {
-            BOOL useWorker = YES;
-            if (value == 0 && (pane.kernelStopped || pane.kernelStopRequested)) {
-                // Shells probe the still-live process group after wait reports
-                // a stop. A stopped worker cannot answer synchronous XPC.
-                error = observe_job_state(pane);
-                useWorker = NO;
-            } else if (value == SIGSTOP || value == SIGCONT || virtualStop ||
-                       (value == SIGKILL && (!pane.brokerJobControl || pane.kernelStopped))) {
-                // A stopped extension cannot answer XPC. Use only the PID
-                // authenticated by the lease and registered with the exit watch.
-                error = observe_job_state(pane);
+            if (value == 0) {
+                // Probe the logical PID without entering the guest or consuming events.
+                error = pane.executorExit || pane.cancelled || pane.interrupted ? ESRCH : 0;
+            } else if (value == SIGSTOP || virtualStop) {
+                error = pane.wasPreparedAsWASI ? guest_job_control(pane, SIGSTOP) : ENOTSUP;
+                if (!error && !pane.requestedGuestStop) pane.requestedGuestStop = value;
+            } else if (value == SIGCONT && pane.requestedGuestStop) {
+                error = guest_job_control(pane, SIGCONT);
                 if (!error) {
-                    const int nativeSignal = virtualStop ? SIGSTOP : value;
-                    if (kill(pane.kernelPID, nativeSignal)) error = errno;
-                    else if (nativeSignal == SIGSTOP) {
-                        pane.kernelStopRequested = YES;
-                        if (!pane.kernelStopped) {
-                            if (pane.brokerJobControl) {
-                                pane.kernelStopped = YES;
-                                pane.stoppedPending = W_STOPCODE(virtualStop ? SIGTSTP : SIGSTOP);
-                            } else if (virtualStop) pane.logicalStopSignal = SIGTSTP;
-                        }
-                    } else if (nativeSignal == SIGCONT) {
-                        pane.kernelStopRequested = NO;
-                        if (pane.brokerJobControl && pane.kernelStopped) {
-                            pane.kernelStopped = NO;
-                            pane.continuedPending = YES;
-                        }
-                        if (!pane.kernelStopped) pane.logicalStopSignal = 0;
-                    } else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
+                    if (pane.guestStopped) pane.continuedPending = YES;
+                    pane.guestStopped = NO;
+                    pane.requestedGuestStop = 0;
                 }
-                // Keep the existing lease's self-kill route if the sandbox
-                // refuses a host syscall and the worker can still answer XPC.
-                useWorker = value == SIGKILL && error && !pane.kernelStopped && !pane.kernelStopRequested &&
-                    !pane.executorExit && !pane.cancelled && !pane.interrupted;
-            }
-            if (useWorker) {
+            } else {
                 [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
                 // Probes and default stop/ignore signals must not replace a death fallback.
                 if (!error && value && value != SIGSTOP && value != SIGCONT && value != SIGTSTP &&
@@ -1228,20 +1181,6 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         }
         if (!error && lease) {
             lease.leasePID = workerPid;
-            // Device sandboxes deny KERN_PROC_PID for other extensions. The
-            // broker owns stop/continue there and for Simulator logical panes.
-            @synchronized (lease.processDomain) {
-                pane.brokerJobControl = (!TARGET_OS_SIMULATOR && !TARGET_OS_OSX) || lease.processDomain.terminalStreams != nil;
-            }
-            if (pane.brokerJobControl) pane.kernelPID = workerPid;
-            else {
-                struct kinfo_proc info = {0};
-                pane.kernelIdentityError = executor_info(workerPid, &info);
-                if (!pane.kernelIdentityError) {
-                    pane.kernelStart = info.kp_proc.p_starttime;
-                    pane.kernelPID = workerPid;
-                }
-            }
             pane.retireBroker = ^{ [lease closeAttachments]; };
             NSXPCListenerEndpoint *endpoint = [lease openAttachments];
             error = EPIPE;
@@ -1438,16 +1377,10 @@ static void hangup_logical_terminal(RemotePane *pane) {
     struct pollfd stream = {.fd = pane.output.fileDescriptor, .events = 0};
     (void)poll(&stream, 1, 250);
 }
-static void terminate_stopped_executor(RemotePane *pane) {
-    @synchronized (pane) {
-        if (!observe_job_state(pane) && (pane.kernelStopped || pane.kernelStopRequested)) kill(pane.kernelPID, SIGKILL);
-    }
-}
 int herdr_pane_cancel(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane) return EINVAL;
     hangup_logical_terminal(pane);
-    terminate_stopped_executor(pane);
     pane.cancelled = YES;
     pane.interrupted = YES;
     [pane.proxy terminate:^{}];
@@ -1459,7 +1392,6 @@ void herdr_pane_release(void *job) {
     RemotePane *pane = (__bridge_transfer RemotePane *)job;
     if (!pane.cancelled) hangup_logical_terminal(pane);
     if (pane.retireBroker) pane.retireBroker();
-    terminate_stopped_executor(pane);
     [pane.proxy releasePane];
     [pane.proxy terminate:^{}];
     herdr_extension_disconnect(pane.connection);

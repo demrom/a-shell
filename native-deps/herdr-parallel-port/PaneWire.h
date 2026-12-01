@@ -91,6 +91,9 @@ static inline int herdr_decode_process_descriptors(NSArray<NSFileHandle *> *hand
 - (void)closeInput:(void (^)(int))reply;
 - (void)interrupt:(void (^)(int))reply;
 - (void)signalPaneV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int))reply;
+// Signal 0 observes; SIGSTOP queues; SIGCONT resumes. `parked` reports
+// whether the guest had reached its checkpoint before this operation.
+- (void)guestJobControlV1:(NSUUID *)request signal:(int)signal reply:(void (^)(int, BOOL))reply;
 - (void)state:(void (^)(int, NSString *, int))reply;
 - (void)releasePane;
 // The worker exits instead of replying; synchronous callers observe XPC loss.
