@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #undef kill
 #include <poll.h>
 
@@ -387,6 +388,83 @@ __attribute__((used, visibility("default"))) void herdr_worker_release_registere
     @autoreleasepool { (void)(__bridge_transfer HerdrRegisteredChild *)handle; }
 }
 
+#if TARGET_OS_SIMULATOR
+static void release_pane_wasi(void *job) { herdr_worker_release_registered_child(job); }
+
+static int run_pane_wasi(const char *engine, int argc, char **argv) {
+    if (argc < 2 || !argv[1]) {
+        fputs("Usage: wasm[kit] file.wasm [arguments...]\n", thread_stderr);
+        return 2;
+    }
+    @autoreleasepool {
+        if (!thread_stdin || !thread_stdout || !thread_stderr) return 126;
+        int cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int error = cwd < 0 ? errno : 0;
+        int image = error ? -1 : openat(cwd, argv[1], O_RDONLY | O_CLOEXEC);
+        if (!error && image < 0) error = errno;
+        int dev = error ? -1 : open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (!error && dev < 0) error = errno;
+        void *job = NULL;
+        if (!error) {
+            // Reuse the pane's streams and give the new worker directory
+            // capabilities, not the legacy interpreter's unrestricted preopen.
+            const herdr_process_descriptor slots[] = {
+                {fileno(thread_stdin), 0, HERDR_PROCESS_READ},
+                {fileno(thread_stdout), 1, HERDR_PROCESS_WRITE},
+                {fileno(thread_stderr), 2, HERDR_PROCESS_WRITE},
+                {cwd, 3, 0}, {dev, 4, 0},
+            };
+            const struct __attribute__((packed)) {
+                herdr_process_directory_slot exact, cwd;
+                char dot[2];
+                herdr_process_directory_slot devices;
+                char dev[5];
+            } metadata = {{-1, HERDR_PROCESS_EXACT_FDS}, {3, sizeof(".")}, ".", {4, sizeof("/dev")}, "/dev"};
+            NSArray<NSString *> *environment = environmentAsArray();
+            const char **env = calloc(environment.count + 1, sizeof(*env));
+            if (!env) error = ENOMEM;
+            else {
+                for (NSUInteger i = 0; i < environment.count; ++i) env[i] = environment[i].UTF8String;
+                error = herdr_worker_prepare_registered_child(engine, (const char *const *)(argv + 1),
+                    cwd, image, env, slots, sizeof(slots) / sizeof(slots[0]), &metadata, sizeof(metadata), &job);
+                free(env);
+            }
+        }
+        if (dev >= 0) close(dev);
+        if (image >= 0) close(image);
+        if (cwd >= 0) close(cwd);
+        if (!error && !job) error = EIO;
+        if (!error) {
+            int status = 0, received = 0;
+            pid_t pid = 0;
+            pthread_cleanup_push(release_pane_wasi, job);
+            do {
+                error = herdr_worker_commit_registered_child(job, &pid);
+                if (error == EINPROGRESS) usleep(20000);
+            } while (error == EINPROGRESS);
+            if (!error) {
+                do {
+                    received = herdr_worker_reap_registered_child(job, &status);
+                    if (!received) usleep(10000);
+                } while (!received);
+                if (received < 0) error = -received;
+            }
+            pthread_cleanup_pop(1);
+            if (!error) return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
+        }
+        fprintf(thread_stderr, "%s: %s\n", argv[0], strerror(error));
+        return 126;
+    }
+}
+
+__attribute__((used, visibility("default"))) int herdr_pane_wasm(int argc, char **argv) {
+    return run_pane_wasi("wasm-jsc", argc, argv);
+}
+__attribute__((used, visibility("default"))) int herdr_pane_wasmkit(int argc, char **argv) {
+    return run_pane_wasi("wasmkit", argc, argv);
+}
+#endif
+
 @interface BrokerRemoteChild : NSObject
 @property(nonatomic, strong) id<HerdrSpawnBrokerWire> fallback;
 @property(nonatomic, strong) BrokerAttachment *attachment;
@@ -725,6 +803,10 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     BOOL kernelTTY = NO;
 #if TARGET_OS_SIMULATOR
     kernelTTY = tty && !separateStderr && [env containsObject:@"HERDR_IOS_PTY=1"];
+    if (kernelTTY) {
+        replaceCommand(@"wasm", @"herdr_pane_wasm", false);
+        replaceCommand(@"wasmkit", @"herdr_pane_wasmkit", false);
+    }
 #endif
     if (setenv("HERDR_IOS_PTY", kernelTTY ? "1" : "0", 1)) { int error = errno; [self releasePane]; reply(error, nil, nil, getpid()); return; }
     const char **values = calloc(env.count + 5, sizeof(char *));
