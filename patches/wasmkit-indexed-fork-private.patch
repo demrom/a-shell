@@ -1,0 +1,496 @@
+--- a/Sources/WasmKit/Platform/SystemVirtualMemory.swift
++++ b/Sources/WasmKit/Platform/SystemVirtualMemory.swift
+@@ -59,6 +59,20 @@
+             return Self.commit(base, offset: offset, byteCount: byteCount)
+         }
+
++        #if canImport(Darwin)
++            /// Replace only the first pages of this owned reservation with writable COW mappings.
++            /// The untouched tail remains anonymous and can be committed by memory.grow.
++            func mapPrivateFile(_ descriptor: Int32, offset: Int, byteCount: Int) -> Bool {
++                let page = Int(getpagesize())
++                guard descriptor >= 0, offset >= 0, offset % page == 0,
++                    byteCount >= 0, byteCount <= reservationBytes, byteCount % page == 0
++                else { return false }
++                guard byteCount > 0 else { return true }
++                return mmap(base, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
++                    descriptor, off_t(offset)) == base
++            }
++        #endif
++
+         /// Release the entire reservation.
+         func deallocate() {
+             Self.release(base, reservationBytes: reservationBytes)
+--- a/Sources/WasmKit/Execution/MprotectLinearMemory.swift
++++ b/Sources/WasmKit/Execution/MprotectLinearMemory.swift
+@@ -20,6 +20,7 @@
+
+         private var vm: SystemVirtualMemory
+         private(set) var committedSize: Int
++        private let allowsRelocation: Bool
+
+         var baseAddress: UnsafeMutableRawPointer { vm.base }
+         var reservationSize: Int { vm.reservationBytes }
+@@ -34,15 +35,44 @@
+                 }
+                 self.vm = vm
+                 self.committedSize = committedSize
++                self.allowsRelocation = false
+             #else
+                 throw Trap(.initialMemorySizeExceedsLimit(byteSize: committedSize))
+             #endif
+         }
+
++        #if canImport(Darwin)
++            init(snapshotFD: Int32, snapshotOffset: Int, snapshotSize: Int, reservationSize: Int, allowsRelocation: Bool) throws {
++                guard let vm = SystemVirtualMemory(reservationBytes: reservationSize, commitBytes: 0) else {
++                    throw Trap(.initialMemorySizeExceedsLimit(byteSize: snapshotSize))
++                }
++                guard vm.mapPrivateFile(snapshotFD, offset: snapshotOffset, byteCount: snapshotSize) else {
++                    vm.deallocate()
++                    throw Trap(.initialMemorySizeExceedsLimit(byteSize: snapshotSize))
++                }
++                self.vm = vm
++                self.committedSize = snapshotSize
++                self.allowsRelocation = allowsRelocation
++            }
++            mutating func replaceWithSnapshot(_ descriptor: Int32, offset: Int, byteCount: Int) throws {
++                guard vm.mapPrivateFile(descriptor, offset: offset, byteCount: byteCount) else {
++                    throw Trap(.initialMemorySizeExceedsLimit(byteSize: byteCount))
++                }
++                committedSize = byteCount
++            }
++        #endif
++
+         mutating func grow(to newCommittedSize: Int) throws {
+             precondition(newCommittedSize >= committedSize)
+-            guard newCommittedSize <= reservationSize else {
+-                throw Trap(.memoryOutOfBounds)
++            if newCommittedSize > reservationSize {
++                guard allowsRelocation, let replacement = SystemVirtualMemory(
++                    reservationBytes: newCommittedSize, commitBytes: newCommittedSize)
++                else { throw Trap(.memoryOutOfBounds) }
++                replacement.base.copyMemory(from: vm.base, byteCount: committedSize)
++                vm.deallocate()
++                vm = replacement
++                committedSize = newCommittedSize
++                return
+             }
+             let delta = newCommittedSize - committedSize
+             guard delta > 0 else { return }
+--- a/Sources/WasmKit/Execution/Instances.swift
++++ b/Sources/WasmKit/Execution/Instances.swift
+@@ -871,6 +871,29 @@
+         }
+     #endif
+
++    #if canImport(Darwin) && !$Embedded
++        /// Called on a parked indexed-fork child, before compiling or executing guest code.
++        mutating func restorePrivateFile(_ descriptor: Int32, offset: Int, byteCount: Int,
++            engineConfiguration: EngineConfiguration, resourceLimiter: any ResourceLimiter) throws {
++            guard !limit.isMemory64, sharedParkingLot == nil, byteCount >= self.byteCount,
++                byteCount % Self.pageSize == 0, UInt64(byteCount / Self.pageSize) <= maxPageCount,
++                try resourceLimiter.limitMemoryGrowth(to: byteCount)
++            else { throw WasmKitError("Indexed fork private memory exceeds its limits") }
++            if case .mprotect(var mapped) = storage {
++                try mapped.replaceWithSnapshot(descriptor, offset: offset, byteCount: byteCount)
++                storage = .mprotect(mapped)
++                return
++            }
++            let allowsRelocation = engineConfiguration.memoryBoundsChecking == .software
++            let reservationSize = allowsRelocation ? max(byteCount, 64 * 1024 * 1024)
++                : MprotectLinearMemory.wasm32ReservationSize(offsetGuardSize: engineConfiguration.memoryOffsetGuardSize)
++            let mapped = try MprotectLinearMemory(snapshotFD: descriptor, snapshotOffset: offset,
++                snapshotSize: byteCount, reservationSize: reservationSize, allowsRelocation: allowsRelocation)
++            storage.deallocate()
++            storage = .mprotect(mapped)
++        }
++    #endif
++
+     deinit {
+         // Frees the inline `.mprotect`/`.malloc` backing. `.shared` is a no-op: ARC
+         // releases the ref-counted backing when `storage` is torn down.
+--- a/Sources/WasmKit/Execution/IndexedForkStore.swift
++++ b/Sources/WasmKit/Execution/IndexedForkStore.swift
+@@ -1,4 +1,7 @@
+ import WasmParser
++#if canImport(Darwin) && !$Embedded
++import Darwin
++#endif
+
+ private let indexedForkMemory = "__ashell_fork_v1_memory"
+ private let forkMemoryBudget = 32 * 1024 * 1024
+@@ -23,6 +26,26 @@
+
+     fileprivate let imageSHA256: [UInt8]
+     fileprivate let memory: [UInt8]
++    fileprivate let privateFile: PrivateFile?
++    fileprivate var memoryCount: Int { privateFile?.count ?? memory.count }
++
++    fileprivate final class PrivateFile: Sendable {
++        let descriptor: Int32
++        let offset: Int
++        let count: Int
++
++        init(descriptor: Int32, offset: Int, count: Int) {
++            self.descriptor = descriptor
++            self.offset = offset
++            self.count = count
++        }
++
++        deinit {
++            #if canImport(Darwin) && !$Embedded
++            _ = close(descriptor)
++            #endif
++        }
++    }
+     fileprivate let globals: [Scalar]
+     fileprivate let tables: [[Int?]]
+     fileprivate let emptyData: [Bool]
+@@ -41,15 +64,22 @@
+
+     @_spi(WASIPlatform)
+     public func encode() -> [UInt8] {
++        precondition(privateFile == nil)
++        var metadata = encodeMetadata(memoryCount: memory.count)
++        metadata.append(contentsOf: memory)
++        return metadata
++    }
++
++    fileprivate func encodeMetadata(memoryCount: Int) -> [UInt8] {
+         var bytes = Self.wirePrefix
+         bytes.reserveCapacity(60 + globals.count * 9 + tables.count * 4 + tables.reduce(0) { $0 + 4 * $1.count }
+-            + emptyData.count + emptyElements.count + memory.count)
++            + emptyData.count + emptyElements.count + (privateFile == nil ? memory.count : 0))
+         func put<T: FixedWidthInteger>(_ value: T) {
+             var little = value.littleEndian
+             withUnsafeBytes(of: &little) { bytes.append(contentsOf: $0) }
+         }
+         bytes.append(contentsOf: imageSHA256)
+-        for size in [memory.count, globals.count, tables.count, emptyData.count, emptyElements.count] {
++        for size in [memoryCount, globals.count, tables.count, emptyData.count, emptyElements.count] {
+             put(UInt32(size))
+         }
+         for scalar in globals {
+@@ -64,7 +94,6 @@
+         }
+         for flag in emptyData { bytes.append(flag ? 1 : 0) }
+         for flag in emptyElements { bytes.append(flag ? 1 : 0) }
+-        bytes.append(contentsOf: memory)
+         return bytes
+     }
+
+@@ -73,18 +102,44 @@
+     /// already-validated executable, not from the snapshot itself.
+     @_spi(WASIPlatform)
+     public static func decode(_ bytes: [UInt8], imageSHA256: [UInt8]) throws -> ForkStoreSnapshot {
++        try decode(bytes, imageSHA256: imageSHA256, privateFile: nil)
++    }
++
++    #if canImport(Darwin) && !$Embedded
++    /// The producer must close all writable mappings and handles before transfer.
++    @_spi(WASIPlatform)
++    public static func decodePrivateFile(_ metadata: [UInt8], imageSHA256: [UInt8], descriptor: Int32,
++        offset: Int, count: Int) throws -> ForkStoreSnapshot {
++        let malformed = WasmKitError("Invalid indexed fork private file")
++        let flags = fcntl(descriptor, F_GETFL)
++        var status = stat()
++        let (end, overflow) = offset.addingReportingOverflow(count)
++        guard flags >= 0, flags & O_ACCMODE == O_RDONLY, fstat(descriptor, &status) == 0,
++            status.st_mode & S_IFMT == S_IFREG, status.st_nlink == 0, !overflow,
++            status.st_size == end, offset > 0, offset % Int(getpagesize()) == 0,
++            count >= 0, count <= forkMemoryBudget, count % MemoryEntity.pageSize == 0
++        else { throw malformed }
++        let owned = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
++        guard owned >= 0 else { throw malformed }
++        return try decode(metadata, imageSHA256: imageSHA256, privateFile: PrivateFile(descriptor: owned, offset: offset, count: count))
++    }
++    #endif
++
++    private static func decode(_ bytes: [UInt8], imageSHA256: [UInt8], privateFile: PrivateFile?) throws -> ForkStoreSnapshot {
+         let malformed = WasmKitError("Malformed indexed fork snapshot")
+         guard bytes.count <= maximumWireSize, imageSHA256.count == 32 else { throw malformed }
+         var input = WireInput(bytes: bytes)
+         guard try input.take(wirePrefix.count).elementsEqual(wirePrefix) else { throw malformed }
+         guard try input.take(32).elementsEqual(imageSHA256) else { throw WasmKitError("Indexed fork image identity mismatch") }
+         let memoryCount = try input.count(limit: forkMemoryBudget)
+-        guard memoryCount % MemoryEntity.pageSize == 0 else { throw malformed }
++        guard memoryCount % MemoryEntity.pageSize == 0, privateFile.map({ $0.count == memoryCount }) ?? true
++        else { throw malformed }
++        let inlineCount = privateFile == nil ? memoryCount : 0
+         let globalCount = try input.count(limit: forkIndexBudget)
+         let tableCount = try input.count(limit: forkIndexBudget)
+         let dataCount = try input.count(limit: forkIndexBudget)
+         let elementCount = try input.count(limit: forkIndexBudget)
+-        guard input.remaining >= memoryCount + globalCount * 5 + tableCount * 4 + dataCount + elementCount else {
++        guard input.remaining >= inlineCount + globalCount * 5 + tableCount * 4 + dataCount + elementCount else {
+             throw malformed
+         }
+         let globals = try (0..<globalCount).map { _ -> Scalar in
+@@ -98,7 +153,7 @@
+         let tables = try (0..<tableCount).map { _ -> [Int?] in
+             let entries = try input.count(limit: tableSpace)
+             tableSpace -= entries
+-            guard input.remaining >= entries * 4 + memoryCount else { throw malformed }
++            guard input.remaining >= entries * 4 + inlineCount else { throw malformed }
+             return try (0..<entries).map { _ -> Int? in
+                 let index = try input.read(UInt32.self)
+                 if index == UInt32.max { return nil }
+@@ -107,8 +162,9 @@
+             }
+         }
+         let availability = try input.take(dataCount + elementCount)
+-        guard availability.allSatisfy({ $0 <= 1 }), input.remaining == memoryCount else { throw malformed }
+-        return ForkStoreSnapshot(imageSHA256: imageSHA256, memory: Array(try input.take(memoryCount)), globals: globals,
++        guard availability.allSatisfy({ $0 <= 1 }), input.remaining == inlineCount else { throw malformed }
++        return ForkStoreSnapshot(imageSHA256: imageSHA256, memory: Array(try input.take(inlineCount)),
++            privateFile: privateFile, globals: globals,
+             tables: tables, emptyData: availability.prefix(dataCount).map { $0 == 1 },
+             emptyElements: availability.suffix(elementCount).map { $0 == 1 })
+     }
+@@ -117,7 +173,8 @@
+     /// pass `validateIndexedForkProjection()` before restoring the state.
+     @_spi(WASIPlatform)
+     public func withProjection<Result>(_ body: (UnsafeRawBufferPointer, [Value], [[Int?]]) throws -> Result) rethrows -> Result {
+-        try memory.withUnsafeBytes { try body($0, globals.map(\.value), tables) }
++        precondition(privateFile == nil, "Only inline snapshots support projection into another engine")
++        return try memory.withUnsafeBytes { try body($0, globals.map(\.value), tables) }
+     }
+
+     /// Check the Binaryen wasm32 rewind header without executing guest code.
+@@ -126,16 +183,34 @@
+     public func validateAsyncifyRewind(data: UInt32, length: UInt32, stackPointer: UInt32) throws {
+         let invalid = WasmKitError("Invalid indexed fork rewind metadata")
+         guard data > 0, data % 4 == 0, (8...(64 * 1024 + 8)).contains(length),
+-              length <= memory.count, data <= memory.count - Int(length), stackPointer <= memory.count else { throw invalid }
++              length <= memoryCount, data <= memoryCount - Int(length), stackPointer <= memoryCount else { throw invalid }
+         let start = Int(data)
+         let size = Int(length)
+-        let (cursor, limit) = memory.withUnsafeBytes { bytes in
+-            (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start, as: UInt32.self)),
+-             UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 4, as: UInt32.self)))
+-        }
++        let cursor: UInt32, limit: UInt32
++        #if canImport(Darwin) && !$Embedded
++        if let privateFile {
++            var words: (UInt32, UInt32) = (0, 0)
++            let read = withUnsafeMutableBytes(of: &words) { buffer in
++                pread(privateFile.descriptor, buffer.baseAddress, buffer.count, off_t(privateFile.offset + start))
++            }
++            guard read == 8 else { throw invalid }
++            (cursor, limit) = (UInt32(littleEndian: words.0), UInt32(littleEndian: words.1))
++        } else {
++            (cursor, limit) = readInlineRewind(at: start)
++        }
++        #else
++        (cursor, limit) = readInlineRewind(at: start)
++        #endif
+         guard cursor >= start + 8, cursor <= limit, limit == start + size else { throw invalid }
+     }
+
++    private func readInlineRewind(at offset: Int) -> (UInt32, UInt32) {
++        memory.withUnsafeBytes { bytes in
++            (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)),
++             UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self)))
++        }
++    }
++
+     private struct WireInput {
+         let bytes: [UInt8]
+         private(set) var offset = 0
+@@ -165,6 +240,20 @@
+     /// the parent store. The caller has verified the indexed module profile.
+     @_spi(WASIPlatform)
+     public func captureIndexedForkStore(imageSHA256: [UInt8]) throws -> ForkStoreSnapshot {
++        try captureIndexedForkStore(imageSHA256: imageSHA256, copyMemory: true).0
++    }
++
++    /// Borrow the unwound parent memory only while the caller writes its snapshot.
++    @_spi(WASIPlatform)
++    public func withIndexedForkStoreMemory<Result>(imageSHA256: [UInt8],
++        _ body: ([UInt8], UnsafeRawBufferPointer) throws -> Result) throws -> Result {
++        let (metadata, memory) = try captureIndexedForkStore(imageSHA256: imageSHA256, copyMemory: false)
++        return try memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { bytes in
++            try body(metadata.encodeMetadata(memoryCount: bytes.count), bytes)
++        }
++    }
++
++    private func captureIndexedForkStore(imageSHA256: [UInt8], copyMemory: Bool) throws -> (ForkStoreSnapshot, Memory) {
+         guard imageSHA256.count == 32 else { throw WasmKitError("Invalid indexed fork image identity") }
+         let (memory, globals) = try indexedForkResources()
+         guard memory.byteCount <= forkMemoryBudget else { throw WasmKitError("Indexed fork memory exceeds 32 MiB") }
+@@ -201,15 +290,15 @@
+             default: throw WasmKitError("Indexed fork requires integer mutable globals")
+             }
+         }
+-        let bytes = try memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { Array($0) }
++        let bytes = copyMemory ? try memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { Array($0) } : []
+         // A segment's only mutable state is whether it has been dropped.
+         // An originally empty segment is observationally identical to a
+         // dropped segment. The child already has its own payload and refs.
+-        return ForkStoreSnapshot(
+-            imageSHA256: imageSHA256, memory: bytes, globals: scalars, tables: tables,
++        return (ForkStoreSnapshot(
++            imageSHA256: imageSHA256, memory: bytes, privateFile: nil, globals: scalars, tables: tables,
+             emptyData: handle.dataSegments.map { $0.withValue { $0.data.isEmpty } },
+             emptyElements: handle.elementSegments.map { $0.withValue { $0.references.isEmpty } }
+-        )
++        ), memory)
+     }
+
+     fileprivate func indexedForkResources() throws -> (Memory, [Global]) {
+@@ -238,19 +327,25 @@
+         guard start == nil, importsAreFunctionsOnly,
+             data.count == snapshot.emptyData.count, elements.count == snapshot.emptyElements.count,
+             memoryTypes.count == 1, !memoryTypes[0].shared, !memoryTypes[0].isMemory64,
+-            memoryTypes[0].min <= UInt64(snapshot.memory.count / MemoryEntity.pageSize),
++            memoryTypes[0].min <= UInt64(snapshot.memoryCount / MemoryEntity.pageSize),
+             tableTypes.count == snapshot.tables.count,
+             zip(tableTypes, snapshot.tables).allSatisfy({ type, entries in
+                 type.elementType == .funcRef && !type.limits.isMemory64 && type.limits.min <= UInt64(entries.count)
+             })
+         else { throw WasmKitError("Unsupported indexed fork image: imported state, implicit start or incompatible resources") }
+         let child = try instantiate(store: store, imports: imports)
+-        try child.handle.withValue { try $0.compileAllFunctions(store: store) }
+         let (memory, globals) = try child.indexedForkResources()
+-        guard memory.byteCount <= snapshot.memory.count, globals.count == snapshot.globals.count,
++        guard memory.byteCount <= snapshot.memoryCount, globals.count == snapshot.globals.count,
+             child.handle.tables.count == snapshot.tables.count
+         else { throw WasmKitError("Indexed fork store shape differs from snapshot") }
+         try memory.handle.withValue { target in
++            #if canImport(Darwin) && !$Embedded
++            if let file = snapshot.privateFile {
++                try target.restorePrivateFile(file.descriptor, offset: file.offset, byteCount: file.count,
++                    engineConfiguration: store.engine.configuration, resourceLimiter: store.resourceLimiter)
++                return
++            }
++            #endif
+             let growth = (snapshot.memory.count - target.byteCount) / MemoryEntity.pageSize
+             if growth > 0 {
+                 _ = try target.grow(by: growth, resourceLimiter: store.resourceLimiter)
+@@ -258,6 +353,7 @@
+             }
+             if !snapshot.memory.isEmpty { try target.write(offset: 0, bytes: snapshot.memory[...]) }
+         }
++        try child.handle.withValue { try $0.compileAllFunctions(store: store) }
+         for (global, value) in zip(globals, snapshot.globals) { try global.assign(value.value) }
+         for (handle, entries) in zip(child.handle.tables, snapshot.tables) {
+             try handle.withValue { table in
+--- /dev/null
++++ b/Tests/WasmKitTests/PrivateForkStoreTests.swift
+@@ -0,0 +1,68 @@
++#if canImport(Darwin) && !$Embedded
++import Darwin
++import Testing
++import WAT
++
++@_spi(WASIPlatform) import WasmKit
++
++@Suite struct PrivateForkStoreTests {
++    @Test(arguments: [false, true])
++    func mappedChildKeepsPrivateWritesAndAnonymousGrowth(softwareBounds: Bool) throws {
++        let module = try parseWasm(bytes: wat2wasm("""
++            (module
++              (memory (export "memory") (export "__ashell_fork_v1_memory") 1 1025)
++              (func (export "seed") i32.const 42 i32.const 71 i32.store8)
++              (func (export "mutate") (result i32 i32 i32)
++                i32.const 42 i32.load8_u
++                i32.const 42 i32.const 82 i32.store8
++                i32.const 1 memory.grow
++                i32.const 65536 i32.load8_u)
++              (func (export "read") (result i32) i32.const 42 i32.load8_u)
++              (func (export "growPastReservation") (result i32 i32 i32)
++                i32.const 1023 memory.grow
++                i32.const 67108864 i32.load8_u
++                i32.const 42 i32.load8_u))
++            """))
++        let digest = [UInt8](repeating: 42, count: 32)
++        let parent = try module.instantiate(store: Store(engine: Engine()))
++        try #require(parent.exports[function: "seed"]).invoke()
++        try parent.withIndexedForkStoreMemory(imageSHA256: digest) { metadata, bytes in
++            var name = Array("/tmp/ashell-private-snapshot.XXXXXXXX".utf8CString)
++            var writeFD = mkstemp(&name)
++            try #require(writeFD >= 0)
++            defer { if writeFD >= 0 { _ = close(writeFD) } }
++            let readFD = open(&name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
++            defer { if readFD >= 0 { _ = close(readFD) } }
++            try #require(unlink(&name) == 0)
++            try #require(readFD >= 0)
++            let page = Int(getpagesize())
++            try #require(ftruncate(writeFD, off_t(page + bytes.count)) == 0)
++            try #require(pwrite(writeFD, bytes.baseAddress, bytes.count, off_t(page)) == bytes.count)
++            #expect(throws: WasmKitError.self) {
++                _ = try ForkStoreSnapshot.decodePrivateFile(metadata, imageSHA256: digest,
++                    descriptor: writeFD, offset: page, count: bytes.count)
++            }
++            #expect(throws: WasmKitError.self) {
++                _ = try ForkStoreSnapshot.decodePrivateFile(metadata, imageSHA256: digest,
++                    descriptor: readFD, offset: page + 1, count: bytes.count)
++            }
++            let closing = writeFD
++            writeFD = -1
++            try #require(close(closing) == 0)
++            let snapshot = try ForkStoreSnapshot.decodePrivateFile(metadata, imageSHA256: digest,
++                descriptor: readFD, offset: page, count: bytes.count)
++            let childEngine = Engine(configuration: EngineConfiguration(memoryBoundsChecking: softwareBounds ? .software : .mprotect))
++            let child = try module.restoreIndexedForkStore(snapshot, imageSHA256: digest, store: Store(engine: childEngine))
++            #expect(try #require(child.exports[function: "mutate"]).invoke() == [.i32(71), .i32(1), .i32(0)])
++            if softwareBounds {
++                #expect(try #require(child.exports[function: "growPastReservation"]).invoke() == [.i32(2), .i32(0), .i32(82)])
++            }
++            #expect(try #require(child.exports[function: "read"]).invoke() == [.i32(82)])
++            #expect(try #require(parent.exports[function: "read"]).invoke() == [.i32(71)])
++            var fileByte: UInt8 = 0
++            try #require(pread(readFD, &fileByte, 1, off_t(page + 42)) == 1)
++            #expect(fileByte == 71)
++        }
++    }
++}
++#endif
+--- a/Tests/WasmKitTests/IndexedForkStoreTests.swift
++++ b/Tests/WasmKitTests/IndexedForkStoreTests.swift
+@@ -63,11 +63,11 @@
+         let parentMemory = try #require(parent.exports[memory: "memory"])
+         let childMemory = try #require(child.exports[memory: "memory"])
+         #expect(childMemory.byteCount == 131072)
+-        childMemory.withUnsafeMutableBufferPointer(offset: 65536, count: 1) { bytes in
++        try childMemory.withUnsafeMutableBufferPointer(offset: 65536, count: 1) { bytes in
+             #expect(bytes[0] == 82)
+             bytes[0] = 88
+         }
+-        #expect(parentMemory.withUnsafeBufferPointer(offset: 65536, count: 1) { $0[0] } == 82)
++        #expect(try parentMemory.withUnsafeBufferPointer(offset: 65536, count: 1) { $0[0] } == 82)
+         #expect(throws: WasmKitError.self) {
+             _ = try module.restoreIndexedForkStore(snapshot, imageSHA256: [UInt8](repeating: 1, count: 32),
+                                                     store: childStore, imports: imports(childStore))
+--- a/Tests/WasmKitTests/ProcessImagePreparationTests.swift
++++ b/Tests/WasmKitTests/ProcessImagePreparationTests.swift
+@@ -74,7 +74,7 @@
+         var imports = Imports()
+         imports.define(module: "observer", name: "memory", memory)
+         #expect(throws: WasmKitError.self) { try module.prepareWASICommand(store: store, imports: imports) }
+-        memory.withUnsafeMutableBufferPointer(offset: 0, count: 1) { bytes in
++        try memory.withUnsafeMutableBufferPointer(offset: 0, count: 1) { bytes in
+             #expect(bytes[0] == 0)
+         }
+     }
+--- a/Tests/WASITests/ProcessWorkingDirectoryTests.swift
++++ b/Tests/WASITests/ProcessWorkingDirectoryTests.swift
+@@ -49,7 +49,7 @@
+                                                        7, 10, 1, 6, 109, 101, 109, 111, 114, 121, 2, 0])
+                     let instance = try module.instantiate(store: Store(engine: Engine()))
+                     let memory = try #require(instance.exports[memory: "memory"])
+-                    memory.withUnsafeMutableBufferPointer(offset: 16, count: 5) { image in
++                    try memory.withUnsafeMutableBufferPointer(offset: 16, count: 5) { image in
+                         Array("image".utf8).withUnsafeBytes { image.copyMemory(from: $0) }
+                     }
+                     let calls = try #require(replacement.wasiHostModules(Memory.self)["wasi_snapshot_preview1"]?.functions)
+@@ -57,7 +57,7 @@
+                     let args: [Value] = [.i32(cwd), .i32(1), .i32(16), .i32(5), .i32(0),
+                                          .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(32)]
+                     #expect(try open.implementation(memory, args) == [.i32(0)])
+-                    let slot = memory.withUnsafeBufferPointer(offset: 32, count: 4) { $0.loadUnaligned(as: UInt32.self) }
++                    let slot = try memory.withUnsafeBufferPointer(offset: 32, count: 4) { $0.loadUnaligned(as: UInt32.self) }
+                     let opened = try replacement.duplicateProcessHostDescriptor(slot, writing: false)
+                     defer { _ = Darwin.close(opened) }
+                     var byte: UInt8 = 0
