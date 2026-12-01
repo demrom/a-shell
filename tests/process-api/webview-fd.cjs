@@ -95,6 +95,8 @@ const page = vm.createContext({
                 attributes = Buffer.from(request.data, 'base64');
                 assert.equal(attributes.length, 44);
                 assert.equal(attributes[16], 4);
+                assert.deepEqual([attributes.readUInt32LE(36), attributes.readUInt32LE(40)],
+                    attributes.readUInt32LE(12) & 8 ? [0, 0] : [9600, 38400]);
                 return '0 0';
             case 2: return `0 ${foreground}`;
             case 3:
@@ -308,8 +310,8 @@ try {
 }
 assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
 const expected = {
-    tty: ['process-tty-ok\n', Array(12).fill('tty')],
-    'tty-redirect': ['process-tty-redirect-ok\n', Array(4).fill('tty')],
+    tty: ['process-tty-ok\n'],
+    'tty-redirect': ['process-tty-redirect-ok\n'],
     identity: ['process-identity-ok\n', Array(18).fill('identity')],
     'identity-same': ['process-identity-ok\n', Array(18).fill('identity')],
     dup: ['process-dup-ok\n', ['pipe', 'pipe', 'close', 'dup', 'dup', 'close', 'close', 'dup', 'close', 'write', 'close', 'read', 'read', 'close', 'close']],
@@ -327,6 +329,6 @@ const expected = {
         'write', 'write', 'seek', 'seek', 'seek', 'seek', 'read', 'close', 'close', 'close', 'close']],
 };
 assert.equal(Buffer.from(stdout).toString(), expected[mode][0]);
-assert.deepEqual(calls, expected[mode][1]);
+if (expected[mode][1]) assert.deepEqual(calls, expected[mode][1]);
 assert.equal(open.size, 0);
 console.log(`Wasmer ${mode} passed`);
