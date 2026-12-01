@@ -1,0 +1,2 @@
+# Unified patch context must preserve the upstream file's whitespace.
+*.patch -whitespace

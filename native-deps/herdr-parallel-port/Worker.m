@@ -232,6 +232,32 @@ int herdr_worker_open_null_device(int access, int *opened) {
     }
 }
 
+__attribute__((used, visibility("default")))
+int herdr_worker_open_readonly_file(int directory, const char *path, bool follow, int *opened) {
+    if (!opened) return EINVAL;
+    *opened = -1;
+    if (!path || directory < 0) return EINVAL;
+    @autoreleasepool {
+        BrokerAttachment *attachment;
+        @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
+        if (!attachment) return ENOTSUP;
+        NSString *name = [NSString stringWithUTF8String:path];
+        if (!name) return EILSEQ;
+        NSFileHandle *root = [[NSFileHandle alloc] initWithFileDescriptor:directory closeOnDealloc:NO];
+        __block int error = EPIPE;
+        __block int result = -1;
+        [[attachment proxy] openReadOnlyFileV1:root path:name follow:follow reply:^(int status, NSFileHandle *file) {
+            error = status;
+            if (status) return;
+            if (!file) { error = EPROTO; return; }
+            result = fcntl(file.fileDescriptor, F_DUPFD_CLOEXEC, 0);
+            if (result < 0) error = errno;
+        }];
+        *opened = result;
+        return error;
+    }
+}
+
 static id<HerdrSpawnBrokerWire> native_broker(BrokerAttachment **attachment, id<HerdrSpawnBrokerWire> *fallback) {
     @synchronized (BrokerAttachment.class) { *attachment = boundBroker; *fallback = spawnBroker; }
     return *attachment ? [*attachment proxy] : *fallback;

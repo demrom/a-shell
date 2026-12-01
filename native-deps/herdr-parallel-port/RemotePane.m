@@ -57,7 +57,9 @@ static void log_host_library(const char *phase) {
 @property(nonatomic, copy) void (^retireBroker)(void);
 // Zero: not observed. -1: observed without status. Otherwise kernel status + 1.
 @property(atomic) int executorExit;
-@property(atomic) BOOL signalSent;
+// Last acknowledged potentially terminating signal for this exact lease.
+// Read and write under @synchronized(pane) to order it with the XPC reply.
+@property(nonatomic) int acknowledgedSignal;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic) BOOL wasPreparedAsWASI;
@@ -209,6 +211,9 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
 @property(nonatomic, weak) NSXPCConnection *leaseConnection;
 @property(atomic) pid_t leasePID;
 @property(nonatomic, strong) NSUUID *leaseRequest;
+@property(nonatomic, copy) NSArray<NSFileHandle *> *readDirectories;
+@property(nonatomic, strong) NSFileHandle *namedInputDirectory;
+@property(nonatomic, copy) NSDictionary<NSString *, NSString *> *namedInputs;
 @property(nonatomic, copy) int (^claimLease)(void);
 @property(nonatomic, strong) NSXPCListener *listener;
 @property(nonatomic, strong) NSMutableSet<NSXPCConnection *> *attachments;
@@ -420,27 +425,94 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
                     const int nativeSignal = virtualStop ? SIGSTOP : value;
                     if (kill(pane.kernelPID, nativeSignal)) error = errno;
                     else if (virtualStop && !pane.kernelStopped) pane.logicalStopSignal = SIGTSTP;
+                    else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
                 }
             }
 #else
             error = ENOTSUP; // XPC cannot resume a stopped extension.
 #endif
-        } else [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
-        if (!error) {
-            if (value) pane.signalSent = YES;
-            failure = 0;
-        } else if (failure == ESRCH) failure = error;
+        } else {
+            @synchronized (pane) {
+                [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
+                // Probes and default stop/ignore signals must not replace a death fallback.
+                if (!error && value && value != SIGSTOP && value != SIGCONT && value != SIGTSTP &&
+                    value != SIGTTIN && value != SIGTTOU && value != SIGCHLD && value != SIGURG &&
+                    value != SIGWINCH && value != SIGINFO) pane.acknowledgedSignal = value;
+            }
+        }
+        if (!error) failure = 0;
+        else if (failure == ESRCH) failure = error;
     }
     return -failure;
 }
-- (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply {
+- (BOOL)ownsCurrentLeaseConnection {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
-    BOOL authorized;
     @synchronized (self) {
-        authorized = connection && connection.processIdentifier == self.leasePID &&
+        return !self.retired && connection && connection.processIdentifier == self.leasePID &&
             (connection == self.leaseConnection || [self.attachments containsObject:connection]);
     }
-    reply(authorized ? [self processControl:operation target:target value:value] : -ESRCH);
+}
+- (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply {
+    reply([self ownsCurrentLeaseConnection] ? [self processControl:operation target:target value:value] : -ESRCH);
+}
+- (void)openReadOnlyFileV1:(NSFileHandle *)directory path:(NSString *)path follow:(BOOL)follow reply:(void (^)(int, NSFileHandle *))reply {
+    if (![self ownsCurrentLeaseConnection]) { reply(ESRCH, nil); return; }
+    if (!path.length || path.isAbsolutePath || [path.pathComponents containsObject:@".."]) { reply(EINVAL, nil); return; }
+    int error = herdr_check_process_vector(@[path], NO);
+    const char *name = path.fileSystemRepresentation;
+    if (error || !name || strlen(name) >= PATH_MAX) { reply(error ?: ENAMETOOLONG, nil); return; }
+    struct stat requested;
+    error = herdr_directory_identity(directory, &requested);
+    if (error) { reply(error, nil); return; }
+    struct stat filesystemRoot;
+    if (stat("/", &filesystemRoot)) { reply(EPERM, nil); return; }
+    NSFileHandle *base = nil;
+    NSString *operand = path;
+    if (requested.st_dev == filesystemRoot.st_dev && requested.st_ino == filesystemRoot.st_ino) {
+        // The default '/' preopen is sandboxed in the worker. Only exact
+        // invocation operands, never that entire tree, can use this fallback.
+        operand = self.namedInputs[path];
+        base = operand ? self.namedInputDirectory : nil;
+    } else {
+        for (NSFileHandle *root in self.readDirectories) {
+            struct stat granted;
+            if (!herdr_directory_identity(root, &granted) && requested.st_dev == granted.st_dev && requested.st_ino == granted.st_ino) {
+                base = root;
+                break;
+            }
+        }
+    }
+    if (!base) { reply(EPERM, nil); return; }
+    int fd = openat(base.fileDescriptor, operand.fileSystemRepresentation,
+                    O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_RESOLVE_BENEATH | (follow ? 0 : O_NOFOLLOW_ANY));
+    if (fd < 0) { reply(errno == ENOTCAPABLE ? EPERM : errno, nil); return; }
+    error = herdr_check_process_executable(fd);
+    if (error) { close(fd); reply(error, nil); return; }
+    reply(0, [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES]);
+}
+- (void)configureNamedInputs:(NSArray<NSString *> *)argv {
+    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    if (!documents) return;
+    int fd = open(documents.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    NSFileHandle *directory = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    char actualPath[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, actualPath) == -1) return;
+    NSString *root = [[NSFileManager.defaultManager stringWithFileSystemRepresentation:actualPath length:strlen(actualPath)] stringByAppendingString:@"/"];
+    NSString *alias = [documents.path stringByAppendingString:@"/"];
+    NSMutableDictionary<NSString *, NSString *> *inputs = [NSMutableDictionary new];
+    for (NSString *argument in argv) {
+        if (!argument.isAbsolutePath || [argument.pathComponents containsObject:@".."]) continue;
+        NSString *prefix = [argument hasPrefix:root] ? root : ([argument hasPrefix:alias] ? alias : nil);
+        if (!prefix || argument.length == prefix.length) continue;
+        NSString *relative = [argument substringFromIndex:prefix.length];
+        if (!relative.length || relative.isAbsolutePath || relative.length >= PATH_MAX) continue;
+        inputs[[argument substringFromIndex:1]] = relative;
+    }
+    if (inputs.count) {
+        self.namedInputDirectory = directory;
+        self.namedInputs = inputs;
+    }
 }
 - (void)streamTerminalV1:(NSFileHandle *)file operation:(int)operation value:(int)value
                     input:(NSData *)input reply:(void (^)(int, NSData *))reply {
@@ -717,6 +789,19 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         }, ^(SpawnBroker *lease) {
             lease.processDomain = domain;
             lease.process = child;
+            if (directory) {
+                NSMutableArray<NSFileHandle *> *roots = [NSMutableArray arrayWithObject:directory];
+                if (slots.length > handles.count * sizeof(herdr_process_slot)) {
+                    // The complete metadata validator already rejected any
+                    // directory handle without a matching directory record.
+                    for (NSFileHandle *handle in handles) {
+                        struct stat identity;
+                        if (!herdr_directory_identity(handle, &identity)) [roots addObject:handle];
+                    }
+                }
+                lease.readDirectories = roots;
+                [lease configureNamedInputs:argv];
+            }
         });
         free(values);
     }
@@ -1112,7 +1197,12 @@ static int remote_pane_completion(RemotePane *pane, int *status, struct rusage *
             // on current sender structures being the same in a future build.
             unsigned char bytes[sizeof(record) + 1];
             ssize_t count = recv(pane.completionReader.fileDescriptor, bytes, sizeof(bytes), MSG_DONTWAIT);
-            if (count < 0) return (errno == EAGAIN || errno == EINTR) ? 0 : -errno;
+            if (count < 0) {
+                int error = errno;
+                // Darwin resets the datagram socket when the worker drops
+                // its peer. The kernel death notification may still be pending.
+                return (error == EAGAIN || error == EINTR || error == ECONNRESET) ? 0 : -error;
+            }
             if (!count) return 0; // Death may precede a completion frame.
             if (count != sizeof(record)) return -EPROTO;
             pane.completion = [NSData dataWithBytes:bytes length:sizeof(record)];
@@ -1139,18 +1229,24 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
         if (waitStatus) *waitStatus = W_EXITCODE(*status_out, 0);
         return completion;
     }
-    if (executorExit > 0) {
+    BOOL tracked = pane.completionReader != nil;
+    if (executorExit != 0) {
         int raw = executorExit - 1;
+        if (executorExit < 0) {
+            // NOTE_EXIT confirms this generation is dead, even when Darwin
+            // withholds NOTE_EXITSTATUS. Report the broker's death fallback,
+            // not a transport error and not a claimed kernel exit status.
+            @synchronized (pane) { raw = W_EXITCODE(0, pane.acknowledgedSignal ?: SIGKILL); }
+        }
         if (WIFSIGNALED(raw)) *status_out = 128 + WTERMSIG(raw);
         else if (WIFEXITED(raw)) *status_out = WEXITSTATUS(raw);
         else return -EIO;
         if (waitStatus) *waitStatus = raw;
         return 1;
     }
-    if (executorExit < 0) return -EPIPE;
-    if (completion < 0 && !(waitStatus && pane.signalSent)) return completion;
+    if (completion < 0 && !(tracked && completion == -EPIPE)) return completion;
     if (pane.cancelled && !waitStatus) { *status_out = 137; return 1; }
-    if (pane.interrupted) return waitStatus && pane.signalSent ? 0 : -EPIPE;
+    if (pane.interrupted) return tracked ? 0 : -EPIPE;
     // A tracked executor may be stopped and cannot answer synchronous XPC.
     // Its completion datagram and exit watch remain readable in the host.
     if (waitStatus && pane.completionReader) return 0;
@@ -1178,8 +1274,10 @@ static int remote_pane_poll_usage(void *job, int *status_out, struct rusage *usa
     }];
     // XPC can notice the dead process before the kernel exit event. A
     // registered wait must not replace its pending POSIX status with EPIPE.
-    if (result == -EPIPE && waitStatus && pane.signalSent) return 0;
-    if (result == -EPIPE) pane.interrupted = YES;
+    if (result == -EPIPE) {
+        pane.interrupted = YES;
+        if (tracked) return 0;
+    }
     return result;
 }
 int herdr_pane_state(void *job, char *command, size_t capacity, int *pid_out) {

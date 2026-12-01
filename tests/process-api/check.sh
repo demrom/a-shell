@@ -151,6 +151,7 @@ case $mode in
         exit "$failed" ;;
     gnu-env|gnu-timeout|gnu-timeout-group|gnu-xargs|gnu-nice|gnu-nohup|gnu-make)
         case $engines in wasm|wasmkit) ;; *) printf 'Specify one engine\n' >&2; exit 2 ;; esac
+        gnu_dir=${PROCESS_TEST_GNU_DIR:-"$HOME/Documents/bin"}
         case $mode in
             gnu-make)
                 payload="$PWD/gnu-make.wasm"
@@ -169,7 +170,7 @@ case $mode in
                 fi ;;
             gnu-env)
                 printf '%s\n' "value with spaces|a' b|" > expected-native
-                run "$engines-$mode" "$engines" "$HOME/Documents/bin/gnu-env.wasm3" PROCESS_API='value with spaces' dash -c \
+                run "$engines-$mode" "$engines" "$gnu_dir/gnu-env.wasm3" PROCESS_API='value with spaces' dash -c \
                     'printf "%s|%s|%s\n" "$PROCESS_API" "$1" "$2"' dash "a' b" ''
                 if ! grep -qx 0 "$engines-$mode.status" || ! diff expected-native "$engines-$mode.out" || [ -s "$engines-$mode.err" ]; then
                     failed=1
@@ -177,13 +178,13 @@ case $mode in
             gnu-xargs)
                 printf '"a b" "c\047d"\n' > xargs.input
                 printf '%s\n' '<a b>' "<c'd>" > expected-native
-                run "$engines-$mode" "$engines" "$HOME/Documents/bin/gnu-xargs.wasm3" -a "$PWD/xargs.input" -n 1 dash -c \
+                run "$engines-$mode" "$engines" "$gnu_dir/gnu-xargs.wasm3" -a "$PWD/xargs.input" -n 1 dash -c \
                     'printf "<%s>\n" "$1"' dash
                 if ! grep -qx 0 "$engines-$mode.status" || ! diff expected-native "$engines-$mode.out" || [ -s "$engines-$mode.err" ]; then
                     failed=1
                 fi ;;
             gnu-nice|gnu-nohup)
-                payload="$HOME/Documents/bin/$mode.wasm3"
+                payload="$gnu_dir/$mode.wasm3"
                 launcher="$PWD/run-on-worker.wasm"
                 run "$mode-version" "$engines" "$launcher" "$payload" --version
                 if ! grep -qx 0 "$mode-version.status" || ! grep -q GNU "$mode-version.out" || [ -s "$mode-version.err" ]; then
@@ -194,13 +195,24 @@ case $mode in
                     run nice-adjusted "$engines" "$launcher" "$payload" -n 1 "$payload"
                     run nice-after "$engines" "$launcher" "$payload"
                     for check in nice-before nice-adjusted nice-after; do
-                        if ! grep -qx 0 "$check.status" || [ -s "$check.err" ]; then failed=1; fi
+                        if ! grep -qx 0 "$check.status"; then failed=1; fi
                     done
-                    if ! diff nice-before.out nice-after.out ||
-                       ! awk 'FNR != 1 || $0 !~ /^-?[0-9]+$/ { bad=1 }
+                    if [ -s nice-before.err ] || [ -s nice-after.err ] || ! diff nice-before.out nice-after.out; then
+                        failed=1
+                    fi
+                    if [ "${PROCESS_TEST_NICE_EPERM:-0}" = 1 ]; then
+                        # Physical iOS denies even setting the current priority in the same process.
+                        if ! awk '$0 != "gnu-nice.wasm3: cannot set niceness: Operation not permitted" { bad=1 }
+                                  END { exit (bad || NR != 1) }' nice-adjusted.err; then failed=1; fi
+                        delta=0
+                    else
+                        if [ -s nice-adjusted.err ]; then failed=1; fi
+                        delta=1
+                    fi
+                    if ! awk -v delta="$delta" 'FNR != 1 || $0 !~ /^-?[0-9]+$/ { bad=1 }
                               FILENAME == ARGV[1] { initial=$0+0 }
                               FILENAME == ARGV[2] { adjusted=$0+0 }
-                              END { exit !(!bad && NR == 2 && adjusted == initial + 1) }' nice-before.out nice-adjusted.out; then
+                              END { exit !(!bad && NR == 2 && adjusted == initial + delta) }' nice-before.out nice-adjusted.out; then
                         failed=1
                     fi
                 else
@@ -214,9 +226,9 @@ case $mode in
                     fi
                 fi ;;
             gnu-timeout)
-                check_timeout_sleep "$engines" "$HOME/Documents/bin/gnu-timeout.wasm3" || failed=1 ;;
+                check_timeout_sleep "$engines" "$gnu_dir/gnu-timeout.wasm3" || failed=1 ;;
             gnu-timeout-group)
-                check_timeout_group "$engines" "$HOME/Documents/bin/gnu-timeout.wasm3" || failed=1 ;;
+                check_timeout_group "$engines" "$gnu_dir/gnu-timeout.wasm3" || failed=1 ;;
         esac
         printf '%s\n' "$failed" > result
         exit "$failed" ;;
@@ -269,6 +281,10 @@ for engine in $engines; do
                 cd "$engine-files"
                 run "$row/$engine-$name" "$engine" "$row/${module%:*}.wasm"
                 cd "$row" ;;
+            resources)
+                set --
+                if [ "${PROCESS_TEST_NICE_EPERM:-0}" = 1 ]; then set -- expect-priority-eperm; fi
+                run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" "$@" ;;
             *) run "$engine-$name" "$engine" "$PWD/${module%:*}.wasm" ;;
         esac
         if [ "$mode" = busy-loop-signal ]; then
