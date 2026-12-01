@@ -3122,8 +3122,10 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
     }
     
     func executeWebAssembly(arguments: [String]?) -> Int32 {
-        guard (arguments != nil) else { return -1 }
-        guard (arguments!.count >= 2) else { return -1 } // There must be at least one command
+        guard let arguments, arguments.count >= 2 else { return -1 }
+        // Arguments are data, including embedded line breaks in shell scripts.
+        guard let encodedArguments = try? JSONEncoder().encode(Array(arguments.dropFirst())) else { return -1 }
+        let argumentString = String(decoding: encodedArguments, as: UTF8.self)
         let commandNumber = Int(webAssemblyCommandOrder() - 1)
         NSLog("WebAssembly command position: \(commandNumber)")
         while (commandsStack.count <= commandNumber) {
@@ -3132,17 +3134,7 @@ class SceneDelegate: UIViewController, UIWindowSceneDelegate, WKNavigationDelega
         while (resultStack.count <= commandNumber) {
             resultStack.append(nil)
         }
-        // copy arguments:
-        let command = arguments![1]
-        var argumentString = "["
-        for c in 1...arguments!.count-1 {
-            if let argument = arguments?[c] {
-                // replace quotes and backslashes in arguments:
-                let sanitizedArgument = argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-                argumentString = argumentString + " \"" +  sanitizedArgument + "\","
-            }
-        }
-        argumentString = argumentString + "]"
+        let command = arguments[1]
         NSLog("Entered webAssemblyCommand: \(argumentString) at position: \(commandNumber) = \(commandsStack.count) results: \(resultStack.count)")
         // async functions don't work in WKWebView (so, no fetch, no WebAssembly.instantiateStreaming)
         // Instead, we load the file in swift and send the base64 version to JS
