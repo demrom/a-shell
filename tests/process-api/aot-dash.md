@@ -120,7 +120,7 @@ Median elapsed time in milliseconds, with 20 measured runs after warm-up. Each c
 
 Raw `run/timing-*/samples.tsv`, stdout and stderr are under the receipts root in `signed-sim-dash.dXmHTKia` (native), `signed-sim-dash.tfXVEEIG` (AOT) and `signed-sim-dash.SuxAoB0c` (WasmKit). The independently bounded pipeline runs are `signed-sim-dash.ZMLyDxRh` (AOT) and `signed-sim-dash.xlJ83hei` (WasmKit). The first 180-second watchdogs fired during substitution, after 5 AOT and 3 WasmKit measured samples; those partial samples are not in the medians. The qualified substitution runs used separate 1200-second watchdogs and finished all 21 iterations, in `signed-sim-dash.dZnsaTGP` (AOT) and `signed-sim-dash.yKl1Ooru` (WasmKit). Each iteration started 100 workers. WebView used the initialized terminal on the same installed, digest-checked app; receipts are under `wasm-terminal.GqLL9G1t`. The native background and pipeline were repeated independently in that terminal (`dash-terminal.FhWQJvv0`); neither yielded a valid sample.
 
-## Physical iPhone: signed build 621
+## Physical iPhone: signed build 621 (initial trial)
 
 The host and three fresh worker executables were built from `062094f5a` with the process-capable `ios_system` used for the AOT wrapper. The signed diagnostic package retained unchanged `heliocron` and `zoxide` from a verified 608 seed because their raw payload pins were unavailable. The actual 621 executable and package version were read back before the run; the staged Dash digest matched the Simulator image. These were Release configuration developer-lane builds (`-Onone` for the host); the paired wrapper used the same compilation configuration with and without the AOT archive. Signed iPhoneOS bundle content was 488,346,674 → 490,504,941 bytes (+2,158,267); the signed `WasmKitCommand` Mach-O was 5,712,896 → 7,870,768 bytes (+2,157,872). The no-AOT comparison package was not installed.
 
@@ -138,3 +138,17 @@ A separate terminal-stream wait control also returned 1 in each guest engine. Th
 After the trial, the device was restored to 2.2.2 (585). Two independent installed-app queries confirmed 585, the restored Terminal printed `DASHBASELINE585_OK`, and the lease was released.
 
 Receipts: `phone-package-off-device/device-size.tsv`, `installed-621.json`, `launch-621.json`, `first-fork-readback`, `group-readback`, `final-621-readback`, `585-readback-1.json`, `585-readback-2.json`, and `585-health-review.typed.json` under the receipts root. The optional `JOBS=1` compiler receipt is `jobs-1-compile.log` in the same root.
+
+## Physical iPhone: signed build 622 (follow-up)
+
+The follow-up preserves the 621 package's resources, `ios_system`, and native Dash. It replaces five executables: host, three workers and `WasmKitCommand`. The host and workers use the broker and capability code from the previously device-qualified `b81b89d03` plus the AOT dispatch from `b24f39880`; the AOT wrapper uses the saved phone-qualified WasmKit input with `wasmkit-ios-named-files.patch` verified by reverse-apply check. The unchanged Dash image SHA-256 matches the Simulator and 621 trials. The package is a diagnostic composition, not a new production pin.
+
+| Engine | CPU loop (ms) | `true & wait` | `$(true)` ×100 (ms) | Three-stage pipeline (ms) |
+| --- | ---: | --- | ---: | ---: |
+| `wasm-aot` | 26.785 | `/dev/null`: EPERM | 3403.807 | 99.849 |
+| `wasmkit` | 424.177 | `/dev/null`: EPERM | 10529.819 | 196.395 |
+| WebView `wasm` | 131.685 | `/dev/null`: EPERM | 13454.666 | 379.433 |
+
+Each numeric cell is the median of 20 validated runs after warm-up. All nine warm-ups and all 180 measured runs behind the numeric cells had status 0, exact `ok` stdout and empty stderr. Native Dash results above are from 621, not a rerun on 622. The guest background warm-ups each returned 2 with empty stdout and `cannot open /dev/null: Operation not permitted`; there are no valid background medians. The combined AOT PID/wait/pipe witness also returned 2 before validating the child status. Dash 0.5.12 `src/jobs.c` opens the null device for the first background child when job control is disabled. The foreground pipeline and substitution now pass, so this is a narrower blocker than 621's worker-admission failure. Do not adopt 622 or start the zsh lane until the shared runtime supports this ordinary background stdin open on iPhone and a repeat confirms PID, wait, and inherited pipes there.
+
+After 622, restore again returned 2.2.2 (585) in two independent installed-app queries, `DASHBASELINE585_622_OK` verified the restored terminal, and the lease was released. Receipts: `follow-up-merge-check/` (`signed-diff.txt`, `622.signed.sha256`, `installed-622.json`, `launch-622.json`, `final-622-readback`, `585-readback-1.json`, `585-readback-2.json`, `585-health-review.typed.json`).
