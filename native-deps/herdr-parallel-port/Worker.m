@@ -6,6 +6,7 @@
 #include <TargetConditionals.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -402,7 +403,9 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
         int image = error ? -1 : openat(cwd, argv[1], O_RDONLY | O_CLOEXEC);
         if (!error && image < 0) error = errno;
         int dev = error ? -1 : open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (!error && dev < 0) error = errno;
+        // Signed ExtensionKit workers can open their image and cwd but cannot
+        // open /dev as a directory. A device preopen is not required to run it.
+        if (!error && dev < 0 && errno != EPERM && errno != EACCES) error = errno;
         void *job = NULL;
         if (!error) {
             // Reuse the pane's streams and give the new worker directory
@@ -413,19 +416,25 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
                 {fileno(thread_stderr), 2, HERDR_PROCESS_WRITE},
                 {cwd, 3, 0}, {dev, 4, 0},
             };
-            const struct __attribute__((packed)) {
+            const struct __attribute__((packed)) PaneDirectories {
                 herdr_process_directory_slot exact, cwd;
                 char dot[2];
                 herdr_process_directory_slot devices;
                 char dev[5];
             } metadata = {{-1, HERDR_PROCESS_EXACT_FDS}, {3, sizeof(".")}, ".", {4, sizeof("/dev")}, "/dev"};
+            size_t slotCount = sizeof(slots) / sizeof(slots[0]);
+            size_t metadataSize = sizeof(metadata);
+            if (dev < 0) {
+                --slotCount;
+                metadataSize = offsetof(struct PaneDirectories, devices);
+            }
             NSArray<NSString *> *environment = environmentAsArray();
             const char **env = calloc(environment.count + 1, sizeof(*env));
             if (!env) error = ENOMEM;
             else {
                 for (NSUInteger i = 0; i < environment.count; ++i) env[i] = environment[i].UTF8String;
                 error = herdr_worker_prepare_registered_child(engine, (const char *const *)(argv + 1),
-                    cwd, image, env, slots, sizeof(slots) / sizeof(slots[0]), &metadata, sizeof(metadata), &job);
+                    cwd, image, env, slots, slotCount, &metadata, metadataSize, &job);
                 free(env);
             }
         }
