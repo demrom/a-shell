@@ -1,0 +1,94 @@
+--- a/WasmKitCommand.swift
++++ b/WasmKitCommand.swift
+@@ -252,12 +252,14 @@
+ private enum ProcessControl: Int32 {
+     case getPID, getParentPID, getGroup, setGroup, getSession, setSession, signal
+     case umask, getPriority, setPriority, ignoreHup, spawnSignalState
++    case getForegroundGroup = 13, setForegroundGroup
+ }
+ 
+ private final class ProcessBridge {
+     static let processArity = [
+         "process_has_cwd": 0, "process_fork": 2, "process_pipe": 1, "process_wait": 3,
+         "process_control": 3, "process_kill": 2, "process_dup": 2, "process_dup2": 2, "process_fd_flags": 2, "process_identity": 1,
++        "process_tty": 4,
+         "process_chdir_at": 3, "process_spawn": 10, "process_spawn_at": 10, "process_exec_at": 7,
+     ]
+     private enum ABIError: Int32, Error {
+@@ -478,6 +480,13 @@
+                 return try self.identity(memory: $0, output: args[0].i32)
+             }
+         })
++        imports.define(module: "ashell_v1", name: "process_tty",
++                       Function(store: store, parameters: [.i32, .i32, .i32, .i32], results: [.i32]) { caller, args in
++            self.call(caller: caller) { memory in
++                guard prelude == nil else { throw ABIError.unsupported }
++                return try self.terminal(memory: memory, args: args.map(\.i32))
++            }
++        })
+         imports.define(module: "ashell_v1", name: "process_control",
+                        Function(store: store, parameters: [.i32, .i32, .i32], results: [.i32]) { _, args in
+             let value = prelude == nil ? self.control(arguments: args.map(\.i32)) : self.wasiError(ENOTSUP)
+@@ -970,6 +979,7 @@
+         case "process_has_cwd": return wasi.hasProcessWorkingDirectory ? 1 : 0
+         case "process_identity": return try identity(memory: memory, output: args[0])
+         case "process_control": return control(arguments: args)
++        case "process_tty": return try terminal(memory: memory, args: args)
+         case "process_kill": return try kill(child: Int32(bitPattern: args[0]), signal: Int32(bitPattern: args[1]))
+         case "process_wait": return try wait(memory: memory, child: Int32(bitPattern: args[0]), flags: args[1], output: args[2])
+         case "process_dup": return try duplicate(args[0], minimum: args[1])
+@@ -1018,8 +1028,44 @@
+         return 0
+     }
+ 
++    private func terminal(memory: any ProcessGuestMemory, args: [UInt32]) throws -> Int32 {
++        let operation = args[0], slot = args[1], value = Int32(bitPattern: args[2]), pointer = args[3]
++        guard operation <= 3 else { throw ABIError.invalid }
++        guard slot <= UInt32(Int32.max), wasi.containsProcessDescriptor(slot) else { throw WASIAbi.Errno.EBADF }
++        if operation < 2 {
++            guard pointer != 0 else { throw ABIError.fault }
++            try check(memory, offset: pointer, length: 44)
++        }
++        typealias TTY = @convention(c) (CInt, CInt, Int32, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt32>?) -> Int32
++        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_terminal_attributes") else {
++            throw ABIError.unsupported
++        }
++        let tty = unsafeBitCast(symbol, to: TTY.self)
++        return try Self.withoutCancellation {
++            let fd: CInt
++            do {
++                do { fd = try wasi.duplicateProcessHostDescriptor(slot, writing: false) }
++                catch WASIAbi.Errno.EBADF { fd = try wasi.duplicateProcessHostDescriptor(slot, writing: true) }
++            } catch WASIAbi.Errno.ENOTSUP { return wasiError(ENOTTY) }
++            defer { close(fd) }
++            if operation < 2 {
++                let result = try memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: 44) {
++                    tty(fd, CInt(operation), value, $0.baseAddress, nil)
++                }
++                return result == 0 ? 0 : wasiError(-result)
++            }
++            var device: UInt32 = 0
++            let validation = tty(fd, CInt(operation), value, nil, &device)
++            guard validation == 0 else { return wasiError(-validation) }
++            let result = brokerControl(operation == 2 ? .getForegroundGroup : .setForegroundGroup,
++                                       target: Int32(bitPattern: device), value: value)
++            return result < 0 ? wasiError(-result) : result
++        }
++    }
++
+     func control(arguments: [UInt32]) -> Int32 {
+-        guard let operation = ProcessControl(rawValue: Int32(bitPattern: arguments[0])), operation != .signal else { return wasiError(EINVAL) }
++        guard let operation = ProcessControl(rawValue: Int32(bitPattern: arguments[0])), operation != .signal,
++              operation != .getForegroundGroup, operation != .setForegroundGroup else { return wasiError(EINVAL) }
+         let result = brokerControl(operation, target: Int32(bitPattern: arguments[1]), value: Int32(bitPattern: arguments[2]))
+         return result < 0 ? wasiError(-result) : result
+     }
+@@ -1090,6 +1136,8 @@
+         case ENOSYS: return -52
+         case ENOTDIR: return -54
+         case ENOTSUP: return -58
++        case ENOTTY: return -59
++        case EFAULT: return -21
+         case EPERM: return -63
+         case EPIPE: return -64
+         case ESRCH: return -71

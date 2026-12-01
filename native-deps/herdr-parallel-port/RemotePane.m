@@ -163,6 +163,9 @@ static pid_t reserve_broker_pid(void) {
 // by the existing admission/reap lifecycle, not by the weak PID index.
 @interface ProcessDomain : NSObject
 @property(nonatomic, strong, readonly) NSMapTable<NSNumber *, BrokerChild *> *processes;
+// Terminal ownership is scoped to the initial session, not the Darwin process.
+@property(nonatomic) pid_t terminalSession, foregroundGroup;
+@property(nonatomic, strong) NSNumber *terminalDevice;
 @end
 @implementation ProcessDomain
 - (instancetype)init {
@@ -223,6 +226,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         ProcessDomain *domain = [ProcessDomain new];
         BrokerChild *root = [BrokerChild new];
         root.pid = root.pgid = root.session = pid;
+        domain.terminalSession = domain.foregroundGroup = pid;
         root.fileMask = 022;
         root.processAdmitted = YES;
         [domain.processes setObject:root forKey:@(pid)];
@@ -281,6 +285,27 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         [caller.wasiSpawnSetup getBytes:&setup length:sizeof(setup)];
         uint64_t bits = target < 4 ? setup.signal_mask : setup.ignored_signals;
         return (bits >> (16 * (target % 4))) & UINT16_MAX;
+    }
+    if (operation == HERDR_PROCESS_TTY_GETPGRP || operation == HERDR_PROCESS_TTY_SETPGRP) {
+        @synchronized (domain) {
+            if (!caller.processAdmitted || caller.session != domain.terminalSession) return -ENOTTY;
+            NSNumber *device = @((uint32_t)target);
+            if (domain.terminalDevice && ![domain.terminalDevice isEqual:device]) return -ENOTTY;
+            if (operation == HERDR_PROCESS_TTY_GETPGRP) {
+                if (value) return -EINVAL;
+                domain.terminalDevice = device;
+                return domain.foregroundGroup;
+            }
+            if (value <= 0) return -EINVAL;
+            for (BrokerChild *member in domain.processes.objectEnumerator) {
+                if (member.processAdmitted && member.pgid == value && member.session == caller.session) {
+                    domain.terminalDevice = device;
+                    domain.foregroundGroup = value;
+                    return 0;
+                }
+            }
+            return -EPERM;
+        }
     }
     if (operation != HERDR_PROCESS_SIGNAL && target < 0) return -EINVAL;
     if (operation == HERDR_PROCESS_SIGNAL && (value < 0 || value >= NSIG)) return -EINVAL;
@@ -393,6 +418,19 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             (connection == self.leaseConnection || [self.attachments containsObject:connection]);
     }
     reply(authorized ? [self processControl:operation target:target value:value] : -ESRCH);
+}
+- (void)openNullDeviceV1:(int)access reply:(void (^)(int, NSFileHandle *))reply {
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    BOOL authorized;
+    @synchronized (self) {
+        authorized = connection && connection.processIdentifier == self.leasePID &&
+            (connection == self.leaseConnection || [self.attachments containsObject:connection]);
+    }
+    if (!authorized) { reply(ESRCH, nil); return; }
+    if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR) { reply(EINVAL, nil); return; }
+    int fd = open("/dev/null", access | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) { reply(errno, nil); return; }
+    reply(0, [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES]);
 }
 - (NSXPCListenerEndpoint *)openAttachments {
     NSXPCListener *listener = NSXPCListener.anonymousListener;
@@ -537,7 +575,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     if (continuation && NSXPCConnection.currentConnection) { reply(ENOTSUP, nil, nil); return; }
     int error = image.length ? herdr_check_process_vector(@[image], NO) : EINVAL;
     if (!error && continuation && (!executable ||
-        (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"]))) error = EINVAL;
+        (![image isEqualToString:@"wasmkit"] && ![image isEqualToString:@"wasm-jsc"] && ![image isEqualToString:@"wasm-aot"]))) error = EINVAL;
     if (!error) error = herdr_check_process_vector(argv, NO);
     if (!error) error = herdr_check_process_vector(env, YES);
     if (!error) error = herdr_decode_process_descriptors(handles, slots, NULL);
@@ -1230,6 +1268,12 @@ __attribute__((used, visibility("default")))
 int herdr_host_prepare_indexed_jsc_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
     const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
     return prepare_host_indexed_fork(scope, "wasm-jsc", argv, cwd, executable, continuation, envp, descriptors, count, metadata, size, out);
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_prepare_indexed_aot_fork(void *scope, const char *const *argv, int cwd, int executable, int continuation,
+    const char *const *envp, const herdr_process_descriptor *descriptors, size_t count, const void *metadata, size_t size, void **out) {
+    return prepare_host_indexed_fork(scope, "wasm-aot", argv, cwd, executable, continuation, envp, descriptors, count, metadata, size, out);
 }
 
 __attribute__((used, visibility("default"))) int herdr_host_commit_registered_child(void *handle, pid_t *pid) {

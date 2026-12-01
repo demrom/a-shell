@@ -134,7 +134,7 @@ function prompt(string) {
 // ashell_v1 process imports use the Preview 1 errno numbering.
 function processImports(wasi, memory, environment, generation, prelude, closeOnExec, ownedPreopens, registeredSpawn, stageExec) {
 	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33,
-		noExec: 45, notSupported: 58, overflow: 61 };
+		noExec: 45, notSupported: 58, notTTY: 59, overflow: 61 };
 	const ioLimit = 4096;
 	const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 	const encoder = new TextEncoder();
@@ -269,8 +269,8 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 		});
 	}
 
-	function nextFD(excluding) {
-		for (let fd = 0; fd <= 0x7fffffff; fd++) {
+	function nextFD(excluding, minimum = 0) {
+		for (let fd = minimum; fd <= 0x7fffffff; fd++) {
 			if (fd !== excluding && !wasi.FD_MAP.has(fd)) return fd;
 		}
 		throw -errno.tooManyFDs;
@@ -493,7 +493,7 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 		};
 	}
 
-	return {
+	const imports = {
 		forkIndexed(image, checkpoint, argv) {
 			if (registeredCwd === undefined) return -errno.notSupported;
 			const opened = [];
@@ -546,6 +546,18 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 			else return -errno.invalid;
 			return 0;
 		},
+		process_dup(source, minimum) {
+			if (prelude) return -errno.notSupported;
+			if (source < 0 || !wasi.FD_MAP.has(source)) return -errno.badFD;
+			if (minimum < 0 || minimum >= cwdSelector) return -errno.invalid;
+			try {
+				const target = nextFD(cwdSelector, minimum);
+				const status = imports.process_dup2(source, target);
+				return status === 0 ? target : status;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
 		process_dup2(source, target) {
 			if (source < 0 || target < 0 || (registeredSpawn && target === cwdSelector) || !wasi.FD_MAP.has(source)) return -errno.badFD;
 			if (source === target) return 0;
@@ -557,7 +569,7 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 				return 0;
 			}
 			const entry = wasi.FD_MAP.get(source);
-			const sourceHandle = nativeHandle(entry);
+			const sourceHandle = nativeHandle(entry) ?? streams.get(entry);
 			if (sourceHandle === undefined) return -errno.notSupported;
 			const [status, handle] = request({ op: 'dup', fd: sourceHandle });
 			if (status !== 0) return status;
@@ -688,6 +700,49 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 			for (const fd of closeOnExec) closeForReplacement(fd);
 			commit();
 		},
+		process_identity(output) {
+			if (prelude) return -errno.notSupported;
+			try {
+				const offset = output >>> 0;
+				if (!offset) return -errno.fault;
+				const view = viewAt(offset, 16);
+				const [status, , encoded] = request({ op: 'identity' });
+				if (status !== 0) return status;
+				const binary = atob(encoded);
+				if (binary.length !== 16) return -errno.io;
+				for (let i = 0; i < binary.length; i++) view.setUint8(offset + i, binary.charCodeAt(i));
+				return 0;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
+		process_tty(operation, fd, value, pointer) {
+			if (prelude) return -errno.notSupported;
+			if (operation < 0 || operation > 3) return -errno.invalid;
+			const entry = wasi.FD_MAP.get(fd >>> 0);
+			if (!entry) return -errno.badFD;
+			const handle = nativeHandle(entry) ?? streams.get(entry);
+			if (handle === undefined) return -errno.notTTY;
+			try {
+				let bytes, data;
+				if (operation < 2) {
+					if (pointer === 0) return -errno.fault;
+					const view = viewAt(pointer, 44);
+					bytes = new Uint8Array(view.buffer, pointer >>> 0, 44);
+					if (operation === 1) data = btoa(String.fromCharCode(...bytes));
+				}
+				const [status, result, encoded] = request({ op: 'tty', fd: handle, flags: operation, signal: value, data });
+				if (status !== 0) return status;
+				if (operation === 0) {
+					const output = atob(encoded);
+					if (output.length !== bytes.length) return -errno.io;
+					for (let i = 0; i < bytes.length; i++) bytes[i] = output.charCodeAt(i);
+				}
+				return result;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
 		process_control(operation, target, value) {
 			if (prelude) return -errno.notSupported;
 			try {
@@ -724,6 +779,7 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 			}
 		},
 	};
+	return imports;
 }
 
 // The module is already compiled. Read only the vector sizes of the two

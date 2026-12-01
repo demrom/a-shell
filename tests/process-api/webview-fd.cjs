@@ -6,18 +6,24 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..'), replacement] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create', 'root-exec-at'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [MODE [SCRIPTS_DIR [REPLACEMENT_WASM]]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create', 'root-exec-at', 'identity', 'wait3', 'dup', 'tty', 'tty-redirect'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [MODE [SCRIPTS_DIR [REPLACEMENT_WASM]]]');
 const execImage = mode === 'root-exec-at' ? fs.readFileSync(replacement) : null;
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
 const requests = [];
+// Use distinct values, including high bits, to catch signed or reordered IDs.
+const identities = [501, 0xf0000001, 20, 0x80000002];
 let worker, terminal;
 let bytes = Buffer.alloc(0);
 const open = new Set();
 const stdout = [];
 const capabilityTest = mode === 'preopen' || mode === 'offset' || mode === 'registered';
 let fileOffset = 0n;
+let foreground = 128;
+let attributes = Buffer.alloc(44);
+attributes.writeUInt32LE(0x108, 12); // ICANON | ECHO
+attributes[16] = 4; // VEOF
 const fileContents = Buffer.from('RS ');
 const stat = (mode, size) => `stat(st_mode: ${mode}, st_ino: 42, st_nlink: 1, st_size: ${size}, ` +
     'st_atimespec: timespec(tv_sec: 1, tv_nsec: 0), st_mtimespec: timespec(tv_sec: 1, tv_nsec: 0), ' +
@@ -105,6 +111,34 @@ const page = vm.createContext({
         calls.push(request.op);
         requests.push(request);
         switch (request.op) {
+        case 'tty': {
+            assert.ok(mode === 'tty' || mode === 'tty-redirect');
+            assert.ok(request.fd === 0 || request.fd === 1);
+            if (mode === 'tty-redirect') return '-59 0';
+            switch (request.flags) {
+            case 0: return `0 0 ${attributes.toString('base64')}`;
+            case 1:
+                assert.equal(request.signal, 0);
+                attributes = Buffer.from(request.data, 'base64');
+                assert.equal(attributes.length, 44);
+                assert.equal(attributes[16], 4);
+                return '0 0';
+            case 2: return `0 ${foreground}`;
+            case 3:
+                if (request.signal === 999) return '-63 0';
+                assert.ok(request.signal === 128 || request.signal === 129);
+                foreground = request.signal;
+                return '0 0';
+            default: assert.fail(`Unexpected terminal operation: ${request.flags}`);
+            }
+            break;
+        }
+        case 'identity': {
+            assert.equal(mode, 'identity');
+            const bytes = Buffer.alloc(16);
+            identities.forEach((value, i) => bytes.writeUInt32LE(value, 4 * i));
+            return `0 0 ${bytes.toString('base64')}`;
+        }
         case 'preopens':
             assert.ok(capabilityTest || execImage);
             assert.equal(open.size, 0);
@@ -143,6 +177,11 @@ const page = vm.createContext({
             assert.equal(request.follow, true);
             return `0 0 ${Buffer.from(stat(33188, 1)).toString('base64')}`;
         case 'pipe':
+            if (mode === 'dup' && calls.length === 2) {
+                open.add(110);
+                open.add(111);
+                return '0 110 111';
+            }
             if (mode === 'errors' && calls.length === 1) {
                 open.add(104);
                 return '0 104 malformed';
@@ -163,6 +202,13 @@ const page = vm.createContext({
                 open.add(203);
                 return '0 203';
             }
+            if (mode === 'dup') {
+                assert.equal(request.fd, 111);
+                assert.ok(open.has(111));
+                const alias = open.has(102) ? 103 : 102;
+                open.add(alias);
+                return `0 ${alias}`;
+            }
             const source = mode === 'errors' ? 100 : 101;
             assert.equal(request.fd, source);
             assert.ok(open.has(source));
@@ -180,10 +226,16 @@ const page = vm.createContext({
                 return '0 1';
             }
             assert.equal(request.fd, 102);
-            assert.ok(open.has(102) && !open.has(101));
+            assert.ok(open.has(102) && !open.has(mode === 'dup' ? 111 : 101));
             bytes = Buffer.from(request.data, 'base64');
             return `0 ${bytes.length}`;
         case 'spawn':
+            if (mode === 'wait3') {
+                assert.equal(request.path, 'sh');
+                assert.deepEqual(request.argv, ['sh', '-c', 'exit 7']);
+                assert.deepEqual(request.streams, [0, 1, 2]);
+                return '0 23';
+            }
             if (mode === 'fork-exec-rejected') {
                 assert.equal(request.path, '');
                 assert.deepEqual(request.argv, ['']);
@@ -213,6 +265,12 @@ const page = vm.createContext({
             bytes = Buffer.from('B');
             return '0 128';
         case 'wait':
+            if (mode === 'wait3') {
+                assert.equal(request.child, -1);
+                const ordinal = calls.filter(op => op === 'wait').length;
+                // The host always polls; blocking wait3 repeats a zero poll.
+                return ['0 0', '0 0', '23 1792', '-12 0'][ordinal - 1];
+            }
             if (mode === 'registered') {
                 assert.equal(request.child, 128);
                 return requests.filter(request => request.op === 'wait').length === 1 ? '128 32512' : '-12 0';
@@ -243,8 +301,9 @@ const page = vm.createContext({
                 if (request.offset === undefined) fileOffset += BigInt(chunk.length);
                 return chunk.length ? `0 ${chunk.length} ${chunk.toString('base64')}` : '0 0';
             }
-            assert.equal(request.fd, 100);
-            assert.ok(open.has(100) && !open.has(102));
+            const source = mode === 'dup' ? 110 : 100;
+            assert.equal(request.fd, source);
+            assert.ok(open.has(source) && !open.has(102));
             const chunk = bytes.subarray(0, request.length);
             bytes = bytes.subarray(chunk.length);
             return chunk.length ? `0 ${chunk.length} ${chunk.toString('base64')}` : '0 0';
@@ -270,10 +329,12 @@ if (mode === 'registered') {
 }
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
-page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), ['pipe'], '/tmp', 0,
+const args = ({ identity: ['identity', ...identities.map(String)], tty: ['tty', '128', '129'],
+    'tty-redirect': ['tty', '-'] })[mode] ?? ['pipe'];
+page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), args, '/tmp', 0,
     { PATH: '/bin' }, { ownedPreopens: capabilityTest && mode !== 'registered' });
 const guest = vm.createContext({
-    ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, btoa,
+    ArrayBuffer, WebAssembly, TextDecoder, TextEncoder, atob, btoa,
     importScripts() {},
     Tarp: { require() {} },
     require: requireBundle,
@@ -295,6 +356,11 @@ if (execImage) {
     open.clear();
 }
 const expected = {
+    tty: ['process-tty-ok\n', Array(9).fill('tty')],
+    'tty-redirect': ['process-tty-redirect-ok\n', Array(2).fill('tty')],
+    identity: ['process-identity-ok\n', Array(4).fill('identity')],
+    dup: ['process-dup-ok\n', ['pipe', 'pipe', 'close', 'dup', 'dup', 'close', 'close', 'dup', 'close', 'write', 'close', 'read', 'read', 'close', 'close']],
+    wait3: ['process-wait3-ok\n', ['spawn', ...Array(4).fill('wait')]],
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
     popen: ['process-popen-ok\n', ['pipe', 'spawn', 'close', 'read', 'read', 'close', 'wait']],
     table: ['process-fd-table-ok\n', ['pipe', 'dup', 'close', 'close', 'close']],
