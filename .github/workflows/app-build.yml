@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: demrom/WasmKitCommand
-          ref: ab3140c14532d3c861f7877738d8f9ba2fa0cb15
+          ref: f2cb89904bfda1acb28fc2e4b52691a20a829073
           path: process-inputs/WasmKitCommand
           submodules: recursive
           persist-credentials: false
