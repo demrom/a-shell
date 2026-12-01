@@ -8,6 +8,7 @@
 // also link alone for programs that only need a guest-local alarm.
 typedef int32_t (*ashell_wait_function)(int32_t, uint32_t, int32_t *);
 __attribute__((weak)) void ashell_signal_watch_child(int32_t, int32_t, ashell_wait_function);
+__attribute__((weak)) void ashell_signal_watch_fork(void);
 __attribute__((weak)) void ashell_spawn_signals(sigset_t *mask, sigset_t *ignored);
 
 #endif
