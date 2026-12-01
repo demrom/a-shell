@@ -178,6 +178,17 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 		throw -errno.io;
 	}
 
+	if (!prelude && ownedPreopens) {
+		for (const fd of [0, 1, 2]) {
+			const [status, duplex] = request({ op: 'terminal-stdio', fd });
+			if (status === 0 && duplex === 1) {
+				const entry = wasi.FD_MAP.get(fd);
+				entry.rights.base |= WASI_RIGHT_FD_READ | WASI_RIGHT_FD_WRITE;
+				entry.commandTerminal = true;
+			}
+		}
+	}
+
 	const cwdSelector = 0x7fffffff;
 	let registeredCwd, cwdEntry;
 	if ((ownedPreopens || registeredSpawn) && !prelude) {
@@ -461,7 +472,7 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 		const original = wasi.wasiImport[name];
 		wasi.wasiImport[name] = (fd, iovs, count, ...args) => {
 			const entry = wasi.FD_MAP.get(fd >>> 0);
-			const handle = nativeHandle(entry);
+			const handle = nativeHandle(entry) ?? (entry?.commandTerminal ? streams.get(entry) : undefined);
 			if (handle === undefined) return original(fd, iovs, count, ...args);
 			return positioned ? processIO(entry, handle, write, iovs, count, args[1], args[0])
 			                  : processIO(entry, handle, write, iovs, count, args[0]);
@@ -877,8 +888,10 @@ function indexedForkCheckpoint(exports, saved, indexed) {
 function runProcessModule(module, args, cwd, tty, env, generation, ownedPreopens, indexed) {
 	const unsupported = -58;
 	const maxForkMemory = 32 * 1024 * 1024;
-	const registeredSpawn = Boolean(indexed) || WebAssembly.Module.imports(module).some(({ module, name }) =>
-		module === 'ashell_v1' && (name === 'process_spawn_at' || name === 'process_exec_at'));
+	const processImportsUsed = new Set(WebAssembly.Module.imports(module)
+		.filter(entry => entry.module === 'ashell_v1').map(entry => entry.name));
+	const registeredSpawn = Boolean(indexed) || processImportsUsed.has('process_spawn_at') || processImportsUsed.has('process_exec_at');
+	ownedPreopens ||= registeredSpawn || processImportsUsed.has('process_tty');
 	const environment = () => Array.isArray(env) ? env : Object.entries(env).map(([name, value]) => name + '=' + value);
 	const execSwitch = {};
 	let imageSwitch;

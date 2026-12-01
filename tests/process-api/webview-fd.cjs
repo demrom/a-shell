@@ -109,6 +109,10 @@ const page = vm.createContext({
         }
         const request = JSON.parse(message.slice(prefix.length));
         assert.equal(request.generation, '19');
+        if (request.op === 'terminal-stdio') {
+            assert.ok([0, 1, 2].includes(request.fd));
+            return '0 0'; // This fixture's legacy stdio is not duplex.
+        }
         calls.push(request.op);
         requests.push(request);
         switch (request.op) {
@@ -143,7 +147,7 @@ const page = vm.createContext({
             return `0 0 ${bytes.toString('base64')}`;
         }
         case 'preopens':
-            assert.ok(capabilityTest || execImage);
+            assert.ok(capabilityTest || execImage || mode === 'tty' || mode === 'tty-redirect');
             assert.equal(open.size, 0);
             open.add(200);
             open.add(201);
@@ -353,9 +357,9 @@ try {
     delete globalThis.prompt;
 }
 assert.deepEqual(terminal, { status: execImage ? 37 : 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
-if (execImage) {
-    // Generation teardown owns the two preopens and the private cwd.
-    assert.deepEqual([...open], [200, 201, 203]);
+if (execImage || mode === 'tty' || mode === 'tty-redirect') {
+    // Generation teardown owns the two preopens and any private cwd.
+    assert.deepEqual([...open], execImage ? [200, 201, 203] : [200, 201]);
     open.clear();
 }
 const expected = {
