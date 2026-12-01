@@ -23,6 +23,8 @@ pid_t getpgid(pid_t);
 pid_t getpgrp(void);
 pid_t getsid(pid_t);
 pid_t setsid(void);
+pid_t tcgetpgrp(int);
+int tcsetpgrp(int, pid_t);
 
 #ifdef __cplusplus
 }

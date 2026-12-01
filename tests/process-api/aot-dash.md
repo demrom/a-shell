@@ -107,6 +107,18 @@ The initial signed Dash diagnostic showed real logical PIDs in `$!` and `read=P`
 
 The corrected signed variant passed the combined Dash witness: `dash-pid=129 status=37`, `dash-inherited-pipe=P`, exit 0, and empty guest stderr. Three fresh ExtensionKit workers had OS PIDs 22373, 22413 and 22440; `$!` is the broker's real logical child PID, not an OS PID. Receipt: `signed-sim-dash.6rlaHxeY/`.
 
+## Signed `JOBS=1` Simulator build
+
+Build pristine Dash `v0.5.12` (`4bbf8721a3ac6401ced6a0454956801f6ba37256`) with `-std=gnu17 -DJOBS=1` and the `wasm-process` overlay and wraps above. Use `-lwasi-emulated-signal` at configure and link time. The SDK 34 build, Asyncify/standard EH translation, indexed profile, validation and wasm2c build pass without changes to the Dash checkout. The indexed image SHA-256 is `b0a7ae6aef314af05daf7a83e0ce56cdeb7cbdb4e8bb960d7292c255ec1abc63`.
+
+Apply [`patches/wasmkit-command-guest-tty.patch`](../../patches/wasmkit-command-guest-tty.patch) to the AOT `WasmKitCommand` source at `dc490e08ed966222eaf877f55f5c382284dcaafd`. Keep its matching WasmKit API (`679b2802033584ad296ce64b447830f5d1a05a50`), applying the fixed `/dev/null` change from `b7b5f53ffc3e465a664bbbf22e20b526ea8a20ac` on top; the later WasmKit tree as a whole is not source-compatible with that AOT wrapper. Force-load the resulting Dash archive as above into the patched command framework. The patch wires WasmKit and the wasm2c adapter to the same import; WebView resolves its own guest descriptors and calls the same native terminal adapter and broker. No existing framework pin or shipped command is changed by this diagnostic build.
+
+`process_tty` uses real descriptor termios, not the frontend's emulated `isatty` result. The host broker keeps one foreground logical group for the controlling terminal and rejects a group outside its session. These calls never pass a guest PID to Darwin `tcsetpgrp` and do not enable Darwin `ISIG`/`TOSTOP`. A standalone Simulator CLI with a real PTY passed `process-tty-simulator-ok`; the signed app returned `ENOTTY` on redirected stdin in both WasmKit and WebView. In the installed signed app, AOT Dash passed `$!`/exit 37 and inherited pipe `P` with three fresh ExtensionKit workers.
+
+The signed app's terminal lane does **not** qualify interactive job control. With stdin still attached to the app terminal, `wasm-aot -i -m -c 'set -o; fg; bg; jobs'` reports `can't access tty; job control turned off`, `interactive on`, `monitor off`, and `fg`/`bg` have no current job. The app terminal uses streams rather than a controlling kernel PTY; the CLI PTY test does not claim to fix that transport. The host also has no stopped-child wait event for `WUNTRACED` or terminal Ctrl-Z routing to the broker group. `WIFSTOPPED` and `WSTOPSIG` are exposed so pristine Dash can compile; they do not create stopped events. No Ctrl-Z suspend/resume pass is claimed.
+
+Paths in this paragraph are relative to the `task-sw1qf.13.57/` receipts root. Simulator diagnostic: `signed/a-Shell-mini.app` (embedded `wasm-aot`, verified with `codesign --verify --deep --strict`). The standalone guest image is `dash.indexed.wasm`. Installed component digests, the real-terminal run, redirected controls and AOT fork run are in `signed/{installed.sha256,terminal-jobs,witness,worker.log}`.
+
 ## Interim signed Simulator timings
 
 Median elapsed time in milliseconds, with 20 measured runs after warm-up. Each completed sample had status 0, `ok` on stdout and empty stderr. Clock-control times are shown separately, not subtracted. All WASM and AOT rows use the same indexed Dash 0.5.12 image.

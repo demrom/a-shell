@@ -140,7 +140,14 @@ pid_t herdr_worker_logical_pid(void);
 enum { HERDR_PROCESS_GETPID, HERDR_PROCESS_GETPPID, HERDR_PROCESS_GETPGID,
        HERDR_PROCESS_SETPGID, HERDR_PROCESS_GETSID, HERDR_PROCESS_SETSID, HERDR_PROCESS_SIGNAL,
        HERDR_PROCESS_UMASK, HERDR_PROCESS_GETPRIORITY, HERDR_PROCESS_SETPRIORITY,
-       HERDR_PROCESS_IGNORE_HUP, HERDR_PROCESS_SPAWN_SIGNAL_STATE };
+       HERDR_PROCESS_IGNORE_HUP, HERDR_PROCESS_SPAWN_SIGNAL_STATE,
+       HERDR_PROCESS_TTY_GETPGRP = 13, HERDR_PROCESS_TTY_SETPGRP };
+
+// process_tty uses this adapter after resolving a guest fd. The group operations
+// return a device identity for the broker, never a Darwin process group.
+#define HERDR_TERMIOS_SIZE 44
+enum { HERDR_TTY_GETATTR, HERDR_TTY_SETATTR, HERDR_TTY_GETPGRP, HERDR_TTY_SETPGRP };
+int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uint32_t *device);
 
 // Prepared child settings for WASI. Signal bits use the guest libc numbering.
 typedef struct {

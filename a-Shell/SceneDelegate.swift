@@ -6658,6 +6658,8 @@ extension SceneDelegate: WKUIDelegate {
         case ENOSYS: wasi = 52
         case ENOTDIR: wasi = 54
         case ENOTSUP: wasi = 58
+        case ENOTTY: wasi = 59
+        case EFAULT: wasi = 21
         case EOVERFLOW: wasi = 61
         case EPERM: wasi = 63
         case EPIPE: wasi = 64
@@ -7123,6 +7125,54 @@ extension SceneDelegate: WKUIDelegate {
             let ids = [getuid(), geteuid(), getgid(), getegid()].map(\.littleEndian)
             let encoded = ids.withUnsafeBytes { Data($0).base64EncodedString() }
             return reply("0 0 \(encoded)")
+        case "tty":
+            guard let operation = request.flags, (0...3).contains(operation),
+                  let value = request.signal, let handle = request.fd else {
+                return reply(webAssemblyProcessError(EINVAL))
+            }
+            guard let fd = fileDescriptor(input: String(handle)) else {
+                return reply(webAssemblyProcessError(EBADF))
+            }
+            typealias TTY = @convention(c) (Int32, Int32, Int32, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt32>?) -> Int32
+            guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_terminal_attributes") else {
+                return reply(webAssemblyProcessError(ENOTSUP))
+            }
+            let tty = unsafeBitCast(symbol, to: TTY.self)
+            if operation == 1 {
+                guard let data = request.data.flatMap({ Data(base64Encoded: $0) }), data.count == 44 else {
+                    return reply(webAssemblyProcessError(EINVAL))
+                }
+                guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
+                let copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+                guard copy >= 0 else { return reply(webAssemblyProcessError(errno)) }
+                webAssemblyDescriptorReply = reply
+                let generation = webAssemblyProcessGeneration
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var input = data
+                    let result = input.withUnsafeMutableBytes { tty(copy, operation, value, $0.baseAddress, nil) }
+                    close(copy)
+                    DispatchQueue.main.async {
+                        guard generation == self.webAssemblyProcessGeneration, let reply = self.webAssemblyDescriptorReply else { return }
+                        self.webAssemblyDescriptorReply = nil
+                        reply(result == 0 ? "0 0" : self.webAssemblyProcessError(-result))
+                    }
+                }
+                return
+            }
+            if operation == 0 {
+                var bytes = Data(count: 44)
+                let result = bytes.withUnsafeMutableBytes { tty(fd, operation, value, $0.baseAddress, nil) }
+                return reply(result == 0 ? "0 0 \(bytes.base64EncodedString())" : webAssemblyProcessError(-result))
+            }
+            var device: UInt32 = 0
+            let validation = tty(fd, operation, value, nil, &device)
+            guard validation == 0 else { return reply(webAssemblyProcessError(-validation)) }
+            guard let scope = webAssemblyRegisteredScope ?? WebAssemblyRegisteredScope(), let control = scope.control else {
+                return reply(webAssemblyProcessError(ENOTSUP))
+            }
+            webAssemblyRegisteredScope = scope
+            let result = control(scope.handle, operation == 2 ? 13 : 14, Int32(bitPattern: device), value)
+            return reply(result >= 0 ? "0 \(result)" : webAssemblyProcessError(-result))
         case "control":
             guard let operation = request.flags, (0...10).contains(operation), operation != 6,
                   let target = request.child, let value = request.signal else {
@@ -7177,7 +7227,7 @@ extension SceneDelegate: WKUIDelegate {
             let writeHandle = allocateWebAssemblyProcessHandle(pair[1])
             return reply("0 \(readHandle) \(writeHandle)")
         case "dup":
-            guard let handle = request.fd, let source = webAssemblyProcessDescriptors[handle] else {
+            guard let handle = request.fd, let source = fileDescriptor(input: String(handle)) else {
                 return reply(webAssemblyProcessError(EBADF))
             }
             guard webAssemblyProcessDescriptors.count < Self.webAssemblyProcessDescriptorLimit,
