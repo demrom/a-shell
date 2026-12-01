@@ -60,6 +60,7 @@ static void log_host_library(const char *phase) {
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic) BOOL wasPreparedAsWASI;
+@property(nonatomic) BOOL brokerJobControl;
 @property(nonatomic) pid_t kernelPID;
 @property(nonatomic) int kernelIdentityError;
 @property(nonatomic) struct timeval kernelStart;
@@ -92,11 +93,14 @@ static int executor_info(pid_t pid, struct kinfo_proc *info) {
     return size == sizeof(*info) && info->kp_proc.p_pid == pid ? 0 : ESRCH;
 }
 
-// Called under the pane lock. A signal request is not a wait event; observe
-// the kernel transition and its stop reason before exposing either receipt.
+// Called under the pane lock. Logical terminals own their job transitions;
+// kernel terminals still observe stops initiated directly by the PTY driver.
 static int observe_job_state(RemotePane *pane) {
     struct kinfo_proc info = {0};
     if (pane.executorExit || pane.cancelled || pane.interrupted) return ESRCH;
+    if (pane.brokerJobControl) {
+        return pane.kernelPID > 0 && pane.kernelPID == pane.connection.processIdentifier ? 0 : ESRCH;
+    }
     if (pane.kernelIdentityError) return pane.kernelIdentityError;
     int error = executor_info(pane.kernelPID, &info);
     if (error) return error;
@@ -408,18 +412,28 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         }
         @synchronized (pane) {
             BOOL useWorker = YES;
-            if (value == SIGSTOP || value == SIGCONT || value == SIGKILL || virtualStop) {
-                // A stopped extension cannot answer XPC, so send job-control
-                // signals only to the authenticated, generation-checked PID.
+            if (value == SIGSTOP || value == SIGCONT || virtualStop ||
+                (value == SIGKILL && (!pane.brokerJobControl || pane.kernelStopped))) {
+                // A stopped extension cannot answer XPC. Use only the PID
+                // authenticated by the lease and registered with the exit watch.
                 error = observe_job_state(pane);
                 if (!error) {
                     const int nativeSignal = virtualStop ? SIGSTOP : value;
                     if (kill(pane.kernelPID, nativeSignal)) error = errno;
                     else if (nativeSignal == SIGSTOP) {
                         pane.kernelStopRequested = YES;
-                        if (virtualStop && !pane.kernelStopped) pane.logicalStopSignal = SIGTSTP;
+                        if (!pane.kernelStopped) {
+                            if (pane.brokerJobControl) {
+                                pane.kernelStopped = YES;
+                                pane.stoppedPending = W_STOPCODE(virtualStop ? SIGTSTP : SIGSTOP);
+                            } else if (virtualStop) pane.logicalStopSignal = SIGTSTP;
+                        }
                     } else if (nativeSignal == SIGCONT) {
                         pane.kernelStopRequested = NO;
+                        if (pane.brokerJobControl && pane.kernelStopped) {
+                            pane.kernelStopped = NO;
+                            pane.continuedPending = YES;
+                        }
                         if (!pane.kernelStopped) pane.logicalStopSignal = 0;
                     } else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
                 }
@@ -1206,11 +1220,19 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         }
         if (!error && lease) {
             lease.leasePID = workerPid;
-            struct kinfo_proc info = {0};
-            pane.kernelIdentityError = executor_info(workerPid, &info);
-            if (!pane.kernelIdentityError) {
-                pane.kernelStart = info.kp_proc.p_starttime;
-                pane.kernelPID = workerPid;
+            // Device sandboxes deny KERN_PROC_PID for other extensions. The
+            // broker owns stop/continue there and for Simulator logical panes.
+            @synchronized (lease.processDomain) {
+                pane.brokerJobControl = (!TARGET_OS_SIMULATOR && !TARGET_OS_OSX) || lease.processDomain.terminalStreams != nil;
+            }
+            if (pane.brokerJobControl) pane.kernelPID = workerPid;
+            else {
+                struct kinfo_proc info = {0};
+                pane.kernelIdentityError = executor_info(workerPid, &info);
+                if (!pane.kernelIdentityError) {
+                    pane.kernelStart = info.kp_proc.p_starttime;
+                    pane.kernelPID = workerPid;
+                }
             }
             pane.retireBroker = ^{ [lease closeAttachments]; };
             NSXPCListenerEndpoint *endpoint = [lease openAttachments];
