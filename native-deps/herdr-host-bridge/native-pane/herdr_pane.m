@@ -416,6 +416,8 @@ int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uin
 
 static _Atomic int foreground_command_pid;
 
+// Keep Dash's ashell_pane_exchange_foreground_pid in ios_system: exporting an
+// alias here bypasses the runtime's session PID used to route SIGWINCH.
 __attribute__((used, visibility("default"))) int herdr_pane_exchange_foreground_pid(int pid) {
     pane_job *job = atomic_load(&foreground_pane);
     if (!job || ios_getContext() != job->key) return 0;
@@ -1604,6 +1606,3 @@ void herdr_pane_release(void *handle) {
 __attribute__((used, visibility("default"))) int ashell_pane_wait_editor_input(FILE *input) { return herdr_pane_wait_editor_input(input); }
 __attribute__((used, visibility("default"))) int ashell_pane_begin_foreground_input(FILE **input, void **token) { return herdr_pane_begin_foreground_input(input, token); }
 __attribute__((used, visibility("default"))) int ashell_pane_end_foreground_input(void *token) { return herdr_pane_end_foreground_input(token); }
-#ifndef ASHELL_HOST_PANE
-__attribute__((used, visibility("default"))) int ashell_pane_exchange_foreground_pid(int pid) { return herdr_pane_exchange_foreground_pid(pid); }
-#endif
