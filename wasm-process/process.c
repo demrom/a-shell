@@ -456,6 +456,17 @@ int pipe2(int fds[2], int flags) {
     return pipe(fds);
 }
 
+// Provide both dup symbols so SDK 34's shared stub archive member is not
+// extracted when an image uses dup and dup2.
+int dup(int source) {
+    int32_t result = ashell_process_dup(source, 0);
+    if (result < 0) {
+        errno = -result;
+        return -1;
+    }
+    return result;
+}
+
 int dup2(int source, int target) {
     int32_t result = ashell_process_dup2(source, target);
     if (result < 0) {

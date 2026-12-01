@@ -106,6 +106,9 @@ ASHELL_PROCESS_IMPORT("process_pipe")
 int32_t ashell_process_pipe(int32_t pair[2]);
 
 /* Replace target with an alias of source without consuming source. */
+ASHELL_PROCESS_IMPORT("process_dup")
+int32_t ashell_process_dup(int32_t source, int32_t minimum);
+
 ASHELL_PROCESS_IMPORT("process_dup2")
 int32_t ashell_process_dup2(int32_t source, int32_t target);
 
