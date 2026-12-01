@@ -327,6 +327,64 @@ int herdr_worker_prepare_native_exec(const char *image, char *const argv[], char
 // Dash publishes the synthetic child PID before dispatch and restores its
 // parent's PID after waiting. lastThreadId instead names the first descendant,
 // which can be a shell blocked in ios_waitpid rather than the running command.
+// Keep native termios (which uses unsigned long on Darwin) off the guest wire.
+typedef struct {
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t cc[20];
+    uint32_t ispeed, ospeed;
+} HerdrTerminalAttributes;
+_Static_assert(sizeof(HerdrTerminalAttributes) == HERDR_TERMIOS_SIZE && NCCS == 20, "termios wire layout");
+
+__attribute__((used, visibility("default")))
+int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uint32_t *device) {
+    struct stat info;
+    if (fstat(fd, &info) != 0) return -errno;
+    if (!S_ISCHR(info.st_mode)) return -ENOTTY;
+    struct termios native;
+    if (tcgetattr(fd, &native) != 0) {
+        // Non-terminal character devices can refuse TIOCGETA with a driver-
+        // specific error (e.g. the Simulator's /dev/null). Do not expose them
+        // as terminals or leak a driver errno through the POSIX guest API.
+        int error = errno;
+        return error == EINTR || error == EBADF ? -error : -ENOTTY;
+    }
+    switch (operation) {
+        case HERDR_TTY_GETATTR: {
+            if (!attrs) return -EFAULT;
+            HerdrTerminalAttributes result = {
+                .iflag = native.c_iflag, .oflag = native.c_oflag,
+                .cflag = native.c_cflag, .lflag = native.c_lflag,
+                .ispeed = cfgetispeed(&native), .ospeed = cfgetospeed(&native),
+            };
+            memcpy(result.cc, native.c_cc, sizeof(result.cc));
+            memcpy(attrs, &result, sizeof(result));
+            return 0;
+        }
+        case HERDR_TTY_SETATTR: {
+            if (!attrs) return -EFAULT;
+            if (value != TCSANOW && value != TCSADRAIN && value != TCSAFLUSH) return -EINVAL;
+            HerdrTerminalAttributes input;
+            memcpy(&input, attrs, sizeof(input));
+            // The kernel does not know our logical groups; do not change its
+            // signal generation or background-output stopping policy.
+            if ((native.c_lflag ^ input.lflag) & (ISIG | TOSTOP)) return -ENOTSUP;
+            native.c_iflag = input.iflag;
+            native.c_oflag = input.oflag;
+            native.c_cflag = input.cflag;
+            native.c_lflag = input.lflag;
+            memcpy(native.c_cc, input.cc, sizeof(input.cc));
+            if (cfsetispeed(&native, input.ispeed) || cfsetospeed(&native, input.ospeed)) return -errno;
+            return tcsetattr(fd, value, &native) == 0 ? 0 : -errno;
+        }
+        case HERDR_TTY_GETPGRP:
+        case HERDR_TTY_SETPGRP:
+            if (!device) return -EFAULT;
+            *device = (uint32_t)info.st_rdev;
+            return 0;
+        default: return -EINVAL;
+    }
+}
+
 static _Atomic int foreground_command_pid;
 
 __attribute__((used, visibility("default"))) int herdr_pane_exchange_foreground_pid(int pid) {

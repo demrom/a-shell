@@ -278,6 +278,13 @@ int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *actions, int f
     return push_action(actions, (ashell_process_action){ASHELL_PROCESS_CLOSE, fd, 0});
 }
 
+// WABT 1.0.42 supplies the address of the import-instance field when
+// calling a table entry for an imported function. Use a guest-defined
+// table entry for the SIGCHLD readiness callback instead.
+static int32_t wait_for_readiness(int32_t child, uint32_t flags, int32_t *status) {
+    return ashell_process_wait(child, flags, status);
+}
+
 pid_t waitpid(pid_t child, int *status, int options) {
     if (options & ~(WNOHANG | WUNTRACED | WCONTINUED)) {
         errno = EINVAL;
@@ -288,7 +295,7 @@ pid_t waitpid(pid_t child, int *status, int options) {
                      (options & WUNTRACED ? ASHELL_WAIT_STOPPED : 0) |
                      (options & WCONTINUED ? ASHELL_WAIT_CONTINUED : 0);
     int32_t result = ashell_process_wait(child, flags, &encoded);
-    if (ashell_signal_watch_child) ashell_signal_watch_child(child, result, ashell_process_wait);
+    if (ashell_signal_watch_child) ashell_signal_watch_child(child, result, wait_for_readiness);
     if (result < 0) {
         errno = -result;
         return -1;
@@ -308,6 +315,15 @@ pid_t waitpid(pid_t child, int *status, int options) {
 
 pid_t wait(int *status) {
     return waitpid(-1, status, 0);
+}
+
+pid_t wait3(int *status, int options, struct rusage *usage) {
+    // The broker supplies status, not per-child resource counters.
+    if (usage) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    return waitpid(-1, status, options);
 }
 
 // Optional handoff for the emulated signal library. Caught handlers stay
@@ -457,6 +473,17 @@ int pipe2(int fds[2], int flags) {
         return -1;
     }
     return pipe(fds);
+}
+
+// Provide both dup symbols so SDK 34's shared stub archive member is not
+// extracted when an image uses dup and dup2.
+int dup(int source) {
+    int32_t result = ashell_process_dup(source, 0);
+    if (result < 0) {
+        errno = -result;
+        return -1;
+    }
+    return result;
 }
 
 int dup2(int source, int target) {

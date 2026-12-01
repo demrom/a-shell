@@ -14,11 +14,17 @@ unsigned alarm(unsigned);
 pid_t fork(void) __attribute__((returns_twice));
 pid_t vfork(void) __attribute__((returns_twice));
 pid_t getppid(void);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
 int setpgid(pid_t, pid_t);
 pid_t getpgid(pid_t);
 pid_t getpgrp(void);
 pid_t getsid(pid_t);
 pid_t setsid(void);
+pid_t tcgetpgrp(int);
+int tcsetpgrp(int, pid_t);
 
 #ifdef __cplusplus
 }
