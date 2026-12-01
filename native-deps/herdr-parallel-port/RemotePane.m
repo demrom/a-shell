@@ -336,7 +336,8 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         return subject ? [self processResource:operation subject:subject value:value] : -ESRCH;
     }
     if (operation == HERDR_PROCESS_WAIT_JOB_EVENT) {
-        if (target <= 0 || !value || (value & ~12)) return -EINVAL;
+        // Bit 2 observes readiness for SIGCHLD without consuming a wait event.
+        if (target <= 0 || !(value & 12) || (value & ~14)) return -EINVAL;
         RemotePane *pane;
         @synchronized (domain) {
             BrokerChild *child = [domain.processes objectForKey:@(target)];
@@ -349,11 +350,11 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             if (error && error != ESRCH) return -error;
             if ((value & 4) && pane.stoppedPending) {
                 int status = pane.stoppedPending;
-                pane.stoppedPending = 0;
+                if (!(value & 2)) pane.stoppedPending = 0;
                 return status;
             }
             if ((value & 8) && pane.continuedPending) {
-                pane.continuedPending = NO;
+                if (!(value & 2)) pane.continuedPending = NO;
                 return W_STOPCODE(SIGCONT);
             }
         }
@@ -414,8 +415,13 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         }
         @synchronized (pane) {
             BOOL useWorker = YES;
-            if (value == SIGSTOP || value == SIGCONT || virtualStop ||
-                (value == SIGKILL && (!pane.brokerJobControl || pane.kernelStopped))) {
+            if (value == 0 && (pane.kernelStopped || pane.kernelStopRequested)) {
+                // Shells probe the still-live process group after wait reports
+                // a stop. A stopped worker cannot answer synchronous XPC.
+                error = observe_job_state(pane);
+                useWorker = NO;
+            } else if (value == SIGSTOP || value == SIGCONT || virtualStop ||
+                       (value == SIGKILL && (!pane.brokerJobControl || pane.kernelStopped))) {
                 // A stopped extension cannot answer XPC. Use only the PID
                 // authenticated by the lease and registered with the exit watch.
                 error = observe_job_state(pane);
