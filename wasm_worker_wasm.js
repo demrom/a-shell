@@ -269,8 +269,8 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		});
 	}
 
-	function nextFD(excluding) {
-		for (let fd = 0; fd <= 0x7fffffff; fd++) {
+	function nextFD(excluding, minimum = 0) {
+		for (let fd = minimum; fd <= 0x7fffffff; fd++) {
 			if (fd !== excluding && !wasi.FD_MAP.has(fd)) return fd;
 		}
 		throw -errno.tooManyFDs;
@@ -493,7 +493,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 		};
 	}
 
-	return {
+	const imports = {
 		forkIndexed(image, checkpoint, argv) {
 			if (registeredCwd === undefined) return -errno.notSupported;
 			const opened = [];
@@ -545,6 +545,18 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 			else if (value === 0) closeOnExec.delete(fd);
 			else return -errno.invalid;
 			return 0;
+		},
+		process_dup(source, minimum) {
+			if (prelude) return -errno.notSupported;
+			if (source < 0 || !wasi.FD_MAP.has(source)) return -errno.badFD;
+			if (minimum < 0 || minimum >= cwdSelector) return -errno.invalid;
+			try {
+				const target = nextFD(cwdSelector, minimum);
+				const status = imports.process_dup2(source, target);
+				return status === 0 ? target : status;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
 		},
 		process_dup2(source, target) {
 			if (source < 0 || target < 0 || (registeredSpawn && target === cwdSelector) || !wasi.FD_MAP.has(source)) return -errno.badFD;
@@ -696,6 +708,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 			}
 		},
 	};
+	return imports;
 }
 
 // The module is already compiled. Read only the vector sizes of the two

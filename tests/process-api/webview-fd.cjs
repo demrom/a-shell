@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'identity', 'wait3'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|identity|wait3 [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'identity', 'wait3', 'dup'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|identity|wait3|dup [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
@@ -114,6 +114,11 @@ const page = vm.createContext({
             assert.equal(request.follow, true);
             return `0 0 ${Buffer.from(stat(33188, 1)).toString('base64')}`;
         case 'pipe':
+            if (mode === 'dup' && calls.length === 2) {
+                open.add(110);
+                open.add(111);
+                return '0 110 111';
+            }
             if (mode === 'errors' && calls.length === 1) {
                 open.add(104);
                 return '0 104 malformed';
@@ -134,6 +139,13 @@ const page = vm.createContext({
                 open.add(203);
                 return '0 203';
             }
+            if (mode === 'dup') {
+                assert.equal(request.fd, 111);
+                assert.ok(open.has(111));
+                const alias = open.has(102) ? 103 : 102;
+                open.add(alias);
+                return `0 ${alias}`;
+            }
             const source = mode === 'errors' ? 100 : 101;
             assert.equal(request.fd, source);
             assert.ok(open.has(source));
@@ -151,7 +163,7 @@ const page = vm.createContext({
                 return '0 1';
             }
             assert.equal(request.fd, 102);
-            assert.ok(open.has(102) && !open.has(101));
+            assert.ok(open.has(102) && !open.has(mode === 'dup' ? 111 : 101));
             bytes = Buffer.from(request.data, 'base64');
             return `0 ${bytes.length}`;
         case 'spawn':
@@ -219,8 +231,9 @@ const page = vm.createContext({
                 if (request.offset === undefined) fileOffset += BigInt(chunk.length);
                 return chunk.length ? `0 ${chunk.length} ${chunk.toString('base64')}` : '0 0';
             }
-            assert.equal(request.fd, 100);
-            assert.ok(open.has(100) && !open.has(102));
+            const source = mode === 'dup' ? 110 : 100;
+            assert.equal(request.fd, source);
+            assert.ok(open.has(source) && !open.has(102));
             const chunk = bytes.subarray(0, request.length);
             bytes = bytes.subarray(chunk.length);
             return chunk.length ? `0 ${chunk.length} ${chunk.toString('base64')}` : '0 0';
@@ -268,6 +281,7 @@ try {
 assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
 const expected = {
     identity: ['process-identity-ok\n', Array(4).fill('identity')],
+    dup: ['process-dup-ok\n', ['pipe', 'pipe', 'close', 'dup', 'dup', 'close', 'close', 'dup', 'close', 'write', 'close', 'read', 'read', 'close', 'close']],
     wait3: ['process-wait3-ok\n', ['spawn', ...Array(4).fill('wait')]],
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
     popen: ['process-popen-ok\n', ['pipe', 'spawn', 'close', 'read', 'read', 'close', 'wait']],
