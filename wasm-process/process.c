@@ -285,6 +285,11 @@ static int32_t wait_for_readiness(int32_t child, uint32_t flags, int32_t *status
     return ashell_process_wait(child, flags, status);
 }
 
+void ashell_signal_watch_fork(void) {
+    // A parent can suspend for SIGCHLD before its first call to waitpid.
+    if (ashell_signal_watch_child) ashell_signal_watch_child(-1, 0, wait_for_readiness);
+}
+
 pid_t waitpid(pid_t child, int *status, int options) {
     if (options & ~(WNOHANG | WUNTRACED | WCONTINUED)) {
         errno = EINVAL;
@@ -337,6 +342,11 @@ int ashell_spawn_signal_state(int word) {
 }
 
 int kill(pid_t child, int signal) {
+    // Guest handlers are instance-local. Keep probes, default actions and
+    // signals for other PIDs on the worker broker.
+    if (child > 0 && signal > 0 && ashell_signal_raise_if_handled &&
+        child == ashell_process_control(ASHELL_PROCESS_GETPID, 0, 0) &&
+        ashell_signal_raise_if_handled(signal)) return 0;
     int32_t result = ashell_process_kill(child, signal);
     if (result < 0) {
         errno = -result;
@@ -402,18 +412,16 @@ static int exec_worker(const char *path, char *const argv[], char *const envp[],
     if (!error) error = pack_vector(envp, &env, &envc);
     if (!error) {
         const struct exec_image_request request = {args, env, argc, envc};
-        if (*path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')) {
-            error = search_image(path, exec_image, &request);
-            // Bare names can also identify a signed native command in this
-            // worker. This does not reopen a denied filesystem path.
-            if (error == ENOENT || error == EACCES) {
-                int32_t unused;
-                int native = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
-                    NULL, 0, ASHELL_SPAWN_SEARCH_PATH | ASHELL_SPAWN_FORK_EXEC, &unused);
-                if (native != ENOENT && native != ENOTSUP) error = native ? native : EIO;
-            }
-        } else {
-            error = exec_image(path, &request);
+        int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
+        error = search ? search_image(path, exec_image, &request) : exec_image(path, &request);
+        // Keep the original path intact. Only the host can recognize its
+        // signed native command placeholders; ordinary files still need WASM admission.
+        if ((search || *path == '/') && (error == ENOENT || error == EACCES)) {
+            int32_t unused;
+            uint32_t native_flags = ASHELL_SPAWN_FORK_EXEC | (search ? ASHELL_SPAWN_SEARCH_PATH : 0);
+            int native = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+                NULL, 0, native_flags, &unused);
+            if (native != ENOENT && native != ENOTSUP) error = native ? native : EIO;
         }
     }
     free(env);

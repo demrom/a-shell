@@ -64,6 +64,9 @@ int main(void) {
     if (kill(child, SIGSTOP) || wait_retry(child, &status, WUNTRACED) != child ||
         !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) goto failed;
     uint64_t stopped = now();
+    // A liveness probe must succeed without waiting for the stopped guest.
+    stage = 95;
+    if (kill(child, 0) != 0) goto failed;
     pause_ms(400);
     uint64_t resumed = now();
     stage = 92;

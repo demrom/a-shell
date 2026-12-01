@@ -61,9 +61,42 @@ typedef unsigned char cc_t;
 #define TOSTOP 0x00400000u
 #define NOFLSH 0x80000000u
 
+/* Baud rates are the numeric values carried by the wire fields. */
+#define B0 0u
+#define B50 50u
+#define B75 75u
+#define B110 110u
+#define B134 134u
+#define B150 150u
+#define B200 200u
+#define B300 300u
+#define B600 600u
+#define B1200 1200u
+#define B1800 1800u
+#define B2400 2400u
+#define B4800 4800u
+#define B7200 7200u
+#define B9600 9600u
+#define B14400 14400u
+#define B19200 19200u
+#define B28800 28800u
+#define B38400 38400u
+#define B57600 57600u
+#define B76800 76800u
+#define B115200 115200u
+#define B230400 230400u
+
 #define TCSANOW 0
 #define TCSADRAIN 1
 #define TCSAFLUSH 2
+
+#define TCIFLUSH 1
+#define TCOFLUSH 2
+#define TCIOFLUSH 3
+#define TCOOFF 1
+#define TCOON 2
+#define TCIOFF 3
+#define TCION 4
 
 struct termios {
     tcflag_t c_iflag, c_oflag, c_cflag, c_lflag;
@@ -71,8 +104,16 @@ struct termios {
     speed_t c_ispeed, c_ospeed;
 };
 
+speed_t cfgetispeed(const struct termios *);
+speed_t cfgetospeed(const struct termios *);
+int cfsetispeed(struct termios *, speed_t);
+int cfsetospeed(struct termios *, speed_t);
 int tcgetattr(int, struct termios *);
 int tcsetattr(int, int, const struct termios *);
+int tcflush(int, int);
+int tcdrain(int);
+int tcflow(int, int);
+int tcsendbreak(int, int);
 pid_t tcgetpgrp(int);
 int tcsetpgrp(int, pid_t);
 

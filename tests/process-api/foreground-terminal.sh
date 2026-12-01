@@ -3,11 +3,16 @@
 set -euo pipefail
 export LC_ALL=C
 if [[ $# != 6 ]]; then
-    printf 'usage: bash %s SIMULATOR BUNDLE wasm|wasmkit DASH.wasm CHILD.wasm RECEIPTS\n' "$0" >&2
+    printf 'usage: FOREGROUND_SHELL=dash|zsh bash %s SIMULATOR BUNDLE wasm|wasmkit SHELL.wasm CHILD.wasm RECEIPTS\n' "$0" >&2
     exit 2
 fi
 sim=$1 bundle=$2 engine=$3 image=$4 child=$5 receipts=$6
 case $engine in wasm|wasmkit) ;; *) exit 2 ;; esac
+case ${FOREGROUND_SHELL:-dash} in
+    dash) shell_flags=-im ;;
+    zsh) shell_flags='-f -i -m' ;;
+    *) exit 2 ;;
+esac
 fixtures=$(cd -- "$(dirname -- "$0")" && pwd)
 app=$(xcrun simctl get_app_container "$sim" "$bundle" app)
 data=$(xcrun simctl get_app_container "$sim" "$bundle" data)
@@ -22,12 +27,12 @@ archive() {
 }
 trap archive EXIT
 cp "$fixtures/foreground-job.guest" "$sandbox/foreground.guest"
-cp "$image" "$sandbox/dash.wasm"
+cp "$image" "$sandbox/shell.wasm"
 cp "$child" "$sandbox/blocked-job.wasm"
 chmod +x "$sandbox/blocked-job.wasm"
-shasum -a 256 "$sandbox/dash.wasm" "$sandbox/blocked-job.wasm" > "$receipts/fixtures.sha256"
+shasum -a 256 "$sandbox/shell.wasm" "$sandbox/blocked-job.wasm" > "$receipts/fixtures.sha256"
 printf '%s\n' 'cd "${0%/*}" || exit 125' \
-    "$engine ./dash.wasm -im foreground.guest > shell.out 2> shell.err" \
+    "$engine ./shell.wasm $shell_flags foreground.guest > shell.out 2> shell.err" \
     'printf "%s\n" "$?" > shell.status' > "$sandbox/run.sh"
 
 wait_file() {
@@ -52,8 +57,8 @@ awk -v s="$start" -v t="$stopped" -v e="$done_at" \
     > "$receipts/elapsed"
 grep -Ei '^monitor +on$' "$sandbox/guest.options"
 awk '
-    NR == 1 { pid = $3; stopped = ($4 == "Stopped") }
-    NR == 2 { resumed = ($3 == pid && $4 == "Running") }
+    NR == 1 { pid = $3; stopped = (tolower($4) ~ /^(stopped|suspended)$/) }
+    NR == 2 { resumed = ($3 == pid && tolower($4) == "running") }
     END { exit !(NR == 2 && pid ~ /^[1-9][0-9]*$/ && stopped && resumed) }
 ' "$sandbox/jobs.stopped" "$sandbox/jobs.running"
 test "$(<"$sandbox/foreground.stop")" = 148

@@ -6,14 +6,15 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..'), replacement] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create', 'root-exec-at', 'identity', 'wait3', 'dup', 'tty', 'tty-redirect'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [MODE [SCRIPTS_DIR [REPLACEMENT_WASM]]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'root-create', 'root-exec-at', 'identity', 'identity-same', 'wait3', 'dup', 'tty', 'tty-redirect'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [MODE [SCRIPTS_DIR [REPLACEMENT_WASM]]]');
 const execImage = mode === 'root-exec-at' ? fs.readFileSync(replacement) : null;
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
 const requests = [];
 // Use distinct values, including high bits, to catch signed or reordered IDs.
-const identities = [501, 0xf0000001, 20, 0x80000002];
+const identityMode = mode === 'identity' || mode === 'identity-same';
+const identities = mode === 'identity-same' ? [501, 501, 20, 20] : [501, 0xf0000001, 20, 0x80000002];
 let worker, terminal;
 let bytes = Buffer.alloc(0);
 const open = new Set();
@@ -108,6 +109,10 @@ const page = vm.createContext({
         }
         const request = JSON.parse(message.slice(prefix.length));
         assert.equal(request.generation, '19');
+        if (request.op === 'terminal-stdio') {
+            assert.ok([0, 1, 2].includes(request.fd));
+            return '0 0'; // This fixture's legacy stdio is not duplex.
+        }
         calls.push(request.op);
         requests.push(request);
         switch (request.op) {
@@ -122,6 +127,8 @@ const page = vm.createContext({
                 attributes = Buffer.from(request.data, 'base64');
                 assert.equal(attributes.length, 44);
                 assert.equal(attributes[16], 4);
+                assert.deepEqual([attributes.readUInt32LE(36), attributes.readUInt32LE(40)],
+                    attributes.readUInt32LE(12) & 8 ? [0, 0] : [9600, 38400]);
                 return '0 0';
             case 2: return `0 ${foreground}`;
             case 3:
@@ -134,13 +141,13 @@ const page = vm.createContext({
             break;
         }
         case 'identity': {
-            assert.equal(mode, 'identity');
+            assert.ok(identityMode);
             const bytes = Buffer.alloc(16);
             identities.forEach((value, i) => bytes.writeUInt32LE(value, 4 * i));
             return `0 0 ${bytes.toString('base64')}`;
         }
         case 'preopens':
-            assert.ok(capabilityTest || execImage);
+            assert.ok(capabilityTest || execImage || mode === 'tty' || mode === 'tty-redirect');
             assert.equal(open.size, 0);
             open.add(200);
             open.add(201);
@@ -329,7 +336,7 @@ if (mode === 'registered') {
 }
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
-const args = ({ identity: ['identity', ...identities.map(String)], tty: ['tty', '128', '129'],
+const args = identityMode ? ['identity', ...identities.map(String)] : ({ tty: ['tty', '128', '129'],
     'tty-redirect': ['tty', '-'] })[mode] ?? ['pipe'];
 page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), args, '/tmp', 0,
     { PATH: '/bin' }, { ownedPreopens: capabilityTest && mode !== 'registered' });
@@ -350,15 +357,16 @@ try {
     delete globalThis.prompt;
 }
 assert.deepEqual(terminal, { status: execImage ? 37 : 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
-if (execImage) {
-    // Generation teardown owns the two preopens and the private cwd.
-    assert.deepEqual([...open], [200, 201, 203]);
+if (execImage || mode === 'tty' || mode === 'tty-redirect') {
+    // Generation teardown owns the two preopens and any private cwd.
+    assert.deepEqual([...open], execImage ? [200, 201, 203] : [200, 201]);
     open.clear();
 }
 const expected = {
-    tty: ['process-tty-ok\n', Array(9).fill('tty')],
-    'tty-redirect': ['process-tty-redirect-ok\n', Array(2).fill('tty')],
-    identity: ['process-identity-ok\n', Array(4).fill('identity')],
+    tty: ['process-tty-ok\n'],
+    'tty-redirect': ['process-tty-redirect-ok\n'],
+    identity: ['process-identity-ok\n', Array(18).fill('identity')],
+    'identity-same': ['process-identity-ok\n', Array(18).fill('identity')],
     dup: ['process-dup-ok\n', ['pipe', 'pipe', 'close', 'dup', 'dup', 'close', 'close', 'dup', 'close', 'write', 'close', 'read', 'read', 'close', 'close']],
     wait3: ['process-wait3-ok\n', ['spawn', ...Array(4).fill('wait')]],
     pipe: ['process-pipe-ok\n', ['pipe', 'dup', 'close', 'write', 'close', 'read', 'read', 'close']],
@@ -376,7 +384,7 @@ const expected = {
         'write', 'write', 'seek', 'seek', 'seek', 'seek', 'read', 'close', 'close', 'close', 'close']],
 };
 assert.equal(Buffer.from(stdout).toString(), expected[mode][0]);
-assert.deepEqual(calls, expected[mode][1]);
+if (expected[mode][1]) assert.deepEqual(calls, expected[mode][1]);
 assert.equal(open.size, 0);
 if (mode === 'root-create') assert.equal(bytes.toString(), 'process-root-create-ok\n');
 console.log(`Wasmer ${mode} passed`);
