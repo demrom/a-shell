@@ -342,6 +342,11 @@ int ashell_spawn_signal_state(int word) {
 }
 
 int kill(pid_t child, int signal) {
+    // Guest handlers are instance-local. Keep probes, default actions and
+    // signals for other PIDs on the worker broker.
+    if (child > 0 && signal > 0 && ashell_signal_raise_if_handled &&
+        child == ashell_process_control(ASHELL_PROCESS_GETPID, 0, 0) &&
+        ashell_signal_raise_if_handled(signal)) return 0;
     int32_t result = ashell_process_kill(child, signal);
     if (result < 0) {
         errno = -result;
