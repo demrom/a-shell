@@ -6999,7 +6999,7 @@ extension SceneDelegate: WKUIDelegate {
 
     private func webAssemblyExecNative(_ request: WebAssemblyProcessRequest, reply: @escaping @MainActor (String?) -> Void) {
         guard webAssemblyDescriptorReply == nil else { return reply(webAssemblyProcessError(EAGAIN)) }
-        guard let image = request.path, !image.isEmpty, !image.contains("/"), !image.utf8.contains(0),
+        guard let image = request.path, !image.isEmpty, !image.utf8.contains(0),
               let argv = request.argv, !argv.isEmpty, argv.count <= 1024, argv.allSatisfy({ !$0.utf8.contains(0) }),
               let env = request.env, env.count <= 1024,
               env.allSatisfy({ !$0.utf8.contains(0) && !$0.hasPrefix("=") && $0.contains("=") }),

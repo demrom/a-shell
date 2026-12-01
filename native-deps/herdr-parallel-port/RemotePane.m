@@ -35,6 +35,8 @@ extern void herdr_extension_disconnect(NSXPCConnection *);
 extern int herdr_extension_observe(NSXPCConnection *, pid_t, void (^)(int));
 
 
+static const char *wasi_native_exec_image(const char *path);
+
 static void log_host_library(const char *phase) {
     int saved = errno;
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library"];
@@ -1560,15 +1562,17 @@ __attribute__((used, visibility("default"))) int herdr_host_prepare_native_exec(
     const char *image, const char *const *argv, int cwd, const char *const *envp, const int streams[3], void **out) {
     if (!out) return EINVAL;
     *out = NULL;
-    if (!scope || !streams || !image || strchr(image, '/')) return EINVAL;
+    if (!scope || !streams) return EINVAL;
     @autoreleasepool {
+        const char *name = wasi_native_exec_image(image);
+        if (!name) return ENOENT;
         SpawnBroker *broker = (__bridge SpawnBroker *)scope;
         const herdr_process_descriptor descriptors[] = {
             {.fd = streams[0], .slot = 0}, {.fd = streams[1], .slot = 1}, {.fd = streams[2], .slot = 2}
         };
         int error;
         HerdrHostRegisteredChild *job = prepare_registered_child(^id<HerdrSpawnBrokerWire> { return broker; },
-            image, argv, cwd, -1, envp, descriptors, 3, NULL, 0, nil, nil, nil,
+            name, argv, cwd, -1, envp, descriptors, 3, NULL, 0, nil, nil, nil,
             ^(NSUUID *request, NSString *name, NSArray *args, NSFileHandle *directory, NSArray *env,
                 NSArray *handles, NSData *slots, void (^reply)(int, NSFileHandle *, NSFileHandle *)) {
                 [broker prepareRootExec:request image:name argv:args cwd:directory env:env handles:handles slots:slots reply:reply];
