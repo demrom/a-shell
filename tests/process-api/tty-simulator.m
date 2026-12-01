@@ -1,6 +1,8 @@
 // Run tty.wasm with a real PTY, the real command framework and the host broker.
 #import <Foundation/Foundation.h>
 #include <ios_system/ios_system.h>
+#include "herdr_pane.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +12,8 @@
 #include <unistd.h>
 
 int wasmkit(int argc, char **argv);
+extern void *herdr_host_registered_scope(void);
+extern void herdr_host_release_registered_scope(void *scope);
 
 // This executable cannot create ExtensionKit leases. No terminal operation
 // should contact that boundary; all terminal and process-domain logic is real.
@@ -19,6 +23,19 @@ int herdr_extension_observe(NSXPCConnection *connection, pid_t pid, void (^reply
 
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
+    if (!strcmp(argv[1], "--wait-not-child")) {
+        void *scope = herdr_host_registered_scope();
+        if (!scope) return 71;
+        // The broker wire uses bit 2 for a stopped event, not Darwin waitpid flags.
+        int result = herdr_host_process_control(scope, HERDR_PROCESS_WAIT_JOB_EVENT, 1, 4);
+        herdr_host_release_registered_scope(scope);
+        if (result != -ECHILD) {
+            fprintf(stderr, "wait job event for a nonchild: got %d, expected %d\n", result, -ECHILD);
+            return 72;
+        }
+        puts("process-wait-job-nonchild-ok");
+        return 0;
+    }
     int master, slave;
     if (openpty(&master, &slave, NULL, NULL, NULL) != 0) { perror("openpty"); return 65; }
     struct termios before, after;

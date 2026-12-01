@@ -6,6 +6,7 @@
 #include <TargetConditionals.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #undef kill
 #include <poll.h>
 
@@ -189,26 +191,71 @@ __attribute__((used, visibility("default"))) int herdr_worker_process_control(in
 }
 
 __attribute__((used, visibility("default")))
+int herdr_worker_command_terminal(int fd, bool attach) {
+    @autoreleasepool {
+        id<HerdrSpawnBrokerWire> broker;
+        @synchronized (BrokerAttachment.class) { broker = spawnBroker; }
+        if (!broker) return EPIPE;
+        NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+        __block int result = EPIPE;
+        [broker commandTerminalV1:file attach:attach reply:^(int status) { result = status; }];
+        return result;
+    }
+}
+
+__attribute__((used, visibility("default")))
 int herdr_worker_stream_terminal(int fd, int operation, int value, void *attrs) {
     @autoreleasepool {
         BrokerAttachment *attachment;
-        @synchronized (BrokerAttachment.class) { attachment = boundBroker; }
-        if (!attachment) return -ENOTTY;
+        id<HerdrSpawnBrokerWire> fallback;
+        @synchronized (BrokerAttachment.class) { attachment = boundBroker; fallback = spawnBroker; }
+        id<HerdrSpawnBrokerWire> broker = attachment ? [attachment proxy] : fallback;
+        if (!broker) return -ENOTTY;
         if (fd < 0) return -EBADF;
         if (operation < HERDR_TTY_GETPGRP && !attrs) return -EFAULT;
         NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
         NSData *input = operation == HERDR_TTY_SETATTR
             ? [NSData dataWithBytes:attrs length:sizeof(herdr_terminal_state)] : [NSData data];
         __block int result = -EPIPE;
-        [[attachment proxy] streamTerminalV1:file operation:operation value:value input:input reply:^(int status, NSData *output) {
+        [broker streamTerminalV1:file operation:operation value:value input:input reply:^(int status, NSData *output) {
             result = status;
             if (!status && operation == HERDR_TTY_GETATTR) {
                 if (output.length != sizeof(herdr_terminal_state)) { result = -EPROTO; return; }
                 [output getBytes:attrs length:sizeof(herdr_terminal_state)];
             }
         }];
-        return result;
+        return !attachment && result == -ESRCH ? -ENOTTY : result;
     }
+}
+
+__attribute__((used, visibility("default")))
+int herdr_worker_is_logical_terminal(int fd) {
+    herdr_terminal_state state;
+    return herdr_worker_stream_terminal(fd, HERDR_TTY_GETATTR, 0, &state) == 0;
+}
+
+// ios_system POSIX shims share the broker's terminal state with both WASI engines.
+__attribute__((used, visibility("default")))
+int ashell_worker_native_terminal_control(int fd, int operation, int value, struct termios *attrs) {
+    if (operation != HERDR_TTY_GETATTR && operation != HERDR_TTY_SETATTR)
+        return herdr_worker_stream_terminal(fd, operation, value, NULL);
+    if (!attrs) return -EFAULT;
+    _Static_assert(NCCS == sizeof(((herdr_terminal_state *)0)->cc), "terminal control characters");
+    herdr_terminal_state state = {0};
+    if (operation == HERDR_TTY_SETATTR) {
+        state = (herdr_terminal_state){.iflag = attrs->c_iflag, .oflag = attrs->c_oflag,
+            .cflag = attrs->c_cflag, .lflag = attrs->c_lflag,
+            .ispeed = attrs->c_ispeed, .ospeed = attrs->c_ospeed};
+        memcpy(state.cc, attrs->c_cc, sizeof(state.cc));
+    }
+    int result = herdr_worker_stream_terminal(fd, operation, value, &state);
+    if (!result && operation == HERDR_TTY_GETATTR) {
+        *attrs = (struct termios){.c_iflag = state.iflag, .c_oflag = state.oflag,
+            .c_cflag = state.cflag, .c_lflag = state.lflag,
+            .c_ispeed = state.ispeed, .c_ospeed = state.ospeed};
+        memcpy(attrs->c_cc, state.cc, sizeof(state.cc));
+    }
+    return result;
 }
 
 __attribute__((used, visibility("default")))
@@ -388,7 +435,6 @@ __attribute__((used, visibility("default"))) void herdr_worker_release_registere
     @autoreleasepool { (void)(__bridge_transfer HerdrRegisteredChild *)handle; }
 }
 
-#if TARGET_OS_SIMULATOR
 static void release_pane_wasi(void *job) { herdr_worker_release_registered_child(job); }
 
 static int run_pane_wasi(const char *engine, int argc, char **argv) {
@@ -403,7 +449,9 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
         int image = error ? -1 : openat(cwd, argv[1], O_RDONLY | O_CLOEXEC);
         if (!error && image < 0) error = errno;
         int dev = error ? -1 : open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (!error && dev < 0) error = errno;
+        // Signed ExtensionKit workers can open their image and cwd but cannot
+        // open /dev as a directory. A device preopen is not required to run it.
+        if (!error && dev < 0 && errno != EPERM && errno != EACCES) error = errno;
         void *job = NULL;
         if (!error) {
             // Reuse the pane's streams and give the new worker directory
@@ -414,19 +462,25 @@ static int run_pane_wasi(const char *engine, int argc, char **argv) {
                 {fileno(thread_stderr), 2, HERDR_PROCESS_WRITE},
                 {cwd, 3, 0}, {dev, 4, 0},
             };
-            const struct __attribute__((packed)) {
+            const struct __attribute__((packed)) PaneDirectories {
                 herdr_process_directory_slot exact, cwd;
                 char dot[2];
                 herdr_process_directory_slot devices;
                 char dev[5];
             } metadata = {{-1, HERDR_PROCESS_EXACT_FDS}, {3, sizeof(".")}, ".", {4, sizeof("/dev")}, "/dev"};
+            size_t slotCount = sizeof(slots) / sizeof(slots[0]);
+            size_t metadataSize = sizeof(metadata);
+            if (dev < 0) {
+                --slotCount;
+                metadataSize = offsetof(struct PaneDirectories, devices);
+            }
             NSArray<NSString *> *environment = environmentAsArray();
             const char **env = calloc(environment.count + 1, sizeof(*env));
             if (!env) error = ENOMEM;
             else {
                 for (NSUInteger i = 0; i < environment.count; ++i) env[i] = environment[i].UTF8String;
                 error = herdr_worker_prepare_registered_child(engine, (const char *const *)(argv + 1),
-                    cwd, image, env, slots, sizeof(slots) / sizeof(slots[0]), &metadata, sizeof(metadata), &job);
+                    cwd, image, env, slots, slotCount, &metadata, metadataSize, &job);
                 free(env);
             }
         }
@@ -463,7 +517,6 @@ __attribute__((used, visibility("default"))) int herdr_pane_wasm(int argc, char 
 __attribute__((used, visibility("default"))) int herdr_pane_wasmkit(int argc, char **argv) {
     return run_pane_wasi("wasmkit", argc, argv);
 }
-#endif
 
 @interface BrokerRemoteChild : NSObject
 @property(nonatomic, strong) id<HerdrSpawnBrokerWire> fallback;
@@ -798,21 +851,16 @@ __attribute__((used, visibility("default"))) int ashell_worker_host_interrupt(vo
     const char *locale = setlocale(LC_CTYPE, "UTF-8");
     if (!locale) { [self releasePane]; reply(EINVAL, nil, nil, getpid()); return; }
     NSLog(@"Herdr worker locale: real_pid=%d ctype=%s", getpid(), locale);
-    // Keep the device socket route. Only isolated interactive Simulator panes
-    // that explicitly request a PTY can acquire a kernel controlling terminal.
-    BOOL kernelTTY = NO;
-#if TARGET_OS_SIMULATOR
-    kernelTTY = tty && !separateStderr && [env containsObject:@"HERDR_IOS_PTY=1"];
-    if (kernelTTY) {
+    BOOL interactivePane = tty && !separateStderr && [env containsObject:@"HERDR_IOS_PTY=1"];
+    // Image ownership and command lookup do not depend on the pane transport.
+    if (interactivePane) {
         replaceCommand(@"wasm", @"herdr_pane_wasm", false);
         replaceCommand(@"wasmkit", @"herdr_pane_wasmkit", false);
     }
-#endif
-    if (setenv("HERDR_IOS_PTY", kernelTTY ? "1" : "0", 1)) { int error = errno; [self releasePane]; reply(error, nil, nil, getpid()); return; }
     const char **values = calloc(env.count + 5, sizeof(char *));
     if (!values) { [self releasePane]; reply(ENOMEM, nil, nil, getpid()); return; }
     for (NSUInteger i = 0; i < env.count; i++)
-        values[i] = [env[i] hasPrefix:@"HERDR_IOS_PTY="] ? (kernelTTY ? "HERDR_IOS_PTY=1" : "HERDR_IOS_PTY=0") :
+        values[i] = [env[i] hasPrefix:@"HERDR_IOS_PTY="] ? (interactivePane ? "HERDR_IOS_PTY=1" : "HERDR_IOS_PTY=0") :
             [env[i] hasPrefix:@"LC_CTYPE="] ? "LC_CTYPE=UTF-8" : env[i].UTF8String;
     NSString *identity = [NSString stringWithFormat:@"HERDR_WORKER_PID=%d", getpid()];
     values[env.count] = identity.UTF8String;
@@ -880,6 +928,15 @@ static int set_hangup_ignored(BOOL ignored) {
         }
     }
     reply(result);
+}
+- (void)copyLogicalTerminalV1:(NSUUID *)request reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
+    int input = -1, output = -1;
+    int error;
+    @synchronized (self) {
+        error = [_request isEqual:request] ? herdr_worker_pane_copy_logical_terminal(_pane, &input, &output) : ESRCH;
+    }
+    reply(error, input < 0 ? nil : [[NSFileHandle alloc] initWithFileDescriptor:input closeOnDealloc:YES],
+        output < 0 ? nil : [[NSFileHandle alloc] initWithFileDescriptor:output closeOnDealloc:YES]);
 }
 - (void)commitPaneV1:(NSUUID *)request reply:(void (^)(int))reply {
     int error;
@@ -984,6 +1041,14 @@ static int set_hangup_ignored(BOOL ignored) {
     BOOL queued = (wasiSignalInterest & bit) != 0;
     if (queued) wasiSignalPending |= bit;
     pthread_mutex_unlock(&nativeSignalLock);
+    if (!queued && (signal == SIGINT || signal == SIGHUP)) {
+        int foreground = herdr_worker_pane_signal_foreground(_pane, signal);
+        // A shell without an active command still needs the usual hangup.
+        if (foreground != ENOTSUP && !(signal == SIGHUP && foreground == ESRCH)) {
+            reply(foreground);
+            return;
+        }
+    }
     // The broker selected this exact lease. The extension signals itself, so
     // no Darwin PID or group from the guest ever becomes a kill target.
     reply(0);
