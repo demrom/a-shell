@@ -9,15 +9,12 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
+#include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <termios.h>
-#include <TargetConditionals.h>
-#if TARGET_OS_SIMULATOR
-#include <sys/proc.h>
-#include <sys/sysctl.h>
-#endif
 #include <unistd.h>
 
 // Same transaction in both binaries; distinct ObjC class names also let the
@@ -65,12 +62,12 @@ static void log_host_library(const char *phase) {
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
 @property(nonatomic) BOOL wasPreparedAsWASI;
-#if TARGET_OS_SIMULATOR
+@property(nonatomic) BOOL brokerJobControl;
 @property(nonatomic) pid_t kernelPID;
+@property(nonatomic) int kernelIdentityError;
 @property(nonatomic) struct timeval kernelStart;
-@property(nonatomic) BOOL kernelStopped, continuedPending;
+@property(nonatomic) BOOL kernelStopped, kernelStopRequested, continuedPending;
 @property(nonatomic) int stoppedPending, logicalStopSignal;
-#endif
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
 @property(nonatomic, copy) NSString *probeDirectory;
 @end
@@ -90,7 +87,6 @@ static void log_host_library(const char *phase) {
 }
 @end
 
-#if TARGET_OS_SIMULATOR
 static int executor_info(pid_t pid, struct kinfo_proc *info) {
     int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
     size_t size = sizeof(*info);
@@ -99,11 +95,15 @@ static int executor_info(pid_t pid, struct kinfo_proc *info) {
     return size == sizeof(*info) && info->kp_proc.p_pid == pid ? 0 : ESRCH;
 }
 
-// Called under the pane lock. A signal request is not a wait event; observe
-// the kernel transition and its stop reason before exposing either receipt.
+// Called under the pane lock. Logical terminals own their job transitions;
+// kernel terminals still observe stops initiated directly by the PTY driver.
 static int observe_job_state(RemotePane *pane) {
     struct kinfo_proc info = {0};
     if (pane.executorExit || pane.cancelled || pane.interrupted) return ESRCH;
+    if (pane.brokerJobControl) {
+        return pane.kernelPID > 0 && pane.kernelPID == pane.connection.processIdentifier ? 0 : ESRCH;
+    }
+    if (pane.kernelIdentityError) return pane.kernelIdentityError;
     int error = executor_info(pane.kernelPID, &info);
     if (error) return error;
     struct timeval expected = pane.kernelStart;
@@ -118,14 +118,15 @@ static int observe_job_state(RemotePane *pane) {
         }
         pane.logicalStopSignal = 0;
     } else if (!stopped && pane.kernelStopped) {
+        pane.kernelStopRequested = NO;
         pane.continuedPending = YES;
     }
     pane.kernelStopped = stopped;
     return 0;
 }
-#endif
 
 @class SpawnBroker;
+static NSData *terminal_stream_identity(int fd);
 static int remote_pane_prepare(const char *, const char *, unsigned, unsigned, const char *const *, herdr_pane_options *, int *, void **, pid_t, NSUUID *, NSArray<NSString *> *, NSFileHandle *, NSArray<NSFileHandle *> *, NSData *, NSFileHandle *, NSFileHandle *, BOOL, int (^)(void), void (^)(SpawnBroker *));
 static int remote_pane_commit(RemotePane *, BOOL tracked, BOOL *acknowledged);
 static int remote_pane_poll_usage(void *, int *, struct rusage *, int *, BOOL, int *);
@@ -178,6 +179,7 @@ static pid_t reserve_broker_pid(void) {
 @property(nonatomic) pid_t terminalSession, foregroundGroup;
 @property(nonatomic, strong) NSNumber *terminalDevice;
 @property(nonatomic, copy) NSArray<NSData *> *terminalStreams;
+@property(nonatomic, copy) NSData *commandTerminalInput;
 @property(nonatomic) herdr_terminal_state terminalAttributes;
 @end
 @implementation ProcessDomain
@@ -335,7 +337,6 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     }
     if (operation == HERDR_PROCESS_WAIT_JOB_EVENT) {
         if (target <= 0 || !value || (value & ~12)) return -EINVAL;
-#if TARGET_OS_SIMULATOR
         RemotePane *pane;
         @synchronized (domain) {
             BrokerChild *child = [domain.processes objectForKey:@(target)];
@@ -357,9 +358,6 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             }
         }
         return 0;
-#else
-        return -ENOTSUP;
-#endif
     }
     NSMutableArray<RemotePane *> *targets = [NSMutableArray new];
     BOOL selfSignal = NO;
@@ -407,35 +405,46 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     int failure = selfSignal ? (value ? ENOTSUP : 0) : ESRCH;
     for (RemotePane *pane in targets) {
         __block int error = ESRCH;
-#if TARGET_OS_SIMULATOR
         BOOL virtualStop;
         @synchronized (domain) {
-            // A Simulator extension is an orphaned kernel process group. The
-            // kernel discards default TSTP there; implement its default stop
-            // in the broker-owned WASI terminal. Do not change native PTYs.
+            // A dedicated extension can be in an orphaned kernel process
+            // group, where Darwin discards default TSTP. The broker owns the
+            // WASI stream terminal's default action, not native PTY signals.
             virtualStop = value == SIGTSTP && domain.terminalStreams && pane.wasPreparedAsWASI;
         }
-#endif
-        if (value == SIGSTOP || value == SIGCONT
-#if TARGET_OS_SIMULATOR
-            || value == SIGKILL || virtualStop
-#endif
-        ) {
-#if TARGET_OS_SIMULATOR
-            @synchronized (pane) {
+        @synchronized (pane) {
+            BOOL useWorker = YES;
+            if (value == SIGSTOP || value == SIGCONT || virtualStop ||
+                (value == SIGKILL && (!pane.brokerJobControl || pane.kernelStopped))) {
+                // A stopped extension cannot answer XPC. Use only the PID
+                // authenticated by the lease and registered with the exit watch.
                 error = observe_job_state(pane);
                 if (!error) {
                     const int nativeSignal = virtualStop ? SIGSTOP : value;
                     if (kill(pane.kernelPID, nativeSignal)) error = errno;
-                    else if (virtualStop && !pane.kernelStopped) pane.logicalStopSignal = SIGTSTP;
-                    else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
+                    else if (nativeSignal == SIGSTOP) {
+                        pane.kernelStopRequested = YES;
+                        if (!pane.kernelStopped) {
+                            if (pane.brokerJobControl) {
+                                pane.kernelStopped = YES;
+                                pane.stoppedPending = W_STOPCODE(virtualStop ? SIGTSTP : SIGSTOP);
+                            } else if (virtualStop) pane.logicalStopSignal = SIGTSTP;
+                        }
+                    } else if (nativeSignal == SIGCONT) {
+                        pane.kernelStopRequested = NO;
+                        if (pane.brokerJobControl && pane.kernelStopped) {
+                            pane.kernelStopped = NO;
+                            pane.continuedPending = YES;
+                        }
+                        if (!pane.kernelStopped) pane.logicalStopSignal = 0;
+                    } else if (nativeSignal == SIGKILL) pane.acknowledgedSignal = SIGKILL;
                 }
+                // Keep the existing lease's self-kill route if the sandbox
+                // refuses a host syscall and the worker can still answer XPC.
+                useWorker = value == SIGKILL && error && !pane.kernelStopped && !pane.kernelStopRequested &&
+                    !pane.executorExit && !pane.cancelled && !pane.interrupted;
             }
-#else
-            error = ENOTSUP; // XPC cannot resume a stopped extension.
-#endif
-        } else {
-            @synchronized (pane) {
+            if (useWorker) {
                 [pane.proxy signalPaneV1:pane.request signal:value reply:^(int result) { error = result; }];
                 // Probes and default stop/ignore signals must not replace a death fallback.
                 if (!error && value && value != SIGSTOP && value != SIGCONT && value != SIGTSTP &&
@@ -516,6 +525,22 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         self.namedInputDirectory = directory;
         self.namedInputs = inputs;
     }
+}
+- (void)commandTerminalV1:(NSFileHandle *)input attach:(BOOL)attach reply:(void (^)(int))reply {
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    ProcessDomain *domain = self.processDomain;
+    if (!connection || connection != self.leaseConnection || connection.processIdentifier != self.leasePID ||
+        self.process != self.rootProcess || !domain) { reply(ESRCH); return; }
+    NSData *identity = terminal_stream_identity(input.fileDescriptor);
+    if (!identity) { reply(ENOTTY); return; }
+    int error = 0;
+    @synchronized (domain) {
+        if (!domain.terminalStreams || !self.process.processAdmitted) error = ENOTTY;
+        else if (attach && domain.commandTerminalInput) error = EBUSY;
+        else if (!attach && ![domain.commandTerminalInput isEqual:identity]) error = ESRCH;
+        else domain.commandTerminalInput = attach ? identity : nil;
+    }
+    reply(error);
 }
 - (void)streamTerminalV1:(NSFileHandle *)file operation:(int)operation value:(int)value
                     input:(NSData *)input reply:(void (^)(int, NSData *))reply {
@@ -1166,7 +1191,22 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         if (pane.probeDirectory && rmdir(pane.probeDirectory.fileSystemRepresentation) == 0) pane.probeDirectory = nil;
         if (!error && fd < 0) error = EPROTO;
         // A claimed PID is not authority to observe a different OS process.
-        if (!error && lease && pane.connection.processIdentifier != workerPid) error = EPROTO;
+        BOOL interactive = !argv && options->tty && !separate;
+        if (!error && (lease || interactive) && pane.connection.processIdentifier != workerPid) error = EPROTO;
+        if (!error && interactive) {
+            error = EPIPE;
+            [pane.proxy copyLogicalTerminalV1:pane.request reply:^(int code, NSFileHandle *input, NSFileHandle *output) {
+                error = code;
+                if (error || (!input && !output)) return;
+                if (!input || !output) { error = EPROTO; return; }
+                SpawnBroker *owner = pane.connection.exportedObject;
+                if (![owner isKindOfClass:SpawnBroker.class]) { error = EPROTO; return; }
+                owner.leaseConnection = pane.connection;
+                owner.leasePID = workerPid;
+                error = -herdr_host_attach_terminal((__bridge void *)owner, fd, output.fileDescriptor, -1, input.fileDescriptor);
+                if (!error) owner.process.executor = pane;
+            }];
+        }
         if (!error) {
             void (^onExit)(int) = nil;
             if (lease) onExit = ^(int status) {
@@ -1182,13 +1222,20 @@ static int remote_pane_prepare(const char *command, const char *cwd, unsigned co
         }
         if (!error && lease) {
             lease.leasePID = workerPid;
-#if TARGET_OS_SIMULATOR
-            struct kinfo_proc info = {0};
-            if (!executor_info(workerPid, &info)) {
-                pane.kernelStart = info.kp_proc.p_starttime;
-                pane.kernelPID = workerPid;
+            // Device sandboxes deny KERN_PROC_PID for other extensions. The
+            // broker owns stop/continue there and for Simulator logical panes.
+            @synchronized (lease.processDomain) {
+                pane.brokerJobControl = (!TARGET_OS_SIMULATOR && !TARGET_OS_OSX) || lease.processDomain.terminalStreams != nil;
             }
-#endif
+            if (pane.brokerJobControl) pane.kernelPID = workerPid;
+            else {
+                struct kinfo_proc info = {0};
+                pane.kernelIdentityError = executor_info(workerPid, &info);
+                if (!pane.kernelIdentityError) {
+                    pane.kernelStart = info.kp_proc.p_starttime;
+                    pane.kernelPID = workerPid;
+                }
+            }
             pane.retireBroker = ^{ [lease closeAttachments]; };
             NSXPCListenerEndpoint *endpoint = [lease openAttachments];
             error = EPIPE;
@@ -1352,20 +1399,48 @@ int herdr_pane_close_stdin(void *job) {
 int herdr_pane_interrupt(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane || pane.interrupted) return ESRCH;
+    SpawnBroker *broker = pane.connection.exportedObject;
+    ProcessDomain *domain = [broker isKindOfClass:SpawnBroker.class] ? broker.processDomain : nil;
+    pid_t foreground = 0;
+    @synchronized (domain) {
+        if (domain.terminalStreams && broker.process.executor == pane) {
+            if (!(domain.terminalAttributes.lflag & ISIG) || domain.terminalAttributes.cc[VINTR] != 3) return ENOTSUP;
+            foreground = domain.foregroundGroup;
+        }
+    }
+    if (foreground) return -[broker processControl:HERDR_PROCESS_SIGNAL target:-foreground value:SIGINT];
     __block int result = EPIPE;
     [pane.proxy interrupt:^(int error) { result = error; }];
     return result;
 }
-static void terminate_stopped_executor(RemotePane *pane) {
-#if TARGET_OS_SIMULATOR
-    @synchronized (pane) {
-        if (!observe_job_state(pane) && pane.kernelStopped) kill(pane.kernelPID, SIGKILL);
+static void hangup_logical_terminal(RemotePane *pane) {
+    SpawnBroker *broker = pane.connection.exportedObject;
+    ProcessDomain *domain = [broker isKindOfClass:SpawnBroker.class] ? broker.processDomain : nil;
+    pid_t foreground = 0;
+    @synchronized (domain) {
+        if (domain.terminalStreams && broker.rootProcess.executor == pane && domain.foregroundGroup > 0) {
+            foreground = domain.foregroundGroup;
+            // A pane hangs up once even if cancel is followed by release.
+            domain.foregroundGroup = 0;
+        }
     }
-#endif
+    if (!foreground || [broker processControl:HERDR_PROCESS_SIGNAL target:-foreground value:SIGHUP]) return;
+    // Give caught handlers time to finish, but do not keep the worker lease
+    // forever when nohup, SIG_IGN or a handler chooses to keep running.
+    // Do not query the worker while closing it. It may be inside the handler
+    // or unable to service XPC; the stream itself reports when it has closed.
+    struct pollfd stream = {.fd = pane.output.fileDescriptor, .events = 0};
+    (void)poll(&stream, 1, 250);
+}
+static void terminate_stopped_executor(RemotePane *pane) {
+    @synchronized (pane) {
+        if (!observe_job_state(pane) && (pane.kernelStopped || pane.kernelStopRequested)) kill(pane.kernelPID, SIGKILL);
+    }
 }
 int herdr_pane_cancel(void *job) {
     RemotePane *pane = (__bridge RemotePane *)job;
     if (!pane) return EINVAL;
+    hangup_logical_terminal(pane);
     terminate_stopped_executor(pane);
     pane.cancelled = YES;
     pane.interrupted = YES;
@@ -1376,6 +1451,7 @@ int herdr_pane_cancel(void *job) {
 void herdr_pane_release(void *job) {
     if (!job) return;
     RemotePane *pane = (__bridge_transfer RemotePane *)job;
+    if (!pane.cancelled) hangup_logical_terminal(pane);
     if (pane.retireBroker) pane.retireBroker();
     terminate_stopped_executor(pane);
     [pane.proxy releasePane];
@@ -1458,7 +1534,7 @@ int herdr_host_stream_terminal(void *scope, int fd, int operation, int value, vo
     NSData *identity = terminal_stream_identity(fd);
     if (!identity || !domain) return -ENOTTY;
     @synchronized (domain) {
-        if (![domain.terminalStreams containsObject:identity] ||
+        if ((![domain.terminalStreams containsObject:identity] && ![domain.commandTerminalInput isEqual:identity]) ||
             !broker.process.processAdmitted || broker.process.session != domain.terminalSession) return -ENOTTY;
         switch (operation) {
             case HERDR_TTY_GETATTR: {

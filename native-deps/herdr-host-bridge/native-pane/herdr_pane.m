@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <poll.h>
+#include <signal.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,7 +90,7 @@ typedef struct {
     int initialized, startup_error, done, status, completion_error;
     struct rusage usage;
     int usage_available;
-    int peer_control, input_closed, is_pty, kernel_pty;
+    int peer_control, input_closed, is_pty, kernel_pty, logical_terminal;
     int completion_writer, directory_fd, executable_fd;
     unsigned char eof_key;
     FILE *streams[3];
@@ -779,8 +780,15 @@ __attribute__((used, visibility("default"))) int herdr_pane_begin_foreground_inp
         fcntl(descriptors[1], F_SETNOSIGPIPE, 1))) error = errno;
     if (!error && setvbuf(command->reader, NULL, _IONBF, 0)) error = EIO;
     if (!error) error = ashell_register_command_input(command->reader, &command->registration);
+    int (*command_terminal)(int, bool) = job->logical_terminal ? dlsym(RTLD_DEFAULT, "herdr_worker_command_terminal") : NULL;
+    bool terminal_attached = false;
+    if (!error && command_terminal) {
+        error = command_terminal(descriptors[0], true);
+        terminal_attached = !error;
+    }
     if (!error) error = request_input(command->relay, INPUT_BEGIN, command);
     if (error) {
+        if (terminal_attached) command_terminal(descriptors[0], false);
         pthread_mutex_lock(&command->relay->mutex);
         if (!command->relay->running && command->relay->command == command)
             command->relay->command = NULL;
@@ -813,6 +821,11 @@ __attribute__((used, visibility("default"))) int herdr_pane_end_foreground_input
     // Dash. Borrow counts include asynchronous children through their cleanup.
     ashell_wait_owned_streams(command->registration);
     pane_job *job = command->job;
+    int (*command_terminal)(int, bool) = job->logical_terminal ? dlsym(RTLD_DEFAULT, "herdr_worker_command_terminal") : NULL;
+    if (command_terminal) {
+        int detached = command_terminal(fileno(command->reader), false);
+        if (!error) error = detached;
+    }
     baseline_streams(job, job->streams[0]);
     ios_settty(job->streams[0]);
     int retired = request_input(command->relay, INPUT_RETIRE, command);
@@ -948,11 +961,20 @@ static void *run_pane(void *cookie) {
         thread_context = job->key;
         char observed[PATH_MAX];
         int error = 0;
+        // ExtensionKit starts the service with SIGHUP blocked. The logical
+        // terminal's interactive command should not inherit that service mask.
+        // Registered commands still use their explicit POSIX spawn setup.
+        if (job->logical_terminal) {
+            sigset_t hangup;
+            sigemptyset(&hangup);
+            sigaddset(&hangup, SIGHUP);
+            error = pthread_sigmask(SIG_UNBLOCK, &hangup, NULL);
+        }
         struct stat wanted, actual;
-        if (job->directory_fd >= 0) {
+        if (!error && job->directory_fd >= 0) {
             // Match the open directory, not whatever a path now names.
             if (ios_fchdir(job->directory_fd) || fstat(job->directory_fd, &wanted)) error = errno ?: EIO;
-        } else {
+        } else if (!error) {
             ios_setDirectoryURL([NSURL fileURLWithPath:@(job->cwd) isDirectory:YES]);
             // The legacy setter has no error return; verify its actual cwd.
             if (stat(job->cwd, &wanted)) error = errno;
@@ -1202,26 +1224,36 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (!argv) for (size_t i = 0; i < env_count; i++)
             if (!strcmp(envp[i], "HERDR_IOS_PTY=1")) wants_pty = 1;
         // Only a parked extension command, never a legacy app-thread pane,
-        // can own a Simulator kernel terminal for its whole process.
-        job->kernel_pty = TARGET_OS_SIMULATOR && wants_pty && admission == PANE_PARKED;
+        // can own a controlling terminal for its whole process.
+        job->kernel_pty = wants_pty && admission == PANE_PARKED;
         if (wants_pty) {
             struct winsize size = {.ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows};
-            if (openpty(&fds[0], &fds[1], NULL, NULL, &size)) {
-                error = errno;
-                NSLog(@"Herdr pane: openpty failed errno=%d (%s)", error, strerror(error));
-                if (error != EPERM || job->kernel_pty) goto failed;
-                // Sandboxed devices may deny PTYs. Keep the existing socket transport
-                // explicit and let Dash print its non-TTY prompt; never claim PTY semantics.
-                wants_pty = 0;
+            const char *operation = "openpty";
+            error = openpty(&fds[0], &fds[1], NULL, NULL, &size) ? errno : 0;
+            if (!error && job->kernel_pty) {
+                operation = "TIOCSCTTY";
+                if (ioctl(fds[1], TIOCSCTTY, 0)) {
+                    error = errno;
+                    close(fds[0]); close(fds[1]);
+                }
+            }
+            if (error) {
+                NSLog(@"Herdr pane: %s failed errno=%d (%s)", operation, error, strerror(error));
+                if (error != EPERM || (TARGET_OS_SIMULATOR && job->kernel_pty)) goto failed;
+                // A sandbox refusal remains a socket pane, not a controlling tty.
+                wants_pty = job->kernel_pty = 0;
                 for (size_t i = 0; i < env_count; i++)
                     if (!strcmp(job->env[i], "HERDR_IOS_PTY=1"))
                         memcpy(job->env[i], "HERDR_IOS_PTY=0", sizeof("HERDR_IOS_PTY=0"));
-                NSLog(@"Herdr pane: using socket transport; kernel PTY signals and ioctls unavailable");
             } else job->is_pty = 1;
         }
         if (!wants_pty && socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { error = errno; goto failed; }
+        job->logical_terminal = !argv && admission == PANE_PARKED && options->tty && !options->separate_stderr && !job->is_pty;
         peer = fds[0];
         int child = fds[1];
+        if (admission == PANE_PARKED && !argv && setenv("HERDR_IOS_PTY", job->kernel_pty ? "1" : "0", 1)) {
+            error = errno; close(child); goto failed;
+        }
         if (job->is_pty) {
             struct termios settings;
             if (tcgetattr(child, &settings)) { error = errno; close(child); goto failed; }
@@ -1275,11 +1307,9 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
         if (error) goto failed;
         if (job->kernel_pty) {
             int slave = fileno(job->streams[0]);
-            // Darwin permits TIOCSCTTY only for a session leader. Check
-            // foreground ownership against the real PID, not ios_system's
-            // broker-scoped getpid/getpgrp wrappers before a lease is bound.
+            // Check against the real PID, not ios_system's broker-scoped
+            // getpid/getpgrp wrappers, before a lease is bound.
             pid_t pid = NSProcessInfo.processInfo.processIdentifier;
-            if (ioctl(slave, TIOCSCTTY, 0)) { error = errno; goto failed; }
             pid_t foreground = tcgetpgrp(slave);
             if (foreground != pid) { error = foreground < 0 ? errno : EIO; goto failed; }
             NSLog(@"Herdr pane: controlling PTY sid=%d foreground=%d", pid, foreground);
@@ -1412,6 +1442,30 @@ int herdr_pane_state(void *handle, char *command, size_t capacity, int *pid_out)
     return error;
 }
 
+#ifndef ASHELL_HOST_PANE
+int herdr_worker_pane_copy_logical_terminal(void *handle, int *input_out, int *output_out) {
+    if (!handle || !input_out || !output_out) return EINVAL;
+    *input_out = *output_out = -1;
+    pane_job *job = handle;
+    pthread_mutex_lock(&job->mutex);
+    int error = job->admission == PANE_PARKED && !job->done ? 0 : ESRCH;
+    if (!error && job->logical_terminal) {
+        *input_out = fcntl(fileno(job->streams[0]), F_DUPFD_CLOEXEC, 0);
+        if (*input_out < 0) error = errno;
+        else {
+            *output_out = fcntl(fileno(job->streams[1]), F_DUPFD_CLOEXEC, 0);
+            if (*output_out < 0) {
+                error = errno;
+                close(*input_out);
+                *input_out = -1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&job->mutex);
+    return error;
+}
+#endif
+
 int herdr_pane_resize(void *handle, unsigned cols, unsigned rows) {
     if (!handle || !cols || cols > 9999 || !rows || rows > 9999) return EINVAL;
     pane_job *job = handle;
@@ -1461,6 +1515,24 @@ int herdr_pane_close_stdin(void *handle) {
     pthread_mutex_unlock(&job->mutex);
     return error;
 }
+
+#ifndef ASHELL_HOST_PANE
+int herdr_worker_pane_signal_foreground(void *handle, int signal) {
+    if (!handle) return ESRCH;
+    pane_job *job = handle;
+    pthread_mutex_lock(&job->mutex);
+    int error = !job->logical_terminal ? ENOTSUP : job->done ? ESRCH : 0;
+    pthread_t thread = NULL;
+    if (!error) {
+        int pid = atomic_load(&foreground_command_pid);
+        if (pid > 0) thread = ios_getThreadId(pid);
+    }
+    if (!error && (!thread || thread == (pthread_t)-1)) error = ESRCH;
+    if (!error) error = pthread_kill(thread, signal);
+    pthread_mutex_unlock(&job->mutex);
+    return error;
+}
+#endif
 
 int herdr_pane_interrupt(void *handle) {
     if (!handle) return EINVAL;
