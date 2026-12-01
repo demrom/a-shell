@@ -81,6 +81,14 @@ The companion producer commit `8126ff3` makes this pass sequence available with 
 
 The hosted control handles only `proc_exit` and `process_fork`, with a supplied fork result. It proves SJLJ after a copied store, not broker admission, inherited descriptors, a real worker PID or a signed app. To reopen the Dash/zsh route, provide the missing shared POSIX APIs and prove the same continuation in the signed worker. Run F1/F2 and the Dash `$!`/pipe witness before timing it.
 
+## Follow-up: pristine Dash 0.5.12 reaches wasm2c
+
+Use the source build above with Dash `v0.5.12` (`4bbf8721a3ac6401ced6a0454956801f6ba37256`), `-std=gnu17 -DJOBS=0` added to `flags`, `-lwasi-emulated-signal` added to `LIBS`, and omit `--disable-memfd-create` (this release has no memfd path). `JOBS=0` disables interactive job control, not background commands or fork. Build with the shared overlay for `wait3`, process identities and descriptor duplication; do not edit the Dash source or the SDK. The upstream checkout was clean before and after `make`, which produced `src/dash` (WASM).
+
+Run Binaryen 133 with `--all-features --disable-compact-imports --asyncify --pass-arg=asyncify-imports@ashell_v1.process_fork --translate-to-exnref`. The plain `--all-features` output used compact imports, which are outside the profile. In the standard-import output, three `catch_all_ref` handlers branch to two blocks that immediately execute `throw_ref`. The first opt-in producer rejected them. The follow-up producer `673f182` accepts only that direct rethrow shape; its fixture rejects a dropped reference, delayed rethrow, unpaired `throw_ref` and reference tag payloads, with no output artifact for those cases.
+
+`ashell-fork-profile --standard-eh`, `wasm-tools validate`, and `wasm2c -n ashelldash` passed on the pristine build. The indexed WASM hash is `0dd03d771f4eeb9b9ba6fabf3e528da0a5918b7db774a93c195c3ad3189eecc0`; the generated `dash.c` hash is `1582c3ff649c4b0385a3fba493d909a1ad241705cd3da783e42910326699c00e`. Inputs and logs: `pristine-0512.EW84XNUv/`. This result replaces the earlier compile barrier for the 0.5.12 probe, but does not qualify the signed worker route or interactive job control.
+
 ## Signed app results
 
 No indexed Dash AOT candidate was emitted or signed. F1/F2 through AOT and the Dash `$!`/pipe cycle are untested. Simulator and iPhone medians against the two WASM engines and native Dash, and signed app-size delta, have no qualified candidate to measure. No app was installed or switched on the phone in this probe. Neither the earlier isolated arm64 double-return smoke nor the size of the generated unindexed C is a substitute.
