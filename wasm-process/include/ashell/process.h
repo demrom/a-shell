@@ -95,6 +95,14 @@ enum {
 ASHELL_PROCESS_IMPORT("process_control")
 int32_t ashell_process_control(int32_t operation, int32_t target, int32_t value);
 
+/* Terminal operations resolve a guest descriptor before accessing the host.
+ * attrs is the 44-byte termios wire record for GETATTR/SETATTR only;
+ * value is the action for SETATTR and the logical group for SETPGRP. */
+enum { ASHELL_TTY_GETATTR, ASHELL_TTY_SETATTR, ASHELL_TTY_GETPGRP, ASHELL_TTY_SETPGRP };
+struct termios;
+ASHELL_PROCESS_IMPORT("process_tty")
+int32_t ashell_process_tty(int32_t operation, int32_t fd, int32_t value, struct termios *attrs);
+
 /* Current host uid, euid, gid and egid in that order. Preserve all 32 bits;
  * a negative result is an errno, never an encoded identity. */
 ASHELL_PROCESS_IMPORT("process_identity")

@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const [resources, fixture, mode = 'pipe', scripts = path.resolve(__dirname, '../..')] = process.argv.slice(2);
-assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'identity', 'wait3', 'dup'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|identity|wait3|dup [SCRIPTS_DIR]]');
+assert.ok(resources && fixture && ['pipe', 'popen', 'table', 'errors', 'flags', 'fork-exec-rejected', 'preopen', 'offset', 'registered', 'identity', 'wait3', 'dup', 'tty', 'tty-redirect'].includes(mode), 'Usage: node webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags|fork-exec-rejected|preopen|offset|registered|identity|wait3|dup|tty|tty-redirect [SCRIPTS_DIR]]');
 const requireBundle = createRequire(path.resolve(resources, 'wasm_worker_wasm.js'));
 const load = (context, name) => vm.runInContext(fs.readFileSync(path.join(scripts, name), 'utf8'), context);
 const calls = [];
@@ -19,6 +19,10 @@ const open = new Set();
 const stdout = [];
 const capabilityTest = mode === 'preopen' || mode === 'offset' || mode === 'registered';
 let fileOffset = 0n;
+let foreground = 128;
+let attributes = Buffer.alloc(44);
+attributes.writeUInt32LE(0x108, 12); // ICANON | ECHO
+attributes[16] = 4; // VEOF
 const fileContents = Buffer.from('RS ');
 const stat = (mode, size) => `stat(st_mode: ${mode}, st_ino: 42, st_nlink: 1, st_size: ${size}, ` +
     'st_atimespec: timespec(tv_sec: 1, tv_nsec: 0), st_mtimespec: timespec(tv_sec: 1, tv_nsec: 0), ' +
@@ -79,6 +83,28 @@ const page = vm.createContext({
         calls.push(request.op);
         requests.push(request);
         switch (request.op) {
+        case 'tty': {
+            assert.ok(mode === 'tty' || mode === 'tty-redirect');
+            assert.ok(request.fd === 0 || request.fd === 1);
+            if (mode === 'tty-redirect') return '-59 0';
+            switch (request.flags) {
+            case 0: return `0 0 ${attributes.toString('base64')}`;
+            case 1:
+                assert.equal(request.signal, 0);
+                attributes = Buffer.from(request.data, 'base64');
+                assert.equal(attributes.length, 44);
+                assert.equal(attributes[16], 4);
+                return '0 0';
+            case 2: return `0 ${foreground}`;
+            case 3:
+                if (request.signal === 999) return '-63 0';
+                assert.ok(request.signal === 128 || request.signal === 129);
+                foreground = request.signal;
+                return '0 0';
+            default: assert.fail(`Unexpected terminal operation: ${request.flags}`);
+            }
+            break;
+        }
         case 'identity': {
             assert.equal(mode, 'identity');
             const bytes = Buffer.alloc(16);
@@ -259,7 +285,8 @@ if (mode === 'registered') {
 }
 load(page, 'wasm_withWorker.js');
 page.ashellProcessGeneration = '19';
-const args = mode === 'identity' ? ['identity', ...identities.map(String)] : ['pipe'];
+const args = ({ identity: ['identity', ...identities.map(String)], tty: ['tty', '128', '129'],
+    'tty-redirect': ['tty', '-'] })[mode] ?? ['pipe'];
 page.executeWebAssembly(fs.readFileSync(fixture).toString('base64'), args, '/tmp', 0,
     { PATH: '/bin' }, { ownedPreopens: capabilityTest && mode !== 'registered' });
 const guest = vm.createContext({
@@ -280,6 +307,8 @@ try {
 }
 assert.deepEqual(terminal, { status: 0, diagnostic: '' }, `guest ended after ${JSON.stringify(requests)}`);
 const expected = {
+    tty: ['process-tty-ok\n', Array(9).fill('tty')],
+    'tty-redirect': ['process-tty-redirect-ok\n', Array(2).fill('tty')],
     identity: ['process-identity-ok\n', Array(4).fill('identity')],
     dup: ['process-dup-ok\n', ['pipe', 'pipe', 'close', 'dup', 'dup', 'close', 'close', 'dup', 'close', 'write', 'close', 'read', 'read', 'close', 'close']],
     wait3: ['process-wait3-ok\n', ['spawn', ...Array(4).fill('wait')]],

@@ -8,6 +8,9 @@ extern "C" {
 #endif
 
 #define WNOHANG 1
+#define WUNTRACED 2 /* Stopped-child notifications are not implemented by the host. */
+#define WIFSTOPPED(status) (((status) & 0xff) == 0x7f)
+#define WSTOPSIG(status) WEXITSTATUS(status)
 #define WEXITSTATUS(status) (((status) >> 8) & 0xff)
 #define WTERMSIG(status) ((status) & 0x7f)
 #define WIFEXITED(status) (WTERMSIG(status) == 0)

@@ -134,7 +134,7 @@ function prompt(string) {
 // ashell_v1 process imports use the Preview 1 errno numbering.
 function processImports(wasi, memory, env, generation, prelude, closeOnExec, ownedPreopens, registeredSpawn) {
 	const errno = { badFD: 8, tooBig: 1, fault: 21, encoding: 25, invalid: 28, io: 29, tooManyFDs: 33,
-		notSupported: 58, overflow: 61 };
+		notSupported: 58, notTTY: 59, overflow: 61 };
 	const ioLimit = 4096;
 	const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 	const encoder = new TextEncoder();
@@ -569,7 +569,7 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				return 0;
 			}
 			const entry = wasi.FD_MAP.get(source);
-			const sourceHandle = nativeHandle(entry);
+			const sourceHandle = nativeHandle(entry) ?? streams.get(entry);
 			if (sourceHandle === undefined) return -errno.notSupported;
 			const [status, handle] = request({ op: 'dup', fd: sourceHandle });
 			if (status !== 0) return status;
@@ -668,6 +668,33 @@ function processImports(wasi, memory, env, generation, prelude, closeOnExec, own
 				if (binary.length !== 16) return -errno.io;
 				for (let i = 0; i < binary.length; i++) view.setUint8(offset + i, binary.charCodeAt(i));
 				return 0;
+			} catch (error) {
+				return Number.isInteger(error) ? error : -errno.io;
+			}
+		},
+		process_tty(operation, fd, value, pointer) {
+			if (prelude) return -errno.notSupported;
+			if (operation < 0 || operation > 3) return -errno.invalid;
+			const entry = wasi.FD_MAP.get(fd >>> 0);
+			if (!entry) return -errno.badFD;
+			const handle = nativeHandle(entry) ?? streams.get(entry);
+			if (handle === undefined) return -errno.notTTY;
+			try {
+				let bytes, data;
+				if (operation < 2) {
+					if (pointer === 0) return -errno.fault;
+					const view = viewAt(pointer, 44);
+					bytes = new Uint8Array(view.buffer, pointer >>> 0, 44);
+					if (operation === 1) data = btoa(String.fromCharCode(...bytes));
+				}
+				const [status, result, encoded] = request({ op: 'tty', fd: handle, flags: operation, signal: value, data });
+				if (status !== 0) return status;
+				if (operation === 0) {
+					const output = atob(encoded);
+					if (output.length !== bytes.length) return -errno.io;
+					for (let i = 0; i < bytes.length; i++) bytes[i] = output.charCodeAt(i);
+				}
+				return result;
 			} catch (error) {
 				return Number.isInteger(error) ? error : -errno.io;
 			}

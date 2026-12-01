@@ -121,6 +121,9 @@ static pid_t reserve_broker_pid(void) {
 // by the existing admission/reap lifecycle, not by the weak PID index.
 @interface ProcessDomain : NSObject
 @property(nonatomic, strong, readonly) NSMapTable<NSNumber *, BrokerChild *> *processes;
+// Terminal ownership is scoped to the initial session, not the Darwin process.
+@property(nonatomic) pid_t terminalSession, foregroundGroup;
+@property(nonatomic, strong) NSNumber *terminalDevice;
 @end
 @implementation ProcessDomain
 - (instancetype)init {
@@ -181,6 +184,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         ProcessDomain *domain = [ProcessDomain new];
         BrokerChild *root = [BrokerChild new];
         root.pid = root.pgid = root.session = pid;
+        domain.terminalSession = domain.foregroundGroup = pid;
         root.fileMask = 022;
         root.processAdmitted = YES;
         [domain.processes setObject:root forKey:@(pid)];
@@ -239,6 +243,27 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
         [caller.wasiSpawnSetup getBytes:&setup length:sizeof(setup)];
         uint64_t bits = target < 4 ? setup.signal_mask : setup.ignored_signals;
         return (bits >> (16 * (target % 4))) & UINT16_MAX;
+    }
+    if (operation == HERDR_PROCESS_TTY_GETPGRP || operation == HERDR_PROCESS_TTY_SETPGRP) {
+        @synchronized (domain) {
+            if (!caller.processAdmitted || caller.session != domain.terminalSession) return -ENOTTY;
+            NSNumber *device = @((uint32_t)target);
+            if (domain.terminalDevice && ![domain.terminalDevice isEqual:device]) return -ENOTTY;
+            if (operation == HERDR_PROCESS_TTY_GETPGRP) {
+                if (value) return -EINVAL;
+                domain.terminalDevice = device;
+                return domain.foregroundGroup;
+            }
+            if (value <= 0) return -EINVAL;
+            for (BrokerChild *member in domain.processes.objectEnumerator) {
+                if (member.processAdmitted && member.pgid == value && member.session == caller.session) {
+                    domain.terminalDevice = device;
+                    domain.foregroundGroup = value;
+                    return 0;
+                }
+            }
+            return -EPERM;
+        }
     }
     if (operation != HERDR_PROCESS_SIGNAL && target < 0) return -EINVAL;
     if (operation == HERDR_PROCESS_SIGNAL && (value < 0 || value >= NSIG)) return -EINVAL;
