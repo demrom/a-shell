@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef FORK_PRIVATE_MAP_WITNESS
+#include <time.h>
+#endif
 
 #define WASM_PAGE ((size_t)65536)
 #define MAX_PAGES ((size_t)512)
@@ -29,6 +32,14 @@ int main(void) {
     }
     if (child == 0) {
         if (__builtin_wasm_memory_size(0) != MAX_PAGES) _Exit(91);
+#ifdef FORK_PRIVATE_MAP_WITNESS
+        fputs("fork-private-map-ready\n", stderr);
+        fflush(stderr);
+        struct timespec delay = { .tv_sec = 18, .tv_nsec = 0 };
+        while (nanosleep(&delay, &delay) < 0) {
+            if (errno != EINTR) _Exit(100);
+        }
+#endif
         for (size_t offset = start; offset < end; offset += 4096) {
             volatile unsigned char *byte = (volatile unsigned char *)(uintptr_t)offset;
             if (*byte != sentinel(offset)) _Exit(92);
