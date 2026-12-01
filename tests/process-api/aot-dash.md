@@ -2,7 +2,7 @@
 
 All receipt paths are relative to the `task-sw1qf.13.54/` receipts root.
 
-Verdict for the current documented lane: **do not adopt**. Pristine Dash did not reach the fork-profile producer. A separate compile-through control shows that Dash's C `setjmp`/`longjmp` requirement also hits a fork toolchain boundary, independent of the missing libc declarations. This is not a rejection of signing or `wasm2c` itself.
+Adoption is not yet qualified. The initial Dash 0.5.13.6 build hit libc and exception-profile barriers. The follow-up below builds pristine Dash 0.5.12, links its native adapter, and passes a Simulator command-host test; it does not yet qualify a signed ExtensionKit launch.
 
 ## Source build
 
@@ -89,6 +89,12 @@ Run Binaryen 133 with `--all-features --disable-compact-imports --asyncify --pas
 
 `ashell-fork-profile --standard-eh`, `wasm-tools validate`, and `wasm2c -n ashelldash` passed on the pristine build. The indexed WASM hash is `0dd03d771f4eeb9b9ba6fabf3e528da0a5918b7db774a93c195c3ad3189eecc0`; the generated `dash.c` hash is `1582c3ff649c4b0385a3fba493d909a1ad241705cd3da783e42910326699c00e`. Inputs and logs: `pristine-0512.EW84XNUv/`. This result replaces the earlier compile barrier for the 0.5.12 probe, but does not qualify the signed worker route or interactive job control.
 
-## Signed app results
+## Embedded adapter and admission smoke
 
-No indexed Dash AOT candidate was emitted or signed. F1/F2 through AOT and the Dash `$!`/pipe cycle are untested. Simulator and iPhone medians against the two WASM engines and native Dash, and signed app-size delta, have no qualified candidate to measure. No app was installed or switched on the phone in this probe. Neither the earlier isolated arm64 double-return smoke nor the size of the generated unindexed C is a substitute.
+Rebuilding against the commit `ad03c3aec` overlay produced indexed image SHA-256 `600b126b9c794f3fb756b94e5798019bf225d82ff2b6efe1a06cce133dcd0da2` and arm64 Simulator object SHA-256 `11005f1d38497da5cef6bfc8aee873a3ede37cbcff37c137ded8520e316af397`. These supersede the earlier overlay build for the adapter.
+
+Use `WasmKitCommand/aot/build-dash.sh iphonesimulator 26.5 WABT_DIR DASH_INDEXED_WASM FRAMEWORK_DIR OUTPUT_DIR` with WABT 1.0.42. `FRAMEWORK_DIR` must contain the exact `ios_system.framework` for the app build. Link the resulting archive into `WasmKitCommand` using `OTHER_LDFLAGS='$(inherited) -Wl,-force_load,/absolute/path/libashell-aot-dash.a'`. Check `_ashell_wasm_aot` and `_ashell_wasm_aot_prepare_indexed_fork` in the linked framework. The build embeds the indexed image and its digest; it does not execute machine code from the executable descriptor passed to the worker. Its fixed-table adapter rejects images whose bytecode mutates the table or segment state.
+
+For a disposable probe app only, add the `wasm-aot` key to the selected app command dictionary with the same tuple as `wasmkit`, replacing the second string with `ashell_wasm_aot`. The fork worker registers the symbol from the same embedded framework. Do not register this command in a standard build that lacks the archive. Run `dash aot-dash-fork.sh` from a fresh Documents directory after staging the fixture. Require a `dash-pid` line with child status 37, `dash-inherited-pipe=P`, script exit 0, and evidence from a fresh ExtensionKit worker; the script alone cannot establish the last condition.
+
+On arm64 Simulator the separate C command-host test ran Dash twice and verified output and status 37. The preflight fixture captured a real Dash snapshot, passed it to the worker's Swift preflight, checked digest mismatch rejection, and rewound the parent with fixture PID 17 in `$!`. That PID is synthetic. F1/F2, the real worker pipe/PID cycle, timings and signed app-size delta are still unverified. No phone app was installed or switched in this probe.
