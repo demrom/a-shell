@@ -147,7 +147,7 @@ static int worker_prepare_registered_child(const char *image, const char *const 
         NSData *attributes = setup ? [NSData dataWithBytes:setup length:sizeof(*setup)] : nil;
         HerdrRegisteredChild *child = prepare_registered_child(^id<HerdrSpawnBrokerWire> {
             return attachment ? [attachment proxy] : fallback;
-        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, attributes, nil, &error);
+        }, image, argv, cwd, executable, envp, descriptors, count, metadata, size, nil, attributes, nil, nil, &error);
         if (child) *out = (__bridge_retained void *)child;
         return error;
     }
@@ -292,7 +292,7 @@ int ashell_worker_posix_spawn(pid_t *pid, const char *image, const char *const *
         int error;
         HerdrRegisteredChild *child = prepare_registered_child(^id<HerdrSpawnBrokerWire> {
             return attachment ? [attachment proxy] : fallback;
-        }, image, argv, cwd, -1, envp, streams, 3, NULL, 0, nil, nil, attributes, &error);
+        }, image, argv, cwd, -1, envp, streams, 3, NULL, 0, nil, nil, attributes, nil, &error);
         if (!child) return error;
         pid_t logical;
         do { error = [child commit:&logical]; } while (error == EINPROGRESS);

@@ -1145,7 +1145,9 @@ static int create_pane(const char *command, const char *cwd, unsigned cols, unsi
                 if (descriptors[i].slot != i || descriptors[i].flags) { error = EINVAL; goto failed; }
                 int fd = fcntl(descriptors[i].fd, F_DUPFD_CLOEXEC, 0);
                 if (fd < 0) { error = errno; goto failed; }
-                job->native_streams[i] = fdopen(fd, i ? "w" : "r");
+                int flags = i ? 0 : fcntl(fd, F_GETFL);
+                // Native replacement must preserve an intentionally write-only stdin.
+                if (flags >= 0) job->native_streams[i] = fdopen(fd, i || (flags & O_ACCMODE) == O_WRONLY ? "w" : "r");
                 if (!job->native_streams[i]) { error = errno; close(fd); goto failed; }
             }
         } else if (descriptor_count) {
