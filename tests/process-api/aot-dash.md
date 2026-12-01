@@ -114,8 +114,8 @@ Median elapsed time in milliseconds, with 20 measured runs after warm-up. Each c
 | Engine | Clock control | CPU loop | `true & wait` | `$(true)` ×100 | Three-stage pipeline |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Native Dash | 10.486 | 43.613 | Warm-up failed: empty `$!` | 14.230 | Warm-up did not return before watchdog |
-| `wasm-aot` | 10.145 | 35.541 | 285.440 | Not yet qualified | 813.510 |
-| `wasmkit` | 10.375 | 435.452 | 336.954 | Not yet qualified | 896.809 |
+| `wasm-aot` | 10.145 | 35.541 | 285.440 | 26610.000 | 813.510 |
+| `wasmkit` | 10.375 | 435.452 | 336.954 | 31280.367 | 896.809 |
 | WebView `wasm` | — | — | — | — | — |
 
-Raw `run/timing-*/samples.tsv`, stdout and stderr are under the receipts root in `signed-sim-dash.dXmHTKia` (native), `signed-sim-dash.tfXVEEIG` (AOT) and `signed-sim-dash.SuxAoB0c` (WasmKit). The independently bounded pipeline runs are `signed-sim-dash.ZMLyDxRh` (AOT) and `signed-sim-dash.xlJ83hei` (WasmKit). The 180-second AOT and WasmKit watchdogs fired during substitution, after 5 and 3 measured samples respectively; those samples do not establish medians. A substitution sample started 100 workers and took about 25–27 seconds for AOT or 31–32 seconds for WasmKit. Run that workload independently with a budget for all 21 iterations. No phone app was installed or switched in these measurements.
+Raw `run/timing-*/samples.tsv`, stdout and stderr are under the receipts root in `signed-sim-dash.dXmHTKia` (native), `signed-sim-dash.tfXVEEIG` (AOT) and `signed-sim-dash.SuxAoB0c` (WasmKit). The independently bounded pipeline runs are `signed-sim-dash.ZMLyDxRh` (AOT) and `signed-sim-dash.xlJ83hei` (WasmKit). The first 180-second watchdogs fired during substitution, after 5 AOT and 3 WasmKit measured samples; those partial samples are not in the medians. The qualified substitution runs used separate 1200-second watchdogs and finished all 21 iterations, in `signed-sim-dash.dZnsaTGP` (AOT) and `signed-sim-dash.yKl1Ooru` (WasmKit). Each iteration started 100 workers. No phone app was installed or switched in these measurements.
