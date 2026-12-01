@@ -2,7 +2,7 @@
 
 All receipt paths are relative to the `task-sw1qf.13.54/` receipts root.
 
-Adoption is not yet qualified. The initial Dash 0.5.13.6 build hit libc and exception-profile barriers. The follow-up below builds pristine Dash 0.5.12, links its native adapter, and passes a Simulator command-host test; it does not yet qualify a signed ExtensionKit launch.
+Adoption is not yet qualified. The initial Dash 0.5.13.6 build hit libc and exception-profile barriers. Pristine Dash 0.5.12 passes the signed Simulator ExtensionKit fork witnesses below; comparative timings and device verification are tracked separately.
 
 ## Source build
 
@@ -105,4 +105,17 @@ F1 and F2 passed in signed ExtensionKit workers. F1 printed `process-fork-copy-o
 
 The initial signed Dash diagnostic showed real logical PIDs in `$!` and `read=P` in a separate pipeline, but explicit background `wait` ended in `SIGBUS` (`signed-sim-dash.nXSRyefv`). WABT 1.0.42 constructed the imported `process_wait` table entry with the address of the import-instance field rather than the imported instance. The shared overlay now passes the address of a guest-defined function to the SIGCHLD watcher (`f8ba30fa0`). Neither Dash nor WABT source was patched. The rebuilt indexed image SHA-256 is `c6faf1618c04f57c09cad8154985c6d5fb536286ccd0cd64667267fac3b6fcae`.
 
-The corrected signed variant passed the combined Dash witness: `dash-pid=129 status=37`, `dash-inherited-pipe=P`, exit 0, and empty guest stderr. Three fresh ExtensionKit workers had OS PIDs 22373, 22413 and 22440; `$!` is the broker's real logical child PID, not an OS PID. Receipt: `signed-sim-dash.6rlaHxeY/`. Device timings are still unverified. No phone app was installed or switched in this probe.
+The corrected signed variant passed the combined Dash witness: `dash-pid=129 status=37`, `dash-inherited-pipe=P`, exit 0, and empty guest stderr. Three fresh ExtensionKit workers had OS PIDs 22373, 22413 and 22440; `$!` is the broker's real logical child PID, not an OS PID. Receipt: `signed-sim-dash.6rlaHxeY/`.
+
+## Interim signed Simulator timings
+
+Median elapsed time in milliseconds, with 20 measured runs after warm-up. Each completed sample had status 0, `ok` on stdout and empty stderr. Clock-control times are shown separately, not subtracted. All WASM and AOT rows use the same indexed Dash 0.5.12 image.
+
+| Engine | Clock control | CPU loop | `true & wait` | `$(true)` ×100 | Three-stage pipeline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Dash | 10.486 | 43.613 | Warm-up failed: empty `$!` | 14.230 | Warm-up did not return before watchdog |
+| `wasm-aot` | 10.145 | 35.541 | 285.440 | Not yet qualified | 813.510 |
+| `wasmkit` | 10.375 | 435.452 | 336.954 | Not yet qualified | 896.809 |
+| WebView `wasm` | — | — | — | — | — |
+
+Raw `run/timing-*/samples.tsv`, stdout and stderr are under the receipts root in `signed-sim-dash.dXmHTKia` (native), `signed-sim-dash.tfXVEEIG` (AOT) and `signed-sim-dash.SuxAoB0c` (WasmKit). The independently bounded pipeline runs are `signed-sim-dash.ZMLyDxRh` (AOT) and `signed-sim-dash.xlJ83hei` (WasmKit). The 180-second AOT and WasmKit watchdogs fired during substitution, after 5 and 3 measured samples respectively; those samples do not establish medians. A substitution sample started 100 workers and took about 25–27 seconds for AOT or 31–32 seconds for WasmKit. Run that workload independently with a budget for all 21 iterations. No phone app was installed or switched in these measurements.
