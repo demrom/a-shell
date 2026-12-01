@@ -628,7 +628,7 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 		process_spawn(path, pathLength, argv, argc, envp, envc, actions, actionCount, flags, child) {
 			try {
 				if (!prelude && flags & 4) {
-					if (flags !== 5 || actionCount !== 0 || registeredCwd === undefined) return -errno.notSupported;
+					if ((flags !== 4 && flags !== 5) || actionCount !== 0 || registeredCwd === undefined) return -errno.notSupported;
 					const view = viewAt(path, pathLength >>> 0);
 					const slots = childCapabilities(view, 0, 0).filter(entry => entry.slot < 3);
 					const [result, status] = request({ op: 'exec-native', cwd: registeredCwd,

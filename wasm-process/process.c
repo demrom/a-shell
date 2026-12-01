@@ -412,18 +412,16 @@ static int exec_worker(const char *path, char *const argv[], char *const envp[],
     if (!error) error = pack_vector(envp, &env, &envc);
     if (!error) {
         const struct exec_image_request request = {args, env, argc, envc};
-        if (*path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/')) {
-            error = search_image(path, exec_image, &request);
-            // Bare names can also identify a signed native command in this
-            // worker. This does not reopen a denied filesystem path.
-            if (error == ENOENT || error == EACCES) {
-                int32_t unused;
-                int native = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
-                    NULL, 0, ASHELL_SPAWN_SEARCH_PATH | ASHELL_SPAWN_FORK_EXEC, &unused);
-                if (native != ENOENT && native != ENOTSUP) error = native ? native : EIO;
-            }
-        } else {
-            error = exec_image(path, &request);
+        int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
+        error = search ? search_image(path, exec_image, &request) : exec_image(path, &request);
+        // Keep the original path intact. Only the host can recognize its
+        // signed native command placeholders; ordinary files still need WASM admission.
+        if ((search || *path == '/') && (error == ENOENT || error == EACCES)) {
+            int32_t unused;
+            uint32_t native_flags = ASHELL_SPAWN_FORK_EXEC | (search ? ASHELL_SPAWN_SEARCH_PATH : 0);
+            int native = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+                NULL, 0, native_flags, &unused);
+            if (native != ENOENT && native != ENOTSUP) error = native ? native : EIO;
         }
     }
     free(env);
