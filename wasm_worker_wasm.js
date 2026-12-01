@@ -627,6 +627,16 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 		},
 		process_spawn(path, pathLength, argv, argc, envp, envc, actions, actionCount, flags, child) {
 			try {
+				if (!prelude && flags & 4) {
+					if (flags !== 5 || actionCount !== 0 || registeredCwd === undefined) return -errno.notSupported;
+					const view = viewAt(path, pathLength >>> 0);
+					const slots = childCapabilities(view, 0, 0).filter(entry => entry.slot < 3);
+					const [result, status] = request({ op: 'exec-native', cwd: registeredCwd,
+						path: decode(view, path, pathLength), argv: vector(view, argv, argc), env: vector(view, envp, envc), slots });
+					if (result !== 0) return result;
+					// The broker already moved this logical process. Never return to the old image.
+					throw new WASIExitError(status);
+				}
 				if (Boolean(prelude) !== Boolean(flags & 4)) return -errno.notSupported;
 				if (flags & ~7 || argc === 0 || ((flags & 2) && envc !== 0)) return -errno.invalid;
 				const view = viewAt(child);
@@ -649,7 +659,7 @@ function processImports(wasi, memory, environment, generation, prelude, closeOnE
 				}
 				return result;
 			} catch (error) {
-				if (prelude && error === prelude) throw error;
+				if ((prelude && error === prelude) || error instanceof WASIExitError) throw error;
 				return Number.isInteger(error) ? error : -errno.io;
 			}
 		},

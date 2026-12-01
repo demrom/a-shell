@@ -63,6 +63,14 @@ Load the row list before launching child commands. On iPhone, a driver reading i
 
 Retain each engine's bridge command exit code, matrix table, and individual command statuses, stdout, stderr and monotonic start/end timestamps. Report the bridge exit and row verdicts separately: a successful archive or driver process does not turn a failed or missing row into a pass.
 
+## Root WASI to native exec
+
+The signed Simulator candidate pairs the app source with WasmKitCommand `0add74167936c0667d0e0ec96eb7753630d83b64` (WasmKit `4a403dd`).
+
+Build `root-native-exec.c` as a WASI guest with the overlay's `ASHELL_WASI_IMAGE_EXEC`, `_WASI_EMULATED_GETPID`, and relative-path wrappers. Build the same source as `NativeExecWitness.framework` for the installed Simulator architecture with `-dynamiclib -framework ios_system -install_name @rpath/NativeExecWitness.framework/NativeExecWitness`. Register `native-exec-witness` with entry `native_exec_witness`, mode `file`, in the disposable app and all of its worker command dictionaries. Sign the diagnostic framework, workers, and app. Do not include the witness in the production composition.
+
+Stage `root-native-exec.wasm` and `root-native-exec.sh` in a fresh Documents directory. Run `dash root-native-exec.sh wasm`, then `dash root-native-exec.sh wasmkit`. Require each driver to exit 0. The guest first proves an absent command returns `ENOENT` without changing its PID. The admitted image then reports the same logical PID through the native POSIX runtime, reads redirected stdin, checks cwd and two literal arguments (including an empty one), writes exact stderr and exits 42; any return to the old guest fails the row. Compare the installed composition and both fixture hashes between RED and GREEN and retain the timing and stream receipts.
+
 ## WebView descriptor boundary
 
 `node tests/process-api/webview-fd.cjs RESOURCES GUEST_WASM [pipe|popen|table|errors|flags]` runs the actual worker, page scripts and bundled Wasmer. Only the outer WebKit prompt is stubbed. Use `Resources_mini` and `Resources` to check both vendored bundles. The `pipe` row takes the compact descriptor ABI WAT smoke; `popen` takes the compiled `popen.c` overlay guest. Build `webview-fd-table.c` with the same overlay for `table`: it checks that a path-only preopen uses a path stat rather than a fake host FD, then opens an ordinary file after a pipe was duplicated over stdin and checks that neither stdout nor stderr is replaced. `errors` takes `webview-fd-errors.c` and requires a malformed pipe reply to publish no guest FDs and a close error to release the guest FD slot. The Node rows do not prove Swift host I/O or ExtensionKit admission.
