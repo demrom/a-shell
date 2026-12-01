@@ -137,7 +137,7 @@ A separate terminal-stream wait control also returned 1 in each guest engine. Th
 
 After the trial, the device was restored to 2.2.2 (585). Two independent installed-app queries confirmed 585, the restored Terminal printed `DASHBASELINE585_OK`, and the lease was released.
 
-Receipts: `phone-package-off-device/device-size.tsv`, `installed-621.json`, `launch-621.json`, `first-fork-readback`, `group-readback`, `final-621-readback`, `585-readback-1.json`, `585-readback-2.json`, and `585-health-review.typed.json` under the receipts root. The optional `JOBS=1` compiler receipt is `jobs-1-compile.log` in the same root.
+Receipts: `phone-package-off-device/device-size.tsv`, `installed-621.json`, `launch-621.json`, `first-fork-readback`, `group-readback`, `final-621-readback`, `585-readback-1.json`, `585-readback-2.json`, and `585-health-review.typed.json` under the receipts root. The optional `JOBS=1` compiler receipt is `jobs-1-compile.log` in the same root. The stock SDK also has no definitions for `tcgetpgrp` or `tcsetpgrp` (`null-device-623/jobs-1-stock-header.log` and `jobs-1-stock-symbols.log`). This lane does not produce a signed interactive-job-control build until there is a shared WASI guest TTY ABI that implements both calls.
 
 ## Physical iPhone: signed build 622 (follow-up)
 
@@ -157,13 +157,14 @@ After 622, restore again returned 2.2.2 (585) in two independent installed-app q
 
 Build 623 keeps the embedded Dash image and the resources, native Dash and `ios_system` from 622. The shared WASI runtime opens exactly `/dev/null` from the root preopen through a lease-bound request; it sends only the access mode, not a guest-supplied path. The signed Simulator `null-device.c` fixture passed both `wasmkit` and `wasm` inside fresh workers, covering all three access modes, EOF and discarded writes; the unchanged Simulator also passes this fixture. The behavioral RED is the physical 622 run.
 
-| Engine | `true & wait` median (ms) | Valid samples |
-| --- | ---: | ---: |
-| `wasm-aot` | 62.546 | 20 |
-| `wasmkit` | 95.285 | 20 |
-| WebView `wasm` | 175.792 | 20 |
+| Engine | CPU loop (ms) | `true & wait` (ms) | `$(true)` ×100 (ms) | Three-stage pipeline (ms) |
+| --- | ---: | --- | ---: | --- |
+| Native Dash (621) | 31.823 | Empty `$!` | 9.316 | No result at 70 s |
+| `wasm-aot` (622/623) | 26.785 | 62.546 | 3403.807 | 99.849 |
+| `wasmkit` (622/623) | 424.177 | 95.285 | 10529.819 | 196.395 |
+| WebView `wasm` (622/623) | 131.685 | 175.792 | 13454.666 | 379.433 |
 
-All 60 measured runs and three warm-ups had status 0, exact `ok` stdout and empty stderr. The signed 623 AOT Dash witness returned status 0 and empty stderr, observed logical PID 129 in `$!`, reaped exit status 37 and read `P` from an inherited pipe. The CPU, substitution and pipeline medians above are from 622, not 623. The native background and pipeline controls did not produce valid medians; this comparison does not claim those rows passed.
+All 60 measured runs and three warm-ups had status 0, exact `ok` stdout and empty stderr. The signed 623 AOT Dash witness returned status 0 and empty stderr, observed logical PID 129 in `$!`, reaped exit status 37 and read `P` from an inherited pipe. The CPU, substitution and pipeline medians above are from 622, not 623. Every numeric cell is a median of 20 valid samples. The comparison accepts the measured native background and pipeline failures as control results, not as medians. The background warm-up reports `dash: 1: [: Illegal number:` because `$!` is empty; see `dash-terminal.FhWQJvv0/background` on Simulator and `phone-package-off-device/final-621-readback/timing-dash-background` on iPhone. The public pipeline watchdogs expired at 120 s on Simulator and 70 s on iPhone.
 
 After the trial, 2.2.2 (585) was restored and confirmed by two independent installed-app queries. The terminal printed `DASHBASELINE585_623_OK` and the lease was released.
 
