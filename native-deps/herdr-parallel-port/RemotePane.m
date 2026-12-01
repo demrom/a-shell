@@ -10,7 +10,9 @@
 #include <poll.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <TargetConditionals.h>
 #if TARGET_OS_SIMULATOR
 #include <sys/proc.h>
@@ -58,11 +60,12 @@ static void log_host_library(const char *phase) {
 @property(atomic) BOOL signalSent;
 @property(atomic) BOOL interrupted;
 @property(atomic) BOOL cancelled;
+@property(nonatomic) BOOL wasPreparedAsWASI;
 #if TARGET_OS_SIMULATOR
 @property(nonatomic) pid_t kernelPID;
 @property(nonatomic) struct timeval kernelStart;
 @property(nonatomic) BOOL kernelStopped, continuedPending;
-@property(nonatomic) int stoppedPending;
+@property(nonatomic) int stoppedPending, logicalStopSignal;
 #endif
 @property(nonatomic, strong) NSMutableArray<NSURL *> *directories;
 @property(nonatomic, copy) NSString *probeDirectory;
@@ -105,7 +108,11 @@ static int observe_job_state(RemotePane *pane) {
     BOOL stopped = info.kp_proc.p_stat == SSTOP;
     if (stopped && !pane.kernelStopped) {
         int reason = info.kp_proc.p_xstat;
-        if (reason > 0 && reason < NSIG) pane.stoppedPending = W_STOPCODE(reason);
+        if (reason > 0 && reason < NSIG) {
+            if (reason == SIGSTOP && pane.logicalStopSignal) reason = pane.logicalStopSignal;
+            pane.stoppedPending = W_STOPCODE(reason);
+        }
+        pane.logicalStopSignal = 0;
     } else if (!stopped && pane.kernelStopped) {
         pane.continuedPending = YES;
     }
@@ -166,6 +173,8 @@ static pid_t reserve_broker_pid(void) {
 // Terminal ownership is scoped to the initial session, not the Darwin process.
 @property(nonatomic) pid_t terminalSession, foregroundGroup;
 @property(nonatomic, strong) NSNumber *terminalDevice;
+@property(nonatomic, copy) NSArray<NSData *> *terminalStreams;
+@property(nonatomic) herdr_terminal_state terminalAttributes;
 @end
 @implementation ProcessDomain
 - (instancetype)init {
@@ -289,6 +298,7 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     if (operation == HERDR_PROCESS_TTY_GETPGRP || operation == HERDR_PROCESS_TTY_SETPGRP) {
         @synchronized (domain) {
             if (!caller.processAdmitted || caller.session != domain.terminalSession) return -ENOTTY;
+            if (domain.terminalStreams) return -ENOTTY;
             NSNumber *device = @((uint32_t)target);
             if (domain.terminalDevice && ![domain.terminalDevice isEqual:device]) return -ENOTTY;
             if (operation == HERDR_PROCESS_TTY_GETPGRP) {
@@ -389,15 +399,28 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
     int failure = selfSignal ? (value ? ENOTSUP : 0) : ESRCH;
     for (RemotePane *pane in targets) {
         __block int error = ESRCH;
+#if TARGET_OS_SIMULATOR
+        BOOL virtualStop;
+        @synchronized (domain) {
+            // A Simulator extension is an orphaned kernel process group. The
+            // kernel discards default TSTP there; implement its default stop
+            // in the broker-owned WASI terminal. Do not change native PTYs.
+            virtualStop = value == SIGTSTP && domain.terminalStreams && pane.wasPreparedAsWASI;
+        }
+#endif
         if (value == SIGSTOP || value == SIGCONT
 #if TARGET_OS_SIMULATOR
-            || value == SIGKILL
+            || value == SIGKILL || virtualStop
 #endif
         ) {
 #if TARGET_OS_SIMULATOR
             @synchronized (pane) {
                 error = observe_job_state(pane);
-                if (!error && kill(pane.kernelPID, value)) error = errno;
+                if (!error) {
+                    const int nativeSignal = virtualStop ? SIGSTOP : value;
+                    if (kill(pane.kernelPID, nativeSignal)) error = errno;
+                    else if (virtualStop && !pane.kernelStopped) pane.logicalStopSignal = SIGTSTP;
+                }
             }
 #else
             error = ENOTSUP; // XPC cannot resume a stopped extension.
@@ -418,6 +441,24 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             (connection == self.leaseConnection || [self.attachments containsObject:connection]);
     }
     reply(authorized ? [self processControl:operation target:target value:value] : -ESRCH);
+}
+- (void)streamTerminalV1:(NSFileHandle *)file operation:(int)operation value:(int)value
+                    input:(NSData *)input reply:(void (^)(int, NSData *))reply {
+    NSXPCConnection *connection = NSXPCConnection.currentConnection;
+    BOOL authorized;
+    @synchronized (self) {
+        authorized = connection && connection.processIdentifier == self.leasePID &&
+            (connection == self.leaseConnection || [self.attachments containsObject:connection]);
+    }
+    if (!authorized) { reply(-ESRCH, [NSData data]); return; }
+    if (operation == HERDR_TTY_SETATTR && input.length != sizeof(herdr_terminal_state)) {
+        reply(-EINVAL, [NSData data]); return;
+    }
+    herdr_terminal_state attrs = {0};
+    if (operation == HERDR_TTY_SETATTR) [input getBytes:&attrs length:sizeof(attrs)];
+    int result = herdr_host_stream_terminal((__bridge void *)self, file.fileDescriptor, operation, value, &attrs);
+    reply(result, result == 0 && operation == HERDR_TTY_GETATTR
+        ? [NSData dataWithBytes:&attrs length:sizeof(attrs)] : [NSData data]);
 }
 - (void)openNullDeviceV1:(int)access reply:(void (^)(int, NSFileHandle *))reply {
     NSXPCConnection *connection = NSXPCConnection.currentConnection;
@@ -678,6 +719,10 @@ static void reap_orphan(ProcessDomain *domain, BrokerChild *child) {
             lease.process = child;
         });
         free(values);
+    }
+    if (!error && executable && job && !nativeSetup) {
+        RemotePane *pane = (__bridge RemotePane *)job;
+        pane.wasPreparedAsWASI = YES;
     }
     // Pin the result in child before publishing the receipt. A concurrent release
     // may remove the dictionary entry, but it cannot race resource destruction.
@@ -1203,6 +1248,132 @@ NSObject<HerdrSpawnBrokerWire> *herdr_spawn_broker(void (^terminal)(NSData *, vo
     return broker;
 }
 
+// Each endpoint of a Darwin pipe has its own stat identity, retained by dup.
+// A redirected file or a different scene's stream cannot claim this terminal.
+static NSData *terminal_stream_identity(int fd) {
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info) || !(S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode))) return nil;
+    uint64_t identity[] = {(uint64_t)info.st_dev, (uint64_t)info.st_ino};
+    return [NSData dataWithBytes:identity length:sizeof(identity)];
+}
+
+static NSMapTable<NSData *, SpawnBroker *> *active_stream_terminals(void) {
+    static NSMapTable<NSData *, SpawnBroker *> *terminals;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ terminals = [NSMapTable strongToWeakObjectsMapTable]; });
+    return terminals;
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_attach_terminal(void *scope, int input, int output, int error, int tty) {
+    if (!scope) return -EINVAL;
+    NSData *inputID = terminal_stream_identity(input);
+    if (!inputID) return -ENOTTY;
+    SpawnBroker *broker = (__bridge SpawnBroker *)scope;
+    [broker ensureProcessDomain];
+    ProcessDomain *domain = broker.processDomain;
+    if (!domain) return -EAGAIN;
+    NSMapTable *terminals = active_stream_terminals();
+    @synchronized (terminals) {
+        SpawnBroker *existing = [terminals objectForKey:inputID];
+        if (existing && existing != broker) return -EBUSY;
+        @synchronized (domain) {
+            if (domain.terminalStreams) return [domain.terminalStreams.firstObject isEqual:inputID] ? 0 : -EBUSY;
+            if (domain.terminalDevice) return -EBUSY;
+            NSMutableArray<NSData *> *streams = [NSMutableArray arrayWithObject:inputID];
+            const int aliases[] = {output, error, tty};
+            for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); i++) {
+                NSData *identity = terminal_stream_identity(aliases[i]);
+                if (identity && ![streams containsObject:identity]) [streams addObject:identity];
+            }
+            herdr_terminal_state attributes = {
+                .iflag = ICRNL | IXON, .oflag = OPOST | ONLCR, .cflag = CS8 | CREAD,
+                .lflag = ICANON | ECHO | ISIG | IEXTEN, .ispeed = B38400, .ospeed = B38400,
+            };
+            memset(attributes.cc, _POSIX_VDISABLE, sizeof(attributes.cc));
+            attributes.cc[VINTR] = 3;
+            attributes.cc[VQUIT] = 28;
+            attributes.cc[VERASE] = 127;
+            attributes.cc[VKILL] = 21;
+            attributes.cc[VEOF] = 4;
+            attributes.cc[VSUSP] = 26;
+            attributes.cc[VSTART] = 17;
+            attributes.cc[VSTOP] = 19;
+            attributes.cc[VMIN] = 1;
+            attributes.cc[VTIME] = 0;
+            domain.terminalStreams = streams;
+            domain.terminalAttributes = attributes;
+        }
+        [terminals setObject:broker forKey:inputID];
+    }
+    return 0;
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_stream_terminal(void *scope, int fd, int operation, int value, void *attrs) {
+    if (!scope) return -EINVAL;
+    SpawnBroker *broker = (__bridge SpawnBroker *)scope;
+    ProcessDomain *domain = broker.processDomain;
+    NSData *identity = terminal_stream_identity(fd);
+    if (!identity || !domain) return -ENOTTY;
+    @synchronized (domain) {
+        if (![domain.terminalStreams containsObject:identity] ||
+            !broker.process.processAdmitted || broker.process.session != domain.terminalSession) return -ENOTTY;
+        switch (operation) {
+            case HERDR_TTY_GETATTR: {
+                if (!attrs) return -EFAULT;
+                herdr_terminal_state attributes = domain.terminalAttributes;
+                memcpy(attrs, &attributes, sizeof(attributes));
+                return 0;
+            }
+            case HERDR_TTY_SETATTR: {
+                if (!attrs) return -EFAULT;
+                if (value != TCSANOW && value != TCSADRAIN && value != TCSAFLUSH) return -EINVAL;
+                herdr_terminal_state attributes;
+                memcpy(&attributes, attrs, sizeof(attributes));
+                domain.terminalAttributes = attributes;
+                return 0;
+            }
+            case HERDR_TTY_GETPGRP:
+                return value == 0 ? domain.foregroundGroup : -EINVAL;
+            case HERDR_TTY_SETPGRP:
+                if (value <= 0) return -EINVAL;
+                for (BrokerChild *member in domain.processes.objectEnumerator) {
+                    if (member.processAdmitted && member.pgid == value && member.session == domain.terminalSession) {
+                        domain.foregroundGroup = value;
+                        return 0;
+                    }
+                }
+                return -EPERM;
+            default: return -EINVAL;
+        }
+    }
+}
+
+__attribute__((used, visibility("default")))
+int herdr_host_terminal_key(int input, unsigned char key) {
+    NSData *identity = terminal_stream_identity(input);
+    if (!identity) return 0;
+    NSMapTable *terminals = active_stream_terminals();
+    SpawnBroker *broker;
+    @synchronized (terminals) { broker = [terminals objectForKey:identity]; }
+    ProcessDomain *domain = broker.processDomain;
+    if (!domain) return 0;
+    pid_t group;
+    @synchronized (domain) {
+        herdr_terminal_state attributes = domain.terminalAttributes;
+        if (!broker.process.processAdmitted || !(attributes.lflag & ISIG) ||
+            key == _POSIX_VDISABLE || key != attributes.cc[VSUSP]) return 0;
+        group = domain.foregroundGroup;
+    }
+    // Do not forward a configured suspend character to the shell as input.
+    // A root shell's own group need not have a stoppable executor.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [broker processControl:HERDR_PROCESS_SIGNAL target:-group value:SIGTSTP];
+    });
+    return 1;
+}
+
 // Host-launched guests do not have an inbound worker connection. Give each
 // generation its own broker scope and use the same receipt client locally.
 __attribute__((used, visibility("default"))) void *herdr_host_registered_scope(void) {
@@ -1216,7 +1387,17 @@ __attribute__((used, visibility("default"))) int herdr_host_process_control(void
     }
 }
 __attribute__((used, visibility("default"))) void herdr_host_retire_registered_scope(void *scope) {
-    [(__bridge SpawnBroker *)scope retireRegisteredScope];
+    SpawnBroker *broker = (__bridge SpawnBroker *)scope;
+    ProcessDomain *domain = broker.processDomain;
+    NSMapTable *terminals = active_stream_terminals();
+    @synchronized (terminals) {
+        @synchronized (domain) {
+            NSData *identity = domain.terminalStreams.firstObject;
+            if (identity && [terminals objectForKey:identity] == broker) [terminals removeObjectForKey:identity];
+            domain.terminalStreams = nil;
+        }
+    }
+    [broker retireRegisteredScope];
 }
 __attribute__((used, visibility("default"))) void herdr_host_release_registered_scope(void *scope) {
     @autoreleasepool { (void)(__bridge_transfer SpawnBroker *)scope; }

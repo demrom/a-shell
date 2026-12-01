@@ -7139,8 +7139,37 @@ extension SceneDelegate: WKUIDelegate {
             guard let fd = fileDescriptor(input: String(handle)) else {
                 return reply(webAssemblyProcessError(EBADF))
             }
+            let global = UnsafeMutableRawPointer(bitPattern: -2)
+            if let input = stdin_file, thread_stdin_copy == input,
+               let attachSymbol = dlsym(global, "herdr_host_attach_terminal"),
+               let streamSymbol = dlsym(global, "herdr_host_stream_terminal"),
+               let scope = webAssemblyRegisteredScope ?? WebAssemblyRegisteredScope() {
+                typealias Attach = @convention(c) (UnsafeMutableRawPointer, Int32, Int32, Int32, Int32) -> Int32
+                typealias StreamTTY = @convention(c) (UnsafeMutableRawPointer, Int32, Int32, Int32, UnsafeMutableRawPointer?) -> Int32
+                webAssemblyRegisteredScope = scope
+                let output = thread_stdout_copy == stdout_file ? (stdout_file.map { fileno($0) } ?? -1) : -1
+                let error = thread_stderr_copy == stdout_file ? output : -1
+                let tty = tty_file.map { fileno($0) } ?? -1
+                if unsafeBitCast(attachSymbol, to: Attach.self)(scope.handle, fileno(input), output, error, tty) == 0 {
+                    let stream = unsafeBitCast(streamSymbol, to: StreamTTY.self)
+                    var bytes: Data
+                    if operation == 1 {
+                        guard let data = request.data.flatMap({ Data(base64Encoded: $0) }), data.count == 44 else {
+                            return reply(webAssemblyProcessError(EINVAL))
+                        }
+                        bytes = data
+                    } else {
+                        bytes = Data(count: operation == 0 ? 44 : 0)
+                    }
+                    let result = bytes.withUnsafeMutableBytes { stream(scope.handle, fd, operation, value, $0.baseAddress) }
+                    if result != -ENOTTY {
+                        guard result >= 0 else { return reply(webAssemblyProcessError(-result)) }
+                        return reply(operation == 0 ? "0 0 \(bytes.base64EncodedString())" : "0 \(result)")
+                    }
+                }
+            }
             typealias TTY = @convention(c) (Int32, Int32, Int32, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt32>?) -> Int32
-            guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_terminal_attributes") else {
+            guard let symbol = dlsym(global, "herdr_terminal_attributes") else {
                 return reply(webAssemblyProcessError(ENOTSUP))
             }
             let tty = unsafeBitCast(symbol, to: TTY.self)

@@ -144,13 +144,20 @@ enum { HERDR_PROCESS_GETPID, HERDR_PROCESS_GETPPID, HERDR_PROCESS_GETPGID,
        HERDR_PROCESS_TTY_GETPGRP = 13, HERDR_PROCESS_TTY_SETPGRP,
        HERDR_PROCESS_WAIT_JOB_EVENT };
 
-       HERDR_PROCESS_TTY_GETPGRP = 13, HERDR_PROCESS_TTY_SETPGRP };
-
 // process_tty uses this adapter after resolving a guest fd. The group operations
 // return a device identity for the broker, never a Darwin process group.
 #define HERDR_TERMIOS_SIZE 44
+typedef struct {
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t cc[20];
+    uint32_t ispeed, ospeed;
+} herdr_terminal_state;
 enum { HERDR_TTY_GETATTR, HERDR_TTY_SETATTR, HERDR_TTY_GETPGRP, HERDR_TTY_SETPGRP };
 int herdr_terminal_attributes(int fd, int operation, int value, void *attrs, uint32_t *device);
+// Attach only the actual app terminal streams, not a guest-selected descriptor.
+int herdr_host_attach_terminal(void *scope, int input, int output, int error, int tty);
+int herdr_host_stream_terminal(void *scope, int fd, int operation, int value, void *attrs);
+int herdr_host_terminal_key(int input, unsigned char key);
 
 // Prepared child settings for WASI. Signal bits use the guest libc numbering.
 typedef struct {

@@ -120,6 +120,7 @@ enum { HERDR_BROKER_REQUEST_LIMIT = 128 };
 - (void)reapPidV1:(pid_t)pid reply:(void (^)(int, int))reply;
 - (void)reapPidUsageV1:(pid_t)pid reply:(void (^)(int, int, NSData *))reply;
 - (void)processControlV1:(int)operation target:(pid_t)target value:(int)value reply:(void (^)(int))reply;
+- (void)streamTerminalV1:(NSFileHandle *)file operation:(int)operation value:(int)value input:(NSData *)input reply:(void (^)(int, NSData *))reply;
 // Fixed device, not a path lookup. Only O_RDONLY, O_WRONLY and O_RDWR are accepted.
 - (void)openNullDeviceV1:(int)access reply:(void (^)(int, NSFileHandle * _Nullable))reply;
 - (void)terminal:(NSData * _Nonnull)request reply:(void (^ _Nonnull)(NSInteger, NSData * _Nonnull, NSString * _Nonnull))reply;
