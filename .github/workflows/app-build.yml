@@ -72,20 +72,20 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: c552d0d85662ff2203bd579d41b363792873b2f5
+          ref: 9beee59d375b5adbdab712454e615324cb5c5ffa
           path: process-inputs/app
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: demrom/ios_system
-          ref: 52c0b099f888ad2bfb4bf713657d8bc3c54d0c5b
+          ref: c1f7f46ab24f06da7a74a19750e8a6ade611acc0
           path: process-inputs/ios_system
           submodules: true
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: demrom/WasmKitCommand
-          ref: 83c3ad499673bea88ca7f6bb2bf2c0a94ebe88c8
+          ref: ab3140c14532d3c861f7877738d8f9ba2fa0cb15
           path: process-inputs/WasmKitCommand
           submodules: recursive
           persist-credentials: false
