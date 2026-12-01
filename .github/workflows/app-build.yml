@@ -72,7 +72,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 154b53408ad4435d6f6e9b3aa90ad7a4eea9fc96
+          ref: c552d0d85662ff2203bd579d41b363792873b2f5
           path: process-inputs/app
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: demrom/WasmKitCommand
-          ref: 12c1ef3a414c264850822d9405e128ebeb4b6157
+          ref: 83c3ad499673bea88ca7f6bb2bf2c0a94ebe88c8
           path: process-inputs/WasmKitCommand
           submodules: recursive
           persist-credentials: false
