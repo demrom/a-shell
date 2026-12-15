@@ -1,16 +1,8 @@
 name: App build
 
 on:
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      runner:
-        description: GitHub-hosted macOS runner
-        type: choice
-        default: macos-26-intel
-        options: [macos-26-intel, macos-26]
   push:
-    branches: ['ci/app-build-*']
+    branches: ['ci/app-build-full-dc1e9de']
 
 permissions:
   contents: read
@@ -18,14 +10,15 @@ permissions:
 
 jobs:
   build:
+    if: github.repository == 'demrom/a-shell'
     name: ${{ matrix.scheme }} (${{ matrix.platform }})
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: macos-26-intel
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        scheme: [a-Shell-noPython, a-Shell-mini, a-Shell]
-        platform: [device, simulator]
+        scheme: [a-Shell]
+        platform: [device]
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
@@ -59,28 +52,16 @@ jobs:
           name: app-build-${{ matrix.scheme }}-${{ matrix.platform }}-summary
           path: ${{ runner.temp }}/app-build-summary.md
           if-no-files-found: error
-      - name: Sign and zip Simulator app
-        if: github.event_name == 'pull_request' && matrix.platform == 'simulator'
-        shell: bash
-        env:
-          SCHEME: ${{ matrix.scheme }}
+      - name: Zip the unsigned device app for local signing
         run: |
-          product=".build/app/$SCHEME-simulator/Build/Products/Debug-iphonesimulator/$SCHEME.app"
-          app="$RUNNER_TEMP/$SCHEME.app"
-          ditto --arch arm64 "$product" "$app"
-          # Startup needs the shared container even on Simulator.
-          group=$(plutil -extract AppGroupIdentifier raw -o - "$app/Info.plist")
-          entitlements="$RUNNER_TEMP/simulator-app-entitlements.plist"
-          /usr/libexec/PlistBuddy -c 'Add :com.apple.security.application-groups array' \
-            -c "Add :com.apple.security.application-groups:0 string $group" "$entitlements"
-          codesign --force --sign - --entitlements "$entitlements" "$app"
-          codesign --verify --deep "$app"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/$SCHEME-simulator.zip"
-      - name: Upload Simulator app
-        if: github.event_name == 'pull_request' && matrix.platform == 'simulator'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          app=".build/app/a-Shell-device/Build/Products/Debug-iphoneos/a-Shell.app"
+          test -f "$app/a-Shell"
+          test ! -f "$app/embedded.mobileprovision"
+          ditto -c -k --norsrc --keepParent "$app" "$RUNNER_TEMP/a-Shell-device.zip"
+          shasum -a 256 "$RUNNER_TEMP/a-Shell-device.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: ${{ runner.temp }}/${{ matrix.scheme }}-simulator.zip
+          path: ${{ runner.temp }}/a-Shell-device.zip
           archive: false
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
