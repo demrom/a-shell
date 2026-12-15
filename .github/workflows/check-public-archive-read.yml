@@ -1,0 +1,27 @@
+name: Check access to pinned public archives
+on:
+  push:
+    branches: [verify/public-archive-read-113]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the pinned Vim plugin archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --hostname github.com repos/demrom/vimproc.vim/actions/artifacts/12497911617/zip > vimproc.zip
+          echo "d3d6589be2a21edf64bf52a5fe6fc343df0e681ee17440d6092ca4818eda7727  vimproc.zip" | sha256sum --check
+      - name: Check the pinned auxiliary archive
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --hostname github.com repos/demrom/ios_system/actions/artifacts/12511497874/zip > auxiliary.zip
+          echo "6f52edf9aaba8baf82d7f0fa4103694043ed6ca003089f994231ec4abd5b0ec7  auxiliary.zip" | sha256sum --check
