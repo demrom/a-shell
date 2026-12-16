@@ -64,7 +64,9 @@ int32_t ashell_process_spawn(
     uint32_t flags, int32_t *child);
 
 /* Start a WASI image opened relative to a directory capability. The broker
- * adopts the live table after ordered file actions and CLOEXEC filtering. */
+ * adopts the live table after ordered file actions and CLOEXEC filtering.
+ * The action vector allows up to 4096 file actions plus the optional three
+ * trailing group, mask, and ignore records. */
 ASHELL_PROCESS_IMPORT("process_spawn_at")
 int32_t ashell_process_spawn_at(
     uint32_t directory, const char *path, uint32_t path_length,

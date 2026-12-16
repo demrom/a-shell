@@ -21,6 +21,8 @@
 // All of this state is local to one WASI instance. No host signals are installed.
 static struct sigaction actions[_NSIG];
 static sigset_t mask;
+static sigset_t inherited_mask, inherited_ignored;
+static int inherited_signals_known;
 static sigset_t pending;
 static uint64_t deadline;
 static int32_t watched_child;
@@ -40,9 +42,12 @@ static void import_spawn_signals(void) {
         if (bits < 0 || bits > UINT16_MAX) return;
         sets[word / 4] |= (sigset_t)bits << (16 * (word % 4));
     }
-    mask = sets[0] & ~ASHELL_UNBLOCKABLE;
+    inherited_mask = sets[0] & ~ASHELL_UNBLOCKABLE;
+    inherited_ignored = sets[1] & ~ASHELL_UNBLOCKABLE;
+    inherited_signals_known = 1;
+    mask = inherited_mask;
     for (int number = 1; number < _NSIG; number++) {
-        if ((sets[1] & ~ASHELL_UNBLOCKABLE) & ASHELL_SIGNAL_BIT(number)) actions[number].sa_handler = SIG_IGN;
+        if (inherited_ignored & ASHELL_SIGNAL_BIT(number)) actions[number].sa_handler = SIG_IGN;
     }
 }
 
@@ -61,12 +66,13 @@ static struct sigaction load_action(int number) {
     return action;
 }
 
-void ashell_spawn_signals(sigset_t *blocked, sigset_t *ignored) {
+int ashell_spawn_signals(sigset_t *blocked, sigset_t *ignored) {
     import_spawn_signals();
     *blocked = mask;
     *ignored = 0;
     for (int number = 1; number < _NSIG; number++)
         if (load_action(number).sa_handler == SIG_IGN) *ignored |= ASHELL_SIGNAL_BIT(number);
+    return !inherited_signals_known || *blocked != inherited_mask || *ignored != inherited_ignored;
 }
 
 static int failure(int error) {

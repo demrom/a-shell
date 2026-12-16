@@ -85,6 +85,26 @@ Build `tests/process-api/dup.c` with the same sources, flags and `--wrap=fcntl` 
 
 Build `tests/process-api/popen.c` with `wasm-process/process.c` and `-Iwasm-process/include`; stock WASI Preview 1 headers alone do not declare `popen` or `pclose`. Run the resulting module on each engine. It requires the child output and EOF from `popen("…", "r")`, an encoded exit 7 from `pclose`, and exactly `process-popen-ok` on guest stdout with guest exit 0. The spawn/wait smoke does not cover this separate pipe path.
 
+## Spawn overlay on the host
+
+Build with WASI SDK 34 and run the actual parent and child guests under Node with an external process-host stand-in.
+
+```sh
+"$WASI_SDK_PATH/bin/clang" -O2 -Wall -Wextra -Werror \
+    -DASHELL_WASI_IMAGE_SPAWN -D_WASI_EMULATED_SIGNAL -Iwasm-process/include \
+    tests/process-api/spawn-overlay.c wasm-process/process.c wasm-process/signals.c \
+    -lwasi-emulated-signal -o spawn-overlay.wasm
+for mode in ignore default missing denied native limit-default limit-inherited \
+    limit-changed limit-explicit path-limit-native path-limit-image path-limit-invalid \
+    path-limit-missing path-limit-denied path-limit-unreadable; do
+    node --no-warnings tests/process-api/spawn-overlay-host.cjs spawn-overlay.wasm "$mode" || exit
+done
+```
+
+All rows exit 0 with empty stdout and stderr. The signal rows verify the child's current SIGTERM mask and ignored disposition with absent or zero-flags attributes. The limit rows verify up to 4096 file actions and rejection of the 4097th action. `process_spawn_at` accepts those 4096 actions plus the three trailing group, signal-mask, and ignored-signal records when setup is needed. When the signal state matches the broker's inherited state and the caller requests no setup, the overlay omits the trailer. The bare-name rows exercise held-image lookup, including ENOEXEC for a malformed image. Native fallback uses the original action vector, up to 4096 actions. With explicit setup, a failed image search preserves ENOENT or the earlier EACCES and leaves the PID untouched. The host stand-in exercises the guest overlay and its process ABI independently of ExtensionKit admission.
+
+To verify unreadable-file fallback on macOS, use a non-root owner and a scratch directory with a retained working-directory grant. Create a regular `fixture-path/sh` with mode `0111`, leave `missing-directory` absent, and ensure the host has registered native `sh`. Run the same Wasm guest with `path-limit-unreadable` on a host that admits 4099 wire records. With SIGTERM blocked and 4096 file actions, held-image lookup reports EACCES for the file and falls through to native `sh`, whose exit 17 the control checks. The Node version supplies the EACCES at the same host boundary.
+
 ## Signal an owned worker
 
 Build `signal-wait.wasm` from `signal-wait.wat` with `wasm-tools parse`, and build `kill.c` with the overlay command above plus `-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal`. Run each in a separate terminal command under both engines. Expect `process-signal-ok` or `process-kill-ok`, guest status 0 and empty stderr, before the worker's ten-second sleep could finish. The libc row distinguishes termination by SIGTERM from a normal exit of 143.

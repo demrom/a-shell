@@ -89,16 +89,18 @@ static int search_image(const char *file, int (*run)(const char *, const void *)
 int ashell_signal_hangup_ignored(int value);
 
 static int encode_spawn_setup(posix_spawn_file_actions_t *encoded,
-                              const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes) {
+                              const posix_spawn_file_actions_t *actions,
+                              const posix_spawnattr_t *attributes, short flags) {
+    sigset_t mask = 0, ignored = 0;
+    int changed = ashell_spawn_signals && ashell_spawn_signals(&mask, &ignored);
+    // Without a trailer, admission copies the original signal state to the child.
+    if (!flags && !changed) return 0;
+    if (!ashell_spawn_signals && ashell_signal_hangup_ignored(-1) == 1) ignored = 1;
     size_t count = actions ? actions->count : 0;
-    if (count > ASHELL_PROCESS_MAX_VECTOR - 3) return E2BIG;
+    if (count > ASHELL_PROCESS_MAX_VECTOR) return E2BIG;
     ashell_process_action *copy = malloc((count + 3) * sizeof(*copy));
     if (!copy) return ENOMEM;
     if (count) memcpy(copy, actions->actions, count * sizeof(*copy));
-    short flags = attributes->flags;
-    sigset_t mask = 0, ignored = 0;
-    if (ashell_spawn_signals) ashell_spawn_signals(&mask, &ignored);
-    else if (ashell_signal_hangup_ignored(-1) == 1) ignored = 1;
     if (flags & POSIX_SPAWN_SETSIGMASK) mask = attributes->sigmask;
     if (flags & POSIX_SPAWN_SETSIGDEF) ignored &= ~attributes->sigdefault;
     int group = flags & POSIX_SPAWN_SETSID ? 2 : flags & POSIX_SPAWN_SETPGROUP ? 1 : 0;
@@ -139,11 +141,10 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
     if ((setup & (POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP)) == (POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP)) return EINVAL;
 #ifdef ASHELL_WASI_IMAGE_SPAWN
     posix_spawn_file_actions_t encoded = {0};
-    if (setup) {
-        if (!image_spawn) return ENOTSUP;
-        int error = encode_spawn_setup(&encoded, actions, attributes);
+    if (setup && !image_spawn) return ENOTSUP;
+    if (image_spawn) {
+        int error = encode_spawn_setup(&encoded, actions, attributes, setup);
         if (error) return error;
-        actions = &encoded;
     }
 #else
     if (setup) return ENOTSUP;
@@ -156,12 +157,13 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
         int32_t pid;
 #ifdef ASHELL_WASI_IMAGE_SPAWN
         if (image_spawn) {
-            const struct spawn_image_request request = {args, env, argc, envc, actions, &pid};
+            const struct spawn_image_request request = {args, env, argc, envc, encoded.actions ? &encoded : actions, &pid};
             int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
             error = search ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
-            // A bare name can select the signed command table. Never retry a denied explicit path.
-            if (search && (error == ENOENT || error == EACCES)) {
-                int result = setup ? ENOTSUP : -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
+            // Native admission has no setup or lookup-only operation. With setup,
+            // keep the PATH search error rather than launch a native command without it.
+            if (!setup && search && (error == ENOENT || error == EACCES)) {
+                int result = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
                                                    actions ? actions->actions : NULL, actions ? actions->count : 0,
                                                    flags, &pid);
                 if (result != ENOENT) error = result;
