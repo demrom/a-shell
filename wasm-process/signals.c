@@ -35,15 +35,9 @@ static void import_spawn_signals(void) {
     static int initialized;
     if (initialized) return;
     initialized = 1;
-    if (!ashell_spawn_signal_state) return;
-    sigset_t sets[2] = {0};
-    for (int word = 0; word < 8; word++) {
-        int bits = ashell_spawn_signal_state(word);
-        if (bits < 0 || bits > UINT16_MAX) return;
-        sets[word / 4] |= (sigset_t)bits << (16 * (word % 4));
-    }
-    inherited_mask = sets[0] & ~ASHELL_UNBLOCKABLE;
-    inherited_ignored = sets[1] & ~ASHELL_UNBLOCKABLE;
+    if (!ashell_read_spawn_signals(ashell_spawn_signal_state, &inherited_mask, &inherited_ignored)) return;
+    inherited_mask &= ~ASHELL_UNBLOCKABLE;
+    inherited_ignored &= ~ASHELL_UNBLOCKABLE;
     inherited_signals_known = 1;
     mask = inherited_mask;
     for (int number = 1; number < _NSIG; number++) {

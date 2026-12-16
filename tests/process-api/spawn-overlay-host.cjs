@@ -5,24 +5,31 @@ const fs = require('node:fs');
 const { WASI } = require('node:wasi');
 
 const moduleImage = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const childImage = process.argv[4] ? new WebAssembly.Module(fs.readFileSync(process.argv[4])) : moduleImage;
 const term = 1 << (15 - 1); // SIGTERM is 15 in the Preview 1 signal ABI.
 
-function run(args, signals) {
+function run(args, signals, image = moduleImage) {
     const mode = args[1];
     const pathLimit = mode.startsWith('path-limit-');
+    const group = mode.startsWith('group-');
+    const legacy = mode === 'group-legacy-hup';
     const fileActions = pathLimit || mode.startsWith('limit-') ? 4096 : 0;
     const overrides = ['ignore', 'default', 'missing', 'denied', 'limit-changed', 'limit-explicit'].includes(mode)
-        || pathLimit;
+        || pathLimit || group;
     const lookups = [];
     let nativeCalls = 0;
     let childStatus;
     const wasi = new WASI({ version: 'preview1', args, returnOnExit: true });
-    const instance = new WebAssembly.Instance(moduleImage, {
+    const instance = new WebAssembly.Instance(image, {
         wasi_snapshot_preview1: wasi.wasiImport,
         ashell_v1: {
             process_control(operation, word) {
-                if (operation === 10) return 0;
-                if (operation === 11) return signals[word >>> 1] >>> ((word % 2) * 16) & 0xffff;
+                if (operation === 10) return Number(legacy);
+                if (operation === 11) {
+                    if (legacy && word > 0) return -58;
+                    if (legacy) return term;
+                    return signals[word >>> 1] >>> ((word % 2) * 16) & 0xffff;
+                }
                 return -58;
             },
             process_spawn_at(directory, path, length, argv, argc, _env, _envc, actions, count, childOut) {
@@ -41,10 +48,11 @@ function run(args, signals) {
                 if (overrides) {
                     const words = Array.from({ length: 9 }, (_, i) =>
                         view.getUint32(actions + fileActions * 12 + i * 4, true));
-                    const ignored = mode === 'ignore' || mode === 'limit-changed' ? term : 0;
-                    const blocked = mode === 'default' ? 0 : term;
-                    assert.deepEqual(words, [3, 0, 0, 4, blocked, 0, 5, ignored, 0]);
-                    childSignals = [blocked, 0, ignored, 0];
+                    const ignored = legacy ? 1 : group || mode === 'ignore' || mode === 'limit-changed' ? term : 0;
+                    const blocked = legacy || mode === 'default' ? 0 : term;
+                    const [groupMode, pgid] = mode === 'group-pgroup' ? [1, 37] : group ? [2, 0] : [0, 0];
+                    assert.deepEqual(words, [3, groupMode, pgid, 4, blocked, 0, 5, ignored, 0]);
+                    childSignals = words.slice(3).filter((_, i) => i % 3 !== 0);
                 }
                 if (name === 'fixture-path/sh' && mode === 'path-limit-invalid') return -45; // ENOEXEC.
                 if (name !== './spawn-overlay.wasm' && !(name === 'fixture-path/sh' && mode === 'path-limit-image')) {
@@ -53,7 +61,7 @@ function run(args, signals) {
                 }
                 const childArgs = Array.from({ length: argc }, (_, i) =>
                     string(view.getUint32(argv + i * 8, true), view.getUint32(argv + i * 8 + 4, true)));
-                childStatus = run(childArgs, childSignals);
+                childStatus = run(childArgs, childSignals, childImage);
                 view.setInt32(childOut, 23, true);
                 return 0;
             },
@@ -100,8 +108,8 @@ function run(args, signals) {
 const mode = process.argv[3];
 const modes = ['ignore', 'default', 'missing', 'denied', 'native', 'limit-default', 'limit-inherited',
     'limit-changed', 'limit-explicit', 'path-limit-native', 'path-limit-image', 'path-limit-invalid',
-    'path-limit-missing', 'path-limit-denied', 'path-limit-unreadable'];
+    'path-limit-missing', 'path-limit-denied', 'path-limit-unreadable', 'group-session', 'group-pgroup', 'group-legacy-hup'];
 assert.ok(modes.includes(mode));
-const signals = ['default', 'limit-inherited'].includes(mode) ? [term, 0, term, 0]
+const signals = ['default', 'limit-inherited', 'group-session', 'group-pgroup'].includes(mode) ? [term, 0, term, 0]
     : mode === 'limit-explicit' ? [0, 0, term, 0] : [0, 0, 0, 0];
 process.exitCode = run(['spawn-overlay', mode], signals);

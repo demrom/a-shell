@@ -87,6 +87,7 @@ static int search_image(const char *file, int (*run)(const char *, const void *)
 
 #ifdef ASHELL_WASI_IMAGE_SPAWN
 int ashell_signal_hangup_ignored(int value);
+int ashell_spawn_signal_state(int word);
 
 static int encode_spawn_setup(posix_spawn_file_actions_t *encoded,
                               const posix_spawn_file_actions_t *actions,
@@ -95,7 +96,10 @@ static int encode_spawn_setup(posix_spawn_file_actions_t *encoded,
     int changed = ashell_spawn_signals && ashell_spawn_signals(&mask, &ignored);
     // Without a trailer, admission copies the original signal state to the child.
     if (!flags && !changed) return 0;
-    if (!ashell_spawn_signals && ashell_signal_hangup_ignored(-1) == 1) ignored = 1;
+    if (!ashell_spawn_signals) {
+        ashell_read_spawn_signals(ashell_spawn_signal_state, &mask, &ignored);
+        if (ashell_signal_hangup_ignored(-1) == 1) ignored |= 1;
+    }
     size_t count = actions ? actions->count : 0;
     if (count > ASHELL_PROCESS_MAX_VECTOR) return E2BIG;
     ashell_process_action *copy = malloc((count + 3) * sizeof(*copy));

@@ -132,6 +132,10 @@ int main(int argc, char **argv) {
     if (!strncmp(argv[1], "path-limit-", 11)) return spawn_path_with_actions(argv[1]);
     if (!strcmp(argv[1], "missing") || !strcmp(argv[1], "denied") || !strcmp(argv[1], "native")) return search(argv[1]);
     if (!strncmp(argv[1], "limit-", 6)) return spawn_with_actions(argv[1]);
+    if (!strcmp(argv[1], "child-hup")) {
+        struct sigaction action;
+        return sigaction(SIGHUP, NULL, &action) || action.sa_handler != SIG_IGN || signal_state(0, 0);
+    }
     if (!strcmp(argv[1], "child-blocked")) return signal_state(1, 0);
     if (!strcmp(argv[1], "child-ignored")) return signal_state(1, 1);
     if (!strcmp(argv[1], "child-default")) return signal_state(0, 0);

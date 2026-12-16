@@ -13,4 +13,18 @@ __attribute__((weak)) int ashell_signal_raise_if_handled(int);
 // Return whether the current state needs an override of the broker's inherited state.
 __attribute__((weak)) int ashell_spawn_signals(sigset_t *mask, sigset_t *ignored);
 
+// Publish neither set unless the host returned all eight 16-bit words.
+static inline int ashell_read_spawn_signals(int (*read_word)(int), sigset_t *mask, sigset_t *ignored) {
+    if (!read_word) return 0;
+    sigset_t sets[2] = {0};
+    for (int word = 0; word < 8; word++) {
+        int bits = read_word(word);
+        if (bits < 0 || bits > UINT16_MAX) return 0;
+        sets[word / 4] |= (sigset_t)bits << (16 * (word % 4));
+    }
+    *mask = sets[0];
+    *ignored = sets[1];
+    return 1;
+}
+
 #endif
