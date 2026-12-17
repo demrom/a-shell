@@ -1,0 +1,71 @@
+#!/bin/sh
+# Run in a fresh directory with Full's llvm-22 and ashell-postlink installed.
+# The optional second argument selects the command used to check each module.
+set -eu
+
+cd "$1"
+run=${2:-wasmkit}
+unset ASHELL_POSIX_PROFILE
+clang --version
+cc --version
+mkdir 'project with spaces'
+cd 'project with spaces'
+
+cat > 'main file.c' <<'C'
+int value(void);
+int main(void) { return value() - 42; }
+C
+cat > 'archive member.c' <<'C'
+int value(void) { return 42; }
+C
+clang -c 'archive member.c' -o 'archive member.o'
+ar rcs 'values file.a' 'archive member.o'
+clang 'main file.c' 'values file.a' -o 'ordinary file.wasm'
+"$run" 'ordinary file.wasm'
+ASHELL_POSIX_PROFILE=ordinary cc 'main file.c' 'values file.a' -o 'explicit ordinary.wasm'
+"$run" 'explicit ordinary.wasm'
+
+cat > clock.c <<'C'
+#include <time.h>
+int main(void) { return clock() == (clock_t)-1; }
+C
+cat > Makefile <<'MAKE'
+spawn.wasm: clock.o
+	$(CC) $(LDFLAGS) -o $@ clock.o $(LDLIBS)
+MAKE
+ASHELL_POSIX_PROFILE=spawn make
+"$run" spawn.wasm
+
+cat > 'fork source.c' <<'C'
+#include <sys/wait.h>
+#include <unistd.h>
+int value(void);
+int main(void) {
+    int status;
+    pid_t child = fork();
+    if (child == 0)
+        _exit(value() - 42);
+    return child < 0 || waitpid(child, &status, 0) != child ||
+           !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+C
+ASHELL_POSIX_PROFILE=fork cc -Werror -c 'fork source.c' -o 'fork source.o'
+ASHELL_POSIX_PROFILE=fork cc 'fork source.o' 'values file.a' -o "$PWD/fork file.wasm"
+test -x 'fork file.wasm'
+"$run" 'fork file.wasm'
+ASHELL_POSIX_PROFILE=fork cc 'fork source.o' 'values file.a' -o /dev/null
+ASHELL_POSIX_PROFILE=fork cc 'fork source.o' 'values file.a' -o - > 'fork stdout.wasm'
+"$run" 'fork stdout.wasm'
+
+if ASHELL_POSIX_PROFILE=fork cc 'fork source.o' -o 'missing file.wasm' 2> link-error.log; then
+    echo 'cc accepted a missing archive' >&2
+    exit 1
+fi
+grep -q 'undefined symbol: value' link-error.log
+test ! -e 'missing file.wasm'
+rc=0
+ASHELL_POSIX_PROFILE=unknown cc -c 'main file.c' -o invalid.o 2> profile-error.log || rc=$?
+test "$rc" -eq 2
+grep -q 'ASHELL_POSIX_PROFILE must be ordinary, spawn, or fork' profile-error.log
+test ! -e invalid.o
+echo 'clang process link checks passed'

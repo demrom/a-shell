@@ -2379,6 +2379,70 @@ public func startInteractive() {
     }
 }
 
+private typealias ClangMain = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?) -> Int32
+
+private let nativeClangMain: ClangMain? = {
+    guard let framework = Bundle.main.privateFrameworksURL?.appendingPathComponent("clang.framework/clang"),
+          let handle = dlopen(framework.path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST) else { return nil }
+    guard let entry = dlsym(handle, "main") else {
+        dlclose(handle)
+        return nil
+    }
+    return unsafeBitCast(entry, to: ClangMain.self)
+}()
+
+@_cdecl("ashellClang")
+public func ashellClang(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?) -> Int32 {
+    guard let argv, argc > 0 else { return 1 }
+    guard let compiler = nativeClangMain else {
+        fputs("clang: could not load the bundled clang framework.\n", thread_stderr)
+        return 1
+    }
+    let profile = ios_getenv("ASHELL_POSIX_PROFILE").map { String(cString: $0) } ?? ""
+    if profile.isEmpty || profile == "ordinary" {
+        return compiler(argc, argv)
+    }
+    guard profile == "spawn" || profile == "fork" else {
+        fputs("clang: ASHELL_POSIX_PROFILE must be ordinary, spawn, or fork.\n", thread_stderr)
+        return 2
+    }
+    guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+        return 1
+    }
+    let sdk = library.appendingPathComponent("ashell-posix-sdk")
+    let compileFlags = sdk.appendingPathComponent("posix-compile.rsp").path
+    let linkFlags = sdk.appendingPathComponent("\(profile).rsp").path
+    guard FileManager.default.isReadableFile(atPath: compileFlags),
+          FileManager.default.isReadableFile(atPath: linkFlags) else {
+        fputs("clang: process SDK files are missing. Run 'pkg install llvm-22'.\n", thread_stderr)
+        return 1
+    }
+    var options = [
+        "-I" + sdk.appendingPathComponent("include").path, "@" + compileFlags,
+        "--start-no-unused-arguments", "-L" + sdk.appendingPathComponent("lib").path,
+        "-Wl,@" + linkFlags
+    ]
+    if profile == "fork" {
+        guard let linker = Bundle.main.resourceURL?.appendingPathComponent("bin/ashell-wasm-link") else {
+            return 1
+        }
+        options += ["-fuse-ld=" + linker.path, "--no-wasm-opt"]
+    }
+    options.append("--end-no-unused-arguments")
+
+    let extraArguments = options.map { strdup($0) }
+    defer { extraArguments.forEach { free($0) } }
+    guard extraArguments.allSatisfy({ $0 != nil }) else {
+        fputs("clang: could not allocate SDK arguments.\n", thread_stderr)
+        return 1
+    }
+    let originalArguments = UnsafeBufferPointer(start: argv, count: Int(argc))
+    var arguments = [argv[0]] + extraArguments + originalArguments.dropFirst() + [nil]
+    return arguments.withUnsafeMutableBufferPointer {
+        compiler(Int32($0.count - 1), $0.baseAddress)
+    }
+}
+
 @_cdecl("needLLVM")
 public func needLLVM(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?) -> Int32 {
     guard let args = convertCArguments(argc: argc, argv: argv) else { return 1 }
@@ -2439,7 +2503,7 @@ public func updateCommands(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutable
         addCommandList(Bundle.main.path(forResource: "llvmDictionary", ofType: "plist"))
     } else {
         // "llvm-dis", "opt", "llvm-link", "lli", "llc": bitcode-based commands. Removed now.
-        for command in ["lld", "ld", "ar", "ranlib", "wasm-ld", "lld-link", "ld.lld", "ld64.lld", "clang", "clang++"] {
+        for command in ["lld", "ld", "ar", "ranlib", "wasm-ld", "lld-link", "ld.lld", "ld64.lld", "clang", "clang++", "cc"] {
             // All these commands use "main", so "false" so as not to replace all "main" commands:
             replaceCommand(command, "needLLVM", false)
         }

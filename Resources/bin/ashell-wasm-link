@@ -1,0 +1,51 @@
+#!/bin/sh
+# Clang's WASI driver supplies the output as its final "-o FILE" pair.
+set -eu
+
+previous=
+output=
+for arg do
+    previous=$output
+    output=$arg
+done
+if [ "$previous" != -o ] || [ -z "$output" ]; then
+    echo 'ashell-wasm-link: expected Clang to supply -o FILE' >&2
+    exit 2
+fi
+if [ "$output" = /dev/null ]; then
+    wasm-ld "$@"
+    exit $?
+fi
+case $output in
+    -) parent=${TMPDIR:-$PWD} ;;
+    /*) parent=${output%/*}/ ;;
+    *) output=$PWD/$output
+       parent=${output%/*}/ ;;
+esac
+if [ "$output" != - ] && [ -d "$output" ]; then
+    echo "ashell-wasm-link: output is a directory: $output" >&2
+    exit 1
+fi
+
+work=$(mktemp -d "${parent%/}/.ashell-link.XXXXXXXX")
+trap 'rm -rf -- "${work:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# LLD uses the last -o. Keep its original argv intact, including SDK response files.
+mkdir "$work/raw"
+linked="$work/raw/${output##*/}"
+if [ "$output" = - ]; then
+    linked="$work/raw/stdout.wasm"
+fi
+wasm-ld "$@" -o "$linked"
+ashell-postlink "$linked" "$work/final.wasm"
+if [ ! -s "$work/final.wasm" ]; then
+    echo 'ashell-wasm-link: ashell-postlink did not produce an output module' >&2
+    exit 1
+fi
+if [ "$output" = - ]; then
+    cat "$work/final.wasm"
+else
+    chmod +x "$work/final.wasm"
+    mv -f "$work/final.wasm" "$output"
+fi
