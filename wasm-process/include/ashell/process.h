@@ -63,7 +63,10 @@ enum {
  * Output pointers must be writable wasm32 addresses, not NULL C pointers.
  * The registered-command broker selects the command from path. Nonempty
  * actions require FD-capable hosts. The exact broker inherits the retained
- * guest cwd. Legacy hosts may impose additional argument and cwd restrictions.
+ * guest cwd. With OPEN, plain ENOENT means the command was absent. An
+ * ENOENT after the registration check returns
+ * -(ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE + ENOENT). Legacy hosts may
+ * impose additional argument and cwd restrictions.
  * Unreaped children are cancelled
  * and reaped by the host when their guest invocation ends. WebView keyboard
  * input is delivered to the guest and is not forwarded to a child tty. */
@@ -78,8 +81,8 @@ int32_t ashell_process_spawn(
 /* Start a WASI image opened relative to a directory capability. The broker
  * adopts the live table after ordered file actions and CLOEXEC filtering.
  * The action vector allows up to 4096 file actions plus the optional three
- * trailing group, mask, and ignore records. After image lookup, ENOENT or
- * any failure with an OPEN action returns
+ * trailing group, mask, and ignore records. After image lookup,
+ * failures with an OPEN action return
  * -(ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE + errno). A PATH search or shell
  * fallback must stop on a tagged failure. */
 ASHELL_PROCESS_IMPORT("process_spawn_at")

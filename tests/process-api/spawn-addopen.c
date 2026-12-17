@@ -82,6 +82,30 @@ static void wait_for(pid_t pid, int expected) {
 }
 
 #ifdef __wasi__
+static int check_stock_errors(void) {
+    char *shell[] = {"sh", NULL};
+    char *unknown[] = {"ashell-missing-spawn-probe", NULL};
+    CHECK(mkdir("spawn-denied", 0700) == 0);
+    int fd = open("spawn-denied/sh", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(setenv("PATH", "spawn-denied:spawn-missing", 1) == 0);
+
+    pid_t pid = -1;
+    CHECK(posix_spawn(&pid, "spawn-denied/sh", NULL, NULL, shell, environ) == EACCES && pid == -1);
+    posix_spawn_file_actions_t actions;
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "missing/file", O_RDONLY, 0) == 0);
+    int error = posix_spawnp(&pid, shell[0], &actions, NULL, shell, environ);
+    if (error != ENOENT) errno = error;
+    CHECK(error == ENOENT && pid == -1);
+    CHECK(posix_spawnp(&pid, unknown[0], &actions, NULL, unknown, environ) == ENOENT && pid == -1);
+    CHECK(rename("spawn-denied/sh", "spawn-denied/ashell-missing-spawn-probe") == 0);
+    CHECK(posix_spawnp(&pid, unknown[0], &actions, NULL, unknown, environ) == EACCES && pid == -1);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    puts("spawn-stock-errors-ok");
+    return 0;
+}
+
 static int check_shell_image(void) {
     char *shell[] = {"sh", "shell-child", NULL};
     posix_spawn_file_actions_t actions;
@@ -117,6 +141,7 @@ int main(int argc, char **argv) {
         return 37;
     }
     if (argc == 2 && strcmp(argv[1], "--image-shell") == 0) return check_shell_image();
+    if (argc == 2 && strcmp(argv[1], "--stock-errors") == 0) return check_stock_errors();
 #endif
     if (argc == 2 && strcmp(argv[1], "child") == 0) return child();
     CHECK(argc == 1);

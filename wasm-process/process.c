@@ -166,16 +166,16 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
             const struct spawn_image_request request = {args, env, argc, envc, encoded.actions ? &encoded : actions, &pid};
             int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
             error = search ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
-            // Resolved-image errors are tagged by the runtime. Only a lookup
-            // miss can select the conventional shell's registered alias.
+            // With OPEN, tagged image failures stop lookup before any retry.
             int shell_missing = error == ENOENT && strcmp(path, "/bin/sh") == 0;
             if (!setup && (shell_missing || (search && (error == ENOENT || error == EACCES)))) {
                 int result = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
                                                    actions ? actions->actions : NULL, actions ? actions->count : 0,
                                                    flags, &pid);
+                // A post-registration ENOENT is tagged, so only a stock
+                // lookup miss preserves the preceding PATH error.
                 if (result != ENOENT) error = result;
             }
-            if (error > ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE) error -= ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE;
         } else
 #else
         (void)image_spawn;
@@ -185,6 +185,7 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
                                           actions ? actions->actions : NULL, actions ? actions->count : 0,
                                           flags, &pid);
         }
+        if (error > ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE) error -= ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE;
         if (!error && child) *child = pid;
     }
     free(env);
