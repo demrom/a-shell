@@ -1,0 +1,131 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "line %d: %s (errno %d)\n", __LINE__, #condition, errno); \
+        exit(1); \
+    } \
+} while (0)
+
+static void expect_bytes(int fd, const char *expected) {
+    char buffer[32];
+    size_t count = strlen(expected);
+    CHECK(count < sizeof(buffer));
+    for (size_t offset = 0; offset < count;) {
+        ssize_t got = read(fd, buffer + offset, count - offset);
+        CHECK(got > 0);
+        offset += (size_t)got;
+    }
+    CHECK(memcmp(buffer, expected, count) == 0);
+    CHECK(read(fd, buffer, 1) == 0);
+}
+
+static int child(void) {
+    expect_bytes(STDIN_FILENO, "");
+    CHECK(fcntl(12, F_GETFD) == -1 && errno == EBADF);
+    CHECK(fcntl(14, F_GETFD) == -1 && errno == EBADF);
+    CHECK(fcntl(13, F_GETFD) == 0);
+    CHECK(write(13, "child", 5) == 5);
+    int marker = open("marker", O_RDONLY);
+    CHECK(marker >= 0);
+    expect_bytes(marker, "cwd");
+    CHECK(close(marker) == 0);
+    return 23;
+}
+
+static void wait_for(pid_t pid, int expected) {
+    int status;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == expected);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "child") == 0) return child();
+    CHECK(argc == 1);
+    int marker = open("marker", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(marker >= 0 && write(marker, "cwd", 3) == 3 && close(marker) == 0);
+    int parent = open("parent", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(parent >= 0 && dup2(parent, 12) == 12 && dup2(parent, 14) == 14);
+    if (parent != 12 && parent != 14) CHECK(close(parent) == 0);
+    CHECK(fcntl(14, F_SETFD, FD_CLOEXEC) == 0);
+    mode_t mask = umask(0027);
+    posix_spawn_file_actions_t actions;
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, -1, "unused", O_RDONLY, 0) == EBADF);
+    char path[] = "result";
+    CHECK(posix_spawn_file_actions_addopen(&actions, 12, path, O_WRONLY | O_CREAT | O_TRUNC, 0666) == 0);
+    path[0] = 'X';
+    CHECK(posix_spawn_file_actions_adddup2(&actions, 12, 13) == 0);
+    CHECK(posix_spawn_file_actions_addclose(&actions, 12) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0);
+    CHECK(access("result", F_OK) == -1 && errno == ENOENT);
+    char *args[] = {argv[0], "child", NULL};
+    pid_t pid = -1;
+    int error = posix_spawn(&pid, argv[0], &actions, NULL, args, environ);
+    if (error) errno = error;
+    CHECK(error == 0);
+    wait_for(pid, 23);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    struct stat properties;
+    CHECK(stat("result", &properties) == 0 && (properties.st_mode & 0777) == 0640);
+    CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+    int result = open("result", O_RDONLY);
+    CHECK(result >= 0);
+    expect_bytes(result, "child");
+    CHECK(close(result) == 0);
+    CHECK(write(12, "parent", 6) == 6);
+    CHECK(lseek(14, 0, SEEK_SET) == 0);
+    expect_bytes(14, "parent");
+    CHECK(fcntl(14, F_GETFD) == FD_CLOEXEC);
+    CHECK(fcntl(13, F_GETFD) == -1 && errno == EBADF);
+    expect_bytes(STDIN_FILENO, "parent stdin\n");
+
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "missing/file", O_WRONLY | O_CREAT, 0600) == 0);
+    pid = -1;
+    CHECK(posix_spawn(&pid, argv[0], &actions, NULL, args, environ) == ENOENT && pid == -1);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+#ifdef __wasi__
+    // Searching a second PATH entry would try the exclusive creation again.
+    const char *name = strrchr(argv[0], '/');
+    CHECK(setenv("PATH", ".:.", 1) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, 12, "created-once", O_WRONLY | O_CREAT | O_EXCL, 0600) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, 13, "missing/file", O_RDONLY, 0) == 0);
+    CHECK(posix_spawnp(&pid, name ? name + 1 : argv[0], &actions, NULL, args, environ) == ENOENT && pid == -1);
+    CHECK(access("created-once", F_OK) == 0);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+
+    CHECK(symlink("/dev/null", "absolute-link") == 0);
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "absolute-link", O_RDONLY, 0) == 0);
+    CHECK(posix_spawn(&pid, argv[0], &actions, NULL, args, environ) == EPERM && pid == -1);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+#endif
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "result", O_WRONLY | O_APPEND, 0) == 0);
+    char *shell[] = {"sh", "-c", "printf ' next'", NULL};
+    CHECK(posix_spawn(&pid, "/bin/sh", &actions, NULL, shell, environ) == 0);
+    wait_for(pid, 0);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    result = open("result", O_RDONLY);
+    CHECK(result >= 0);
+    expect_bytes(result, "child next");
+    CHECK(close(result) == 0);
+    umask(mask);
+    puts("spawn-addopen-ok");
+    return 0;
+}
