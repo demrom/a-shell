@@ -32,8 +32,8 @@
 	</array>
 	<key>wasm-ld</key>
 	<array>
-		<string>lld.framework/lld</string>
-		<string>main</string>
+		<string>MAIN</string>
+		<string>ashellWasmLinker</string>
 		<string></string>
 		<string>file</string>
 	</array>

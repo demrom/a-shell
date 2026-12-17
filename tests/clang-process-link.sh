@@ -56,7 +56,8 @@ int main(void) {
 C
 ASHELL_POSIX_PROFILE=fork cc -Werror -c 'fork source.c' -o 'fork source.o'
 ASHELL_POSIX_PROFILE=fork cc 'fork source.o' 'values file.a' -o "$PWD/fork file.wasm"
-test -x 'fork file.wasm'
+# Check the stored mode, since iOS can deny native execute access even with the bit set.
+test "$(stat -f %Sp 'fork file.wasm' | cut -c 4)" = x
 "$run" 'fork file.wasm'
 ASHELL_POSIX_PROFILE=fork cc 'fork source.o' 'values file.a' -o /dev/null
 ASHELL_POSIX_PROFILE=fork cc 'fork source.o' 'values file.a' -o - > 'fork stdout.wasm'
@@ -68,6 +69,13 @@ if ASHELL_POSIX_PROFILE=fork cc 'fork source.o' -o 'missing file.wasm' 2> link-e
 fi
 grep -q 'undefined symbol: value' link-error.log
 test ! -e 'missing file.wasm'
+
+ASHELL_POSIX_PROFILE=fork clang -O2 'fork source.c' 'archive member.c' \
+    -Wl,-Map,fork.map -o 'fork multiple inputs.wasm'
+test -s fork.map
+test "$(stat -f %Sp 'fork multiple inputs.wasm' | cut -c 4)" = x
+"$run" 'fork multiple inputs.wasm'
+
 rc=0
 ASHELL_POSIX_PROFILE=unknown cc -c 'main file.c' -o invalid.o 2> profile-error.log || rc=$?
 test "$rc" -eq 2
