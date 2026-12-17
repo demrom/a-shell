@@ -270,6 +270,9 @@ static int reserve_process_id(void) {
 @property(nonatomic, copy) int (^claimLease)(void);
 @property(nonatomic, strong) ProcessDomain *processDomain;
 @property(nonatomic, strong) LogicalProcess *process;
+@property(nonatomic, strong) AShellHostCompilerLease *compilerLease;
+@property(nonatomic) BOOL compilerDisconnected;
+- (void)cancelHostCompilerRequests;
 @end
 
 typedef void (^PaneAdopt)(int, NSFileHandle *, NSFileHandle *, int);
@@ -287,6 +290,16 @@ static NSData *terminal_identity(int fd) {
 }
 
 @implementation SpawnBroker
+- (void)dealloc { [_compilerLease cancel]; }
+- (void)cancelHostCompilerRequests {
+    AShellHostCompilerLease *lease;
+    @synchronized (self) {
+        self.compilerDisconnected = YES;
+        lease = self.compilerLease;
+    }
+    [lease cancel];
+}
+
 - (int)registerTerminal:(int)host input:(int)input output:(int)output {
     NSData *channel = terminal_identity(host), *reader = terminal_identity(input), *writer = terminal_identity(output);
     if (!channel || !reader || !writer) return ENOTTY;
@@ -527,6 +540,61 @@ static NSData *terminal_identity(int fd) {
 }
 - (void)spawnChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate secretInput:(NSFileHandle *)secretInput reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply {
     [self spawn:command cwd:cwd env:env cols:cols rows:rows tty:tty separateStderr:separate secretInput:secretInput host:NO reply:reply];
+}
+// The registered worker remains the child observed by waitpid. Only its
+// compiler invocation runs in Full, with the streams already selected by Make.
+- (void)runHostCompilerV1:(NSString *)command arguments:(NSArray<NSString *> *)arguments descriptors:(NSData *)descriptors handles:(NSArray<NSFileHandle *> *)handles env:(NSArray<NSString *> *)env reply:(void (^)(int, int))reply {
+    AShellHostCompilerLease *lease;
+    int error = 0;
+    @synchronized (self) {
+        if (self.compilerDisconnected) error = ECANCELED;
+        else if (self.compilerLease) error = EBUSY;
+        else self.compilerLease = lease = [AShellHostCompilerLease new];
+    }
+    if (error) { reply(error, 0); return; }
+    // Let XPC deliver disconnect and control events while the compiler settles.
+    // Capture the request's file handles and arguments for the asynchronous run.
+    __weak SpawnBroker *owner = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [SpawnBroker runHostCompiler:command arguments:arguments descriptors:descriptors handles:handles env:env lease:lease reply:^(int result, int status) {
+            SpawnBroker *broker = owner;
+            if (broker) @synchronized (broker) {
+                if (broker.compilerLease == lease) broker.compilerLease = nil;
+            }
+            reply(result, status);
+        }];
+    });
+}
++ (void)runHostCompiler:(NSString *)command arguments:(NSArray<NSString *> *)arguments descriptors:(NSData *)descriptors handles:(NSArray<NSFileHandle *> *)handles env:(NSArray<NSString *> *)env lease:(AShellHostCompilerLease *)lease reply:(void (^)(int, int))reply {
+    if (![command isEqualToString:@"clang"] && ![command isEqualToString:@"cc"]) {
+        reply(ENOENT, 0);
+        return;
+    }
+    if (!arguments.count || env.count > 1) { reply(EINVAL, 0); return; }
+    // Missing in the recipe means ordinary, even if the host uses fork or spawn.
+    if (!env.count) env = @[@"ASHELL_POSIX_PROFILE="];
+    const char *argv[257], *envp[257];
+    int error = decode_process_vector(arguments, NO, argv);
+    if (!error) error = decode_process_vector(env, YES, envp);
+    if (error) { reply(error, 0); return; }
+    if (![env.firstObject hasPrefix:@"ASHELL_POSIX_PROFILE="]) { reply(EINVAL, 0); return; }
+    ashell_process_grant_slot slots[ASHELL_PROCESS_DESCRIPTOR_LIMIT];
+    size_t count;
+    int directory;
+    error = ashell_decode_exact_process_grant(descriptors, handles, slots, &count, &directory);
+    if (error || count != 3 || directory < 0) { reply(error ?: EINVAL, 0); return; }
+    int streams[3];
+    for (int i = 0; i < 3; i++) {
+        int flags = ASHELL_GRANT_ACCESS_EXPLICIT | (i == 0 ? ASHELL_GRANT_READ : ASHELL_GRANT_WRITE);
+        if (slots[i].descriptor.slot != i || slots[i].descriptor.flags != flags) {
+            reply(EINVAL, 0);
+            return;
+        }
+        streams[i] = slots[i].descriptor.fd;
+    }
+    int status = 0;
+    error = ashell_host_run_compiler_with_lease(command.UTF8String, argv, envp, streams, directory, &status, lease);
+    reply(error, status);
 }
 - (void)spawnHostChild:(NSString *)command cwd:(NSString *)cwd env:(NSArray<NSString *> *)env cols:(unsigned)cols rows:(unsigned)rows tty:(BOOL)tty separateStderr:(BOOL)separate reply:(void (^)(int, NSString *, NSFileHandle *, NSFileHandle *))reply {
     [self spawn:command cwd:cwd env:env cols:cols rows:rows tty:tty separateStderr:separate secretInput:nil host:YES reply:reply];
@@ -982,11 +1050,13 @@ static int remote_pane_start(const char *command, const char *cwd, unsigned cols
         bool interactiveRoot = !request && options->tty && !options->separate_stderr && ashell_pane_secret_input_fd(options) < 0;
         NSUUID *interactiveRequest = interactiveRoot ? NSUUID.UUID : nil;
         NSXPCConnection *connection = pane.connection;
-        __weak SpawnBroker *terminalOwner = interactiveRoot ? (SpawnBroker *)connection.exportedObject : nil;
+        __weak SpawnBroker *workerBroker = (SpawnBroker *)connection.exportedObject;
+        __weak SpawnBroker *terminalOwner = interactiveRoot ? workerBroker : nil;
         __weak NSXPCConnection *peer = connection;
         void (^controlLost)(void) = ^{
             RemotePane *lost = weak;
             lost.interrupted = YES;
+            [workerBroker cancelHostCompilerRequests];
             ProcessDomain *terminalDomain = terminalOwner.processDomain;
             if (terminalDomain) @synchronized (terminalDomain) { terminalDomain.terminalStreams = nil; }
             // Start retirement so the observer resolves even if the peer stays alive.
@@ -1077,6 +1147,7 @@ static int remote_pane_start(const char *command, const char *cwd, unsigned cols
             if (fd >= 0) close(fd);
             if (err_fd >= 0) close(err_fd);
             int spawnError = error;
+            [workerBroker cancelHostCompilerRequests];
             [pane.proxy terminate:^{}];
             ashell_extension_disconnect(pane.connection);
             return spawnError;
@@ -1239,6 +1310,7 @@ int ashell_pane_cancel(void *job) {
     if (!pane) return EINVAL;
     pane.cancelled = YES;
     pane.interrupted = YES;
+    [(SpawnBroker *)pane.connection.exportedObject cancelHostCompilerRequests];
     hangup_logical_terminal(pane);
     [pane.proxy terminate:^{}];
     ashell_extension_disconnect(pane.connection);
@@ -1247,6 +1319,7 @@ int ashell_pane_cancel(void *job) {
 void ashell_pane_release(void *job) {
     if (!job) return;
     RemotePane *pane = (__bridge_transfer RemotePane *)job;
+    [(SpawnBroker *)pane.connection.exportedObject cancelHostCompilerRequests];
     if (!pane.cancelled) hangup_logical_terminal(pane);
     [pane.proxy releasePane];
     [pane.proxy terminate:^{}];

@@ -4,6 +4,36 @@
 #import <Foundation/Foundation.h>
 #include "ProcessGrant.h"
 
+static inline NSString *ashell_process_string(const char *bytes, size_t length) {
+    NSString *value = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    // Foundation consumes an initial UTF-8 BOM. In a process argument it is data.
+    if (value && length >= 3 && !memcmp(bytes, "\xef\xbb\xbf", 3) &&
+        [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == length - 3)
+        return [@"\uFEFF" stringByAppendingString:value];
+    return value;
+}
+
+static inline int decode_process_vector(NSArray<NSString *> *entries, BOOL environment, const char *vector[257]) {
+    if (entries.count > 256) return E2BIG;
+    size_t remaining = 128 * 1024;
+    for (NSUInteger i = 0; i < entries.count; i++) {
+        NSString *entry = entries[i];
+        if (![entry isKindOfClass:NSString.class]) return EINVAL;
+        vector[i] = entry.UTF8String;
+        if (!vector[i]) return EILSEQ;
+        size_t length = strnlen(vector[i], remaining);
+        if (length == remaining) return E2BIG;
+        if (length != [entry lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return EINVAL;
+        if (environment) {
+            const char *equals = strchr(vector[i], '=');
+            if (!equals || equals == vector[i]) return EINVAL;
+        }
+        remaining -= length + 1;
+    }
+    vector[entries.count] = NULL;
+    return 0;
+}
+
 // Same-bundle wire: signed 32-bit words, followed by optional NUL-terminated
 // UTF-8 labels. One handle per slot and, if present, a final cwd handle.
 // A negative tag cannot be a valid first slot in the extra-slot protocol.

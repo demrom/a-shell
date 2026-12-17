@@ -19,6 +19,7 @@ jobs:
       matrix:
         include:
           - {scheme: a-Shell, platform: device}
+          - {scheme: a-Shell, platform: simulator}
           - {scheme: a-Shell-mini, platform: simulator}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer

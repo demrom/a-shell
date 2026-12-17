@@ -28,13 +28,13 @@ static int submit_indexed_child(id<AShellSpawnBrokerWire> broker, BOOL spawn, NS
         NSMutableArray<NSString *> *environment = [NSMutableArray new];
         for (size_t i = 0; argv[i]; i++) {
             if (i == 256) return E2BIG;
-            NSString *value = [NSString stringWithUTF8String:argv[i]];
+            NSString *value = ashell_process_string(argv[i], strlen(argv[i]));
             if (!value) return EILSEQ;
             [arguments addObject:value];
         }
         for (size_t i = 0; envp && envp[i]; i++) {
             if (i == 256) return E2BIG;
-            NSString *value = [NSString stringWithUTF8String:envp[i]];
+            NSString *value = ashell_process_string(envp[i], strlen(envp[i]));
             if (!value) return EILSEQ;
             [environment addObject:value];
         }

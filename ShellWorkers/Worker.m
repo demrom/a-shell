@@ -114,27 +114,6 @@ static void register_indexed_root(void) {
 @implementation NativeSpawnImage
 @end
 
-static int decode_process_vector(NSArray<NSString *> *entries, BOOL environment, const char *vector[257]) {
-    if (entries.count > 256) return E2BIG;
-    size_t remaining = 128 * 1024;
-    for (NSUInteger i = 0; i < entries.count; i++) {
-        NSString *entry = entries[i];
-        if (![entry isKindOfClass:NSString.class]) return EINVAL;
-        vector[i] = entry.UTF8String;
-        if (!vector[i]) return EILSEQ;
-        size_t length = strnlen(vector[i], remaining);
-        if (length == remaining) return E2BIG;
-        if (length != [entry lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return EINVAL;
-        if (environment) {
-            const char *equals = strchr(vector[i], '=');
-            if (!equals || equals == vector[i]) return EINVAL;
-        }
-        remaining -= length + 1;
-    }
-    vector[entries.count] = NULL;
-    return 0;
-}
-
 static void release_native_spawn(void *state) {
     CFRelease(state);
 }
@@ -272,6 +251,83 @@ static int check_documents_write(NSURL *documents, NSString *probe) {
 }
 
 static id<AShellSpawnBrokerWire> spawnBroker;
+
+static int forward_host_compiler(id<AShellSpawnBrokerWire> broker, NSString *command,
+                                 int argc, char **argv, int *status) {
+    if (!broker) return ENOTSUP;
+    if (argc <= 0 || !argv) return EINVAL;
+    if (argc > 256) return E2BIG;
+
+    NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithCapacity:(NSUInteger)argc];
+    const size_t vectorLimit = 128 * 1024;
+    size_t remaining = vectorLimit;
+    for (int i = 0; i < argc; i++) {
+        if (!argv[i]) return EINVAL;
+        size_t length = strnlen(argv[i], remaining);
+        if (length == remaining) return E2BIG;
+        NSString *argument = ashell_process_string(argv[i], length);
+        if (!argument) return EILSEQ;
+        [arguments addObject:argument];
+        remaining -= length + 1;
+    }
+    NSArray<NSString *> *env = @[];
+    const char *profile = ios_getenv("ASHELL_POSIX_PROFILE");
+    if (profile) {
+        const size_t limit = vectorLimit - strlen("ASHELL_POSIX_PROFILE=");
+        size_t length = strnlen(profile, limit);
+        if (length == limit) return E2BIG;
+        NSString *value = ashell_process_string(profile, length);
+        if (!value) return EILSEQ;
+        env = @[[@"ASHELL_POSIX_PROFILE=" stringByAppendingString:value]];
+    }
+
+    FILE *streams[] = {thread_stdin, thread_stdout, thread_stderr};
+    ashell_process_grant_slot slots[] = {
+        {{-1, 0, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_READ}, NULL},
+        {{-1, 1, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_WRITE}, NULL},
+        {{-1, 2, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_WRITE}, NULL},
+    };
+    for (int i = 0; i < 3; i++) {
+        int fd = streams[i] ? fileno(streams[i]) : -1;
+        if (fd < 0 || fcntl(fd, F_GETFD) < 0) return EBADF;
+        slots[i].descriptor.fd = fd;
+    }
+    int cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cwd < 0) return errno;
+    NSData *descriptors = nil;
+    NSArray<NSFileHandle *> *handles = nil;
+    int error = ashell_encode_exact_process_grant(slots, 3, cwd, &descriptors, &handles);
+    close(cwd);
+    if (error) return error;
+
+    __block int result = EPIPE, exitStatus = 0;
+    @try {
+        [broker runHostCompilerV1:command arguments:arguments descriptors:descriptors handles:handles env:env
+                            reply:^(int code, int value) { result = code; exitStatus = value; }];
+    } @finally {
+        for (NSFileHandle *handle in handles) [handle closeAndReturnError:NULL];
+    }
+    *status = exitStatus;
+    return result;
+}
+
+static int run_host_compiler(NSString *command, int argc, char **argv) {
+    @autoreleasepool {
+        int status = 0;
+        int error = forward_host_compiler(spawnBroker, command, argc, argv, &status);
+        if (!error) return status;
+        if (thread_stderr) fprintf(thread_stderr, "%s: host compiler: %s\n", command.UTF8String, strerror(error));
+        return 125;
+    }
+}
+
+__attribute__((used, visibility("default"))) int ashell_worker_cc(int argc, char **argv) {
+    return run_host_compiler(@"cc", argc, argv);
+}
+
+__attribute__((used, visibility("default"))) int ashell_worker_clang(int argc, char **argv) {
+    return run_host_compiler(@"clang", argc, argv);
+}
 
 __attribute__((used, visibility("default")))
 int ashell_worker_native_terminal_control(int fd, int operation, int value, struct termios *attributes) {
