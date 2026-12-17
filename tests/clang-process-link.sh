@@ -25,6 +25,11 @@ clang 'main file.c' 'values file.a' -o 'ordinary file.wasm'
 ASHELL_POSIX_PROFILE=ordinary cc 'main file.c' 'values file.a' -o 'explicit ordinary.wasm'
 "$run" 'explicit ordinary.wasm'
 
+# With multiple sources the iOS driver re-enters clang for each frontend job.
+ASHELL_POSIX_PROFILE=spawn clang 'main file.c' 'archive member.c' -o 'multiple inputs.wasm'
+"$run" 'multiple inputs.wasm'
+ASHELL_POSIX_PROFILE=spawn clang -cc1 -version
+
 cat > clock.c <<'C'
 #include <time.h>
 int main(void) { return clock() == (clock_t)-1; }

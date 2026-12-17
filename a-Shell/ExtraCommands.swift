@@ -2398,6 +2398,11 @@ public func ashellClang(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePoi
         fputs("clang: could not load the bundled clang framework.\n", thread_stderr)
         return 1
     }
+    // The driver has already expanded the SDK flags for these frontend jobs.
+    // Prepending them again hides the -cc1 selector from Clang.
+    if argc > 1, let first = argv[1], String(cString: first).hasPrefix("-cc1") {
+        return compiler(argc, argv)
+    }
     let profile = ios_getenv("ASHELL_POSIX_PROFILE").map { String(cString: $0) } ?? ""
     if profile.isEmpty || profile == "ordinary" {
         return compiler(argc, argv)
