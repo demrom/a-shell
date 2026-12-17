@@ -877,10 +877,10 @@
     },
     "device-ios-system": {
       "required": true,
-      "url": "https://nightly.link/demrom/ios_system/actions/artifacts/17120024845.zip",
-      "sha256": "d5abfff2ce56eac7b6429d122cc749b0f369e53952459e60d7ca6125e9e98e20",
-      "run": "https://github.com/demrom/ios_system/actions/runs/50060043113/attempts/1",
-      "revision": "400e9ae5d854740aae0e6ca6e932ced269b0f958",
+      "url": "https://nightly.link/demrom/ios_system/actions/artifacts/17143585984.zip",
+      "sha256": "b6599a10d3dfc22d73bebd98dd75b43406ef8c0d2c893300b5be5906538c768b",
+      "run": "https://github.com/demrom/ios_system/actions/runs/50104033082/attempts/1",
+      "revision": "91c5931ce956015d024dee239389d21d1e129b76",
       "frameworks": {
         "ios_system": ".build/ios_system.xcframework.zip",
         "text": ".build/text.xcframework.zip"
@@ -888,10 +888,10 @@
     },
     "a-shell-WasmKitCommand": {
       "required": true,
-      "url": "https://nightly.link/demrom/WasmKitCommand/actions/artifacts/17119743249.zip",
-      "sha256": "a74925140dc088ddf601622c4c890a153f3ac2a0fe54eb1da2c4c408bc6e95fd",
-      "run": "https://github.com/demrom/WasmKitCommand/actions/runs/50059737634/attempts/1",
-      "revision": "84605c34b898579e83e613694cc3f75946dfee8b",
+      "url": "https://nightly.link/demrom/WasmKitCommand/actions/artifacts/17142580544.zip",
+      "sha256": "6201729b9e806a20e39f530ea65b41acfda73e26a3278ad4dd50198b98912024",
+      "run": "https://github.com/demrom/WasmKitCommand/actions/runs/50103166268/attempts/1",
+      "revision": "dba27c97116961a93ed035e701ad0c97f7507142",
       "frameworks": {
         "WasmKitCommand": null
       }
