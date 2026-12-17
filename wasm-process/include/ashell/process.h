@@ -78,10 +78,10 @@ int32_t ashell_process_spawn(
 /* Start a WASI image opened relative to a directory capability. The broker
  * adopts the live table after ordered file actions and CLOEXEC filtering.
  * The action vector allows up to 4096 file actions plus the optional three
- * trailing group, mask, and ignore records. With an OPEN action, a failure
- * after image lookup returns -(ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE + errno).
- * A PATH search must stop on such a failure because earlier actions may have
- * modified files. */
+ * trailing group, mask, and ignore records. After image lookup, ENOENT or
+ * any failure with an OPEN action returns
+ * -(ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE + errno). A PATH search or shell
+ * fallback must stop on a tagged failure. */
 ASHELL_PROCESS_IMPORT("process_spawn_at")
 int32_t ashell_process_spawn_at(
     uint32_t directory, const char *path, uint32_t path_length,

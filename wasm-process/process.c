@@ -141,9 +141,6 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
                        const posix_spawnattr_t *attributes, char *const argv[],
                        char *const envp[], uint32_t flags, int image_spawn) {
     if (!path || !argv || !argv[0]) return EINVAL;
-    // The guest's conventional shell path names the registered command.
-    // Select it before admission so an action's ENOENT cannot retry a launch.
-    if (strcmp(path, "/bin/sh") == 0) image_spawn = 0;
     // USEVFORK is a hint. Broker admission never duplicates the guest.
     short setup = attributes ? attributes->flags & SPAWN_SETUP_FLAGS : 0;
     if (attributes && (attributes->flags & ~(SPAWN_SETUP_FLAGS | POSIX_SPAWN_USEVFORK))) return ENOTSUP;
@@ -169,9 +166,10 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
             const struct spawn_image_request request = {args, env, argc, envc, encoded.actions ? &encoded : actions, &pid};
             int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
             error = search ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
-            // Native admission has no setup or lookup-only operation. With setup,
-            // keep the PATH search error rather than launch a native command without it.
-            if (!setup && search && (error == ENOENT || error == EACCES)) {
+            // Resolved-image errors are tagged by the runtime. Only a lookup
+            // miss can select the conventional shell's registered alias.
+            int shell_missing = error == ENOENT && strcmp(path, "/bin/sh") == 0;
+            if (!setup && (shell_missing || (search && (error == ENOENT || error == EACCES)))) {
                 int result = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
                                                    actions ? actions->actions : NULL, actions ? actions->count : 0,
                                                    flags, &pid);

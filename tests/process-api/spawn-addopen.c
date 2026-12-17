@@ -81,7 +81,43 @@ static void wait_for(pid_t pid, int expected) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == expected);
 }
 
+#ifdef __wasi__
+static int check_shell_image(void) {
+    char *shell[] = {"sh", "shell-child", NULL};
+    posix_spawn_file_actions_t actions;
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "shell-output",
+        O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
+    pid_t pid = -1;
+    CHECK(posix_spawn(&pid, "/bin/sh", &actions, NULL, shell, environ) == 0);
+    wait_for(pid, 37);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    int output = open("shell-output", O_RDONLY);
+    CHECK(output >= 0);
+    expect_bytes(output, "image shell");
+    CHECK(close(output) == 0);
+
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "shell-created-once",
+        O_WRONLY | O_CREAT | O_EXCL, 0600) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "missing/file", O_RDONLY, 0) == 0);
+    pid = -1;
+    CHECK(posix_spawn(&pid, "/bin/sh", &actions, NULL, shell, environ) == ENOENT && pid == -1);
+    CHECK(access("shell-created-once", F_OK) == 0);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    puts("spawn-shell-image-ok");
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __wasi__
+    if (argc == 2 && strcmp(argv[1], "shell-child") == 0) {
+        CHECK(write(STDOUT_FILENO, "image shell", 11) == 11);
+        return 37;
+    }
+    if (argc == 2 && strcmp(argv[1], "--image-shell") == 0) return check_shell_image();
+#endif
     if (argc == 2 && strcmp(argv[1], "child") == 0) return child();
     CHECK(argc == 1);
     int marker = open("marker", O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -159,6 +195,16 @@ int main(int argc, char **argv) {
     CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "absolute-link", O_RDONLY, 0) == 0);
     CHECK(posix_spawn(&pid, argv[0], &actions, NULL, args, environ) == EPERM && pid == -1);
     CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "result", O_WRONLY | O_TRUNC, 0) == 0);
+    char *unknown[] = {"ashell-missing-spawn-probe", NULL};
+    pid = -1;
+    CHECK(posix_spawnp(&pid, unknown[0], &actions, NULL, unknown, environ) == ENOENT && pid == -1);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    result = open("result", O_RDONLY);
+    CHECK(result >= 0);
+    expect_bytes(result, "child");
+    CHECK(close(result) == 0);
     CHECK(posix_spawn_file_actions_init(&actions) == 0);
 #endif
     CHECK(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "result", O_WRONLY | O_APPEND, 0) == 0);
