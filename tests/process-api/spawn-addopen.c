@@ -93,6 +93,28 @@ static int check_image_admission(const char *path) {
     return 0;
 }
 
+// Samurai redirects stdin before starting /bin/sh, including from the main app.
+static int check_shell_stdin(char *self) {
+    char *shell[] = {"sh", "-c", "if read line; then exit 91; fi; exit 23", NULL};
+    posix_spawn_file_actions_t actions;
+    CHECK(posix_spawn_file_actions_init(&actions) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0);
+    pid_t pid = -1;
+    int error = posix_spawn(&pid, "/bin/sh", &actions, NULL, shell, environ);
+    if (error) errno = error;
+    CHECK(error == 0);
+    wait_for(pid, 23);
+
+    // A shell read also fails on a closed descriptor. Check for actual EOF.
+    char *guest[] = {self, "stdin-child", NULL};
+    CHECK(posix_spawn(&pid, self, &actions, NULL, guest, environ) == 0);
+    CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    wait_for(pid, 0);
+    expect_bytes(STDIN_FILENO, "parent stdin\n");
+    puts("spawn-shell-stdin-ok");
+    return 0;
+}
+
 static int check_stock_errors(void) {
     char *shell[] = {"sh", NULL};
     char *unknown[] = {"ashell-missing-spawn-probe", NULL};
@@ -152,6 +174,11 @@ int main(int argc, char **argv) {
         return 37;
     }
     if (argc == 2 && strcmp(argv[1], "--image-shell") == 0) return check_shell_image();
+    if (argc == 2 && strcmp(argv[1], "stdin-child") == 0) {
+        expect_bytes(STDIN_FILENO, "");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--shell-stdin") == 0) return check_shell_stdin(argv[0]);
     if (argc == 2 && strcmp(argv[1], "--stock-errors") == 0) return check_stock_errors();
     if (argc == 3 && strcmp(argv[1], "--image-admission") == 0) return check_image_admission(argv[2]);
 #endif
