@@ -32,6 +32,34 @@ static void expect_bytes(int fd, const char *expected) {
     CHECK(read(fd, buffer, 1) == 0);
 }
 
+static void check_directory(int fd) {
+    int descendant = openat(fd, "sub/leaf", O_RDONLY);
+    CHECK(descendant >= 0);
+    expect_bytes(descendant, "inside");
+    CHECK(close(descendant) == 0);
+
+    int outside = openat(fd, "../marker", O_RDONLY);
+#ifdef __wasi__
+    CHECK(outside == -1 && errno == EPERM);
+#else
+    CHECK(outside >= 0);
+    expect_bytes(outside, "cwd");
+    CHECK(close(outside) == 0);
+#endif
+}
+
+static void check_sync_write(int fd, char byte) {
+    int flags = fcntl(fd, F_GETFL);
+    CHECK(flags >= 0);
+    if ((flags & O_SYNC) != O_SYNC) {
+        fprintf(stderr, "fd %d: F_GETFL returned %#x, expected O_SYNC (%#x)\n", fd, flags, O_SYNC);
+        exit(1);
+    }
+    CHECK(lseek(fd, 0, SEEK_END) >= 0);
+    CHECK(write(fd, &byte, 1) == 1);
+    CHECK(close(fd) == 0);
+}
+
 static int child(void) {
     expect_bytes(STDIN_FILENO, "");
     CHECK(fcntl(12, F_GETFD) == -1 && errno == EBADF);
@@ -42,6 +70,8 @@ static int child(void) {
     CHECK(marker >= 0);
     expect_bytes(marker, "cwd");
     CHECK(close(marker) == 0);
+    check_directory(15);
+    check_sync_write(16, 's');
     return 23;
 }
 
@@ -56,6 +86,12 @@ int main(int argc, char **argv) {
     CHECK(argc == 1);
     int marker = open("marker", O_WRONLY | O_CREAT | O_EXCL, 0600);
     CHECK(marker >= 0 && write(marker, "cwd", 3) == 3 && close(marker) == 0);
+    CHECK(mkdir("directory", 0700) == 0);
+    CHECK(mkdir("directory/sub", 0700) == 0);
+    int leaf = open("directory/sub/leaf", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(leaf >= 0 && write(leaf, "inside", 6) == 6 && close(leaf) == 0);
+    int sync_file = open("sync-file", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(sync_file >= 0 && write(sync_file, "base", 4) == 4 && close(sync_file) == 0);
     int parent = open("parent", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(parent >= 0 && dup2(parent, 12) == 12 && dup2(parent, 14) == 14);
     if (parent != 12 && parent != 14) CHECK(close(parent) == 0);
@@ -70,6 +106,8 @@ int main(int argc, char **argv) {
     CHECK(posix_spawn_file_actions_adddup2(&actions, 12, 13) == 0);
     CHECK(posix_spawn_file_actions_addclose(&actions, 12) == 0);
     CHECK(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, 15, "directory", O_RDONLY | O_DIRECTORY, 0) == 0);
+    CHECK(posix_spawn_file_actions_addopen(&actions, 16, "sync-file", O_WRONLY | O_SYNC, 0) == 0);
     CHECK(access("result", F_OK) == -1 && errno == ENOENT);
     char *args[] = {argv[0], "child", NULL};
     pid_t pid = -1;
@@ -78,6 +116,13 @@ int main(int argc, char **argv) {
     CHECK(error == 0);
     wait_for(pid, 23);
     CHECK(posix_spawn_file_actions_destroy(&actions) == 0);
+    sync_file = open("sync-file", O_WRONLY | O_SYNC);
+    CHECK(sync_file >= 0);
+    check_sync_write(sync_file, 'o');
+    sync_file = open("sync-file", O_RDONLY);
+    CHECK(sync_file >= 0);
+    expect_bytes(sync_file, "baseso");
+    CHECK(close(sync_file) == 0);
     struct stat properties;
     CHECK(stat("result", &properties) == 0 && (properties.st_mode & 0777) == 0640);
     CHECK(access(path, F_OK) == -1 && errno == ENOENT);
