@@ -133,7 +133,8 @@ static int spawn_image(const char *path, const void *value) {
     const posix_spawn_file_actions_t *actions = request->actions;
     return -ashell_process_spawn_at(directory, relative, strlen(relative), request->args, request->argc,
                                     request->env, request->envc, actions ? actions->actions : NULL,
-                                    actions ? actions->count : 0, request->child);
+                                    ASHELL_PROCESS_SPAWN_TAG_ERRORS | (actions ? actions->count : 0),
+                                    request->child);
 }
 #endif
 
@@ -161,28 +162,28 @@ static int spawn_child(pid_t *child, const char *path, const posix_spawn_file_ac
     if (!error) error = pack_vector(envp, &env, &envc);
     if (!error) {
         int32_t pid;
+        uint32_t count = actions ? actions->count : 0;
+        if (image_spawn) count |= ASHELL_PROCESS_SPAWN_TAG_ERRORS;
 #ifdef ASHELL_WASI_IMAGE_SPAWN
         if (image_spawn) {
             const struct spawn_image_request request = {args, env, argc, envc, encoded.actions ? &encoded : actions, &pid};
             int search = *path && (flags & ASHELL_SPAWN_SEARCH_PATH) && !strchr(path, '/');
             error = search ? search_image(path, spawn_image, &request) : spawn_image(path, &request);
-            // With OPEN, tagged image failures stop lookup before any retry.
+            // Tagged image failures stop lookup before any retry.
             int shell_missing = error == ENOENT && strcmp(path, "/bin/sh") == 0;
             if (!setup && (shell_missing || (search && (error == ENOENT || error == EACCES)))) {
                 int result = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
-                                                   actions ? actions->actions : NULL, actions ? actions->count : 0,
+                                                   actions ? actions->actions : NULL, count,
                                                    flags, &pid);
                 // A post-registration ENOENT is tagged, so only a stock
                 // lookup miss preserves the preceding PATH error.
                 if (result != ENOENT) error = result;
             }
         } else
-#else
-        (void)image_spawn;
 #endif
         {
             error = -ashell_process_spawn(path, strlen(path), args, argc, env, envc,
-                                          actions ? actions->actions : NULL, actions ? actions->count : 0,
+                                          actions ? actions->actions : NULL, count,
                                           flags, &pid);
         }
         if (error > ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE) error -= ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE;

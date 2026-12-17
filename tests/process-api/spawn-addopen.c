@@ -82,6 +82,17 @@ static void wait_for(pid_t pid, int expected) {
 }
 
 #ifdef __wasi__
+static int check_image_admission(const char *path) {
+    char *shell[] = {"sh", NULL};
+    CHECK(setenv("PATH", path, 1) == 0);
+    pid_t pid = -1;
+    int error = posix_spawnp(&pid, shell[0], NULL, NULL, shell, environ);
+    if (error != ENOENT) errno = error;
+    CHECK(error == ENOENT && pid == -1);
+    puts("spawn-image-admission-ok");
+    return 0;
+}
+
 static int check_stock_errors(void) {
     char *shell[] = {"sh", NULL};
     char *unknown[] = {"ashell-missing-spawn-probe", NULL};
@@ -142,6 +153,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--image-shell") == 0) return check_shell_image();
     if (argc == 2 && strcmp(argv[1], "--stock-errors") == 0) return check_stock_errors();
+    if (argc == 3 && strcmp(argv[1], "--image-admission") == 0) return check_image_admission(argv[2]);
 #endif
     if (argc == 2 && strcmp(argv[1], "child") == 0) return child();
     CHECK(argc == 1);

@@ -46,6 +46,9 @@ typedef struct {
     uint32_t mode;
 } ashell_process_open_action;
 
+// Set this bit in either spawn import's action_count to opt into tagged errno.
+#define ASHELL_PROCESS_SPAWN_TAG_ERRORS UINT32_C(0x80000000)
+
 enum {
     ASHELL_PROCESS_DUP2 = 1,
     ASHELL_PROCESS_CLOSE = 2,
@@ -63,7 +66,7 @@ enum {
  * Output pointers must be writable wasm32 addresses, not NULL C pointers.
  * The registered-command broker selects the command from path. Nonempty
  * actions require FD-capable hosts. The exact broker inherits the retained
- * guest cwd. With OPEN, plain ENOENT means the command was absent. An
+ * guest cwd. When opted in, plain ENOENT means the command was absent. An
  * ENOENT after the registration check returns
  * -(ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE + ENOENT). Legacy hosts may
  * impose additional argument and cwd restrictions.
@@ -82,9 +85,10 @@ int32_t ashell_process_spawn(
  * adopts the live table after ordered file actions and CLOEXEC filtering.
  * The action vector allows up to 4096 file actions plus the optional three
  * trailing group, mask, and ignore records. After image lookup,
- * failures with an OPEN action return
+ * opted-in failures return
  * -(ASHELL_PROCESS_SPAWN_ACTION_ERRNO_BASE + errno). A PATH search or shell
- * fallback must stop on a tagged failure. */
+ * fallback must stop on a tagged failure. Requests without the opt-in bit
+ * receive plain errno values. */
 ASHELL_PROCESS_IMPORT("process_spawn_at")
 int32_t ashell_process_spawn_at(
     uint32_t directory, const char *path, uint32_t path_length,
