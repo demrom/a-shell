@@ -145,7 +145,7 @@ __attribute__((used, visibility("default"))) int ashell_wasi_check_stock_command
     }
 }
 
-static int submit_native_stock(id<AShellSpawnBrokerWire> broker, const char *path, int cwd,
+static int submit_native_stock(id<AShellSpawnBrokerWire> broker, const char *path, int cwd, int root,
         const char *const *argv, const char *const *envp, const int streams[3], void **job, int *pid) {
     if (job) *job = NULL;
     if (pid) *pid = 0;
@@ -157,6 +157,7 @@ static int submit_native_stock(id<AShellSpawnBrokerWire> broker, const char *pat
             {{streams[0], 0, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_READ}, NULL},
             {{streams[1], 1, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_WRITE}, NULL},
             {{streams[2], 2, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_WRITE}, NULL},
+            {{root, INT_MAX, ASHELL_GRANT_DIRECTORY}, "/"},
         };
         if (cwd < 0) return EBADF;
         for (int i = 0; i < 3; i++) {
@@ -164,7 +165,7 @@ static int submit_native_stock(id<AShellSpawnBrokerWire> broker, const char *pat
             if (flags < 0) return errno;
             if ((flags & O_ACCMODE) == (i == 0 ? O_WRONLY : O_RDONLY)) return EBADF;
         }
-        return submit_indexed_child(broker, NO, name, argv, NULL, envp, slots, 3, cwd, -1, -1, NULL, job, pid);
+        return submit_indexed_child(broker, NO, name, argv, NULL, envp, slots, root < 0 ? 3 : 4, cwd, -1, -1, NULL, job, pid);
     }
 }
 

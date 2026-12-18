@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #include "ProcessGrant.h"
+#include "IndexedPreopens.h"
 
 static inline NSString *ashell_process_string(const char *bytes, size_t length) {
     NSString *value = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
@@ -135,6 +136,23 @@ static inline int ashell_decode_exact_process_grant(NSData *metadata, NSArray<NS
     }
     *count = (size_t)header[1];
     return 0;
+}
+
+// Native commands consume only stdio. A nested recipe can also retain the
+// original root using WasmKit's reserved processRootRecordSlot.
+static inline int ashell_decode_native_spawn_grant(NSData *metadata, NSArray<NSFileHandle *> *handles,
+                                                   ashell_process_grant_slot *slots, size_t *count, int *cwd) {
+    int error = ashell_decode_exact_process_grant(metadata, handles, slots, count, cwd);
+    if (error) return error;
+    if ((*count != 3 && *count != 4) || *cwd < 0) return EINVAL;
+    for (int i = 0; i < 3; i++) {
+        const int flags = ASHELL_GRANT_ACCESS_EXPLICIT | (i == 0 ? ASHELL_GRANT_READ : ASHELL_GRANT_WRITE);
+        if (slots[i].descriptor.slot != i || slots[i].descriptor.flags != flags || slots[i].label) return EINVAL;
+    }
+    if (*count == 3) return 0;
+    if (slots[3].descriptor.slot != INT_MAX || slots[3].descriptor.flags != ASHELL_GRANT_DIRECTORY ||
+        !slots[3].label || strcmp(slots[3].label, "/")) return EINVAL;
+    return ashell_check_indexed_directory(*cwd, slots[3].descriptor.fd);
 }
 
 #endif

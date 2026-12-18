@@ -140,6 +140,37 @@ static _Atomic(pane_job *) foreground_pane;
 static _Atomic int foreground_command_pid;
 
 #ifndef ASHELL_HOST_PANE
+#include "IndexedPreopens.h"
+
+int ashell_worker_native_root(void) {
+    pane_job *job = atomic_load(&foreground_pane);
+    if (!job || !job->indexed_state || job->indexed_wasi || ios_getContext() != job->key) return -1;
+    const ashell_owned_process_grant *grant = &job->indexed_grant;
+    return grant->count == 4 ? grant->slots[3].descriptor.fd : grant->cwd;
+}
+
+// WasmKit probes this existing ABI in each executable. It only calls it for
+// ordinary POSIX guests without an explicit process grant.
+__attribute__((used, visibility("default"))) int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
+    if (!cwd || !root || cwd == root) return EINVAL;
+    // A native recipe may cd before starting another WASI command. The pane
+    // owns its original directory until all command threads have finished.
+    int directory, absolute;
+    int error = ashell_open_indexed_preopens(ashell_worker_native_root(), &directory, &absolute);
+    if (error) return error;
+    // A native command may have changed cwd. Check the descriptor we opened
+    // so the guest can never get the host root through a concurrent chdir.
+    error = ashell_check_indexed_directory(directory, absolute);
+    if (error) {
+        close(absolute);
+        close(directory);
+        return error;
+    }
+    *cwd = directory;
+    *root = absolute;
+    return 0;
+}
+
 static pane_job *registered_indexed_pane(void) {
     bool (*is_registered_root)(void) = dlsym(RTLD_DEFAULT, "ios_is_registered_worker_root");
     // The typed root's runner owns the pane reference until ios_waitpid.

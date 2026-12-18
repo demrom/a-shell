@@ -77,6 +77,38 @@ int main(void) {
         if (ashell_decode_native_spawn_environment(@[first, second], vector) || !vector[0] || !vector[1] ||
             strlen(vector[0]) != 131071 || strlen(vector[1]) != 131071 || vector[2]) return 21;
         if (ashell_decode_native_spawn_environment(@[first, [second stringByAppendingString:@"x"]], vector) != E2BIG) return 22;
+        // A recursive recipe inherits the original project after cd. Neither
+        // a sibling nor a guest-numbered directory can stand in for that root.
+        char work[] = "native-grant.XXXXXX";
+        if (!mkdtemp(work)) return 23;
+        int project = open(work, O_RDONLY | O_DIRECTORY);
+        if (project < 0 || mkdirat(project, "src", 0700) || mkdirat(project, "src2", 0700)) return 24;
+        int src = openat(project, "src", O_RDONLY | O_DIRECTORY);
+        int sibling = openat(project, "src2", O_RDONLY | O_DIRECTORY);
+        int stream = open("/dev/null", O_RDWR);
+        if (src < 0 || sibling < 0 || stream < 0) return 25;
+        ashell_process_grant_slot recipe[] = {
+            {{stream, 0, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_READ}, NULL},
+            {{stream, 1, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_WRITE}, NULL},
+            {{stream, 2, ASHELL_GRANT_ACCESS_EXPLICIT | ASHELL_GRANT_WRITE}, NULL},
+            {{project, INT_MAX, ASHELL_GRANT_DIRECTORY}, "/"},
+        };
+        for (size_t n = 3; n <= 4; n++) {
+            if (ashell_encode_exact_process_grant(recipe, n, src, &metadata, &handles) ||
+                ashell_decode_native_spawn_grant(metadata, handles, decoded, &count, &cwd) || count != n) return 26;
+        }
+        recipe[3].descriptor.fd = src;
+        if (ashell_encode_exact_process_grant(recipe, 4, sibling, &metadata, &handles) ||
+            ashell_decode_native_spawn_grant(metadata, handles, decoded, &count, &cwd) != EPERM) return 27;
+        recipe[3].descriptor.slot = 4;
+        if (ashell_encode_exact_process_grant(recipe, 4, src, &metadata, &handles) ||
+            ashell_decode_native_spawn_grant(metadata, handles, decoded, &count, &cwd) != EINVAL) return 28;
+        close(stream);
+        close(src);
+        close(sibling);
+        if (unlinkat(project, "src", AT_REMOVEDIR) || unlinkat(project, "src2", AT_REMOVEDIR)) return 29;
+        close(project);
+        if (rmdir(work)) return 30;
         puts("exact-process-grant-wire-ok");
     }
     return 0;

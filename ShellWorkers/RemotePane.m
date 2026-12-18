@@ -1,6 +1,7 @@
 #import "PaneWire.h"
 #import <ios_system/ios_system.h>
 #import "HostPane.h"
+#include "IndexedPreopens.h"
 #include "NativePane.h"
 #include "WorkerLog.h"
 #include <errno.h>
@@ -64,17 +65,7 @@ __attribute__((used, visibility("default"))) int ashell_scene_open_null_device(i
 __attribute__((used, visibility("default"))) int ashell_scene_open_indexed_preopens(int *cwd, int *root) {
     if (!cwd || !root || cwd == root) return EINVAL;
     if (hostCommandPid() < 0) return ENOTSUP;
-    int directory = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (directory < 0) return errno;
-    int absolute = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (absolute < 0) {
-        int error = errno;
-        close(directory);
-        return error;
-    }
-    *cwd = directory;
-    *root = absolute;
-    return 0;
+    return ashell_open_indexed_preopens(-1, cwd, root);
 }
 
 __attribute__((used, visibility("default"))) int ashell_worker_submit_indexed_fork(
@@ -106,7 +97,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_submit_indexed_sp
 __attribute__((used, visibility("default"))) int ashell_wasi_spawn_stock(
         const char *path, int cwd, const char *const *argv, const char *const *envp,
         const int streams[3], void **job, int *pid) {
-    return submit_native_stock(sceneBroker() ?: ashell_spawn_broker(), path, cwd, argv, envp, streams, job, pid);
+    return submit_native_stock(sceneBroker() ?: ashell_spawn_broker(), path, cwd, -1, argv, envp, streams, job, pid);
 }
 
 __attribute__((used, visibility("default"))) int ashell_worker_poll_indexed_fork(void *job, int *status) {
@@ -664,8 +655,8 @@ static NSData *terminal_identity(int fd) {
     ashell_process_grant_slot slots[ASHELL_PROCESS_DESCRIPTOR_LIMIT];
     size_t count = 0;
     int directory = -1;
-    error = ashell_decode_exact_process_grant(descriptors, handles, slots, &count, &directory);
-    if (error || count != 3 || directory < 0) { reply(error ?: EINVAL, nil, nil); return; }
+    error = ashell_decode_native_spawn_grant(descriptors, handles, slots, &count, &directory);
+    if (error) { reply(error, nil, nil); return; }
     char path[PATH_MAX];
     if (fcntl(directory, F_GETPATH, path) < 0) { reply(errno, nil, nil); return; }
     NSString *cwd = [NSString stringWithUTF8String:path];

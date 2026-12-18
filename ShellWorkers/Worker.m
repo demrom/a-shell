@@ -452,7 +452,7 @@ __attribute__((used, visibility("default"))) int ashell_worker_submit_indexed_sp
 __attribute__((used, visibility("default"))) int ashell_wasi_spawn_stock(
         const char *path, int cwd, const char *const *argv, const char *const *envp,
         const int streams[3], void **job, int *pid) {
-    return submit_native_stock(spawnBroker, path, cwd, argv, envp, streams, job, pid);
+    return submit_native_stock(spawnBroker, path, cwd, ashell_worker_native_root(), argv, envp, streams, job, pid);
 }
 
 __attribute__((used, visibility("default"))) int ashell_worker_poll_indexed_fork(void *job, int *status) {
@@ -701,13 +701,8 @@ static void wait_for_debugger(NSString *command, NSArray<NSString *> *env) {
         ashell_process_grant_slot slots[ASHELL_PROCESS_DESCRIPTOR_LIMIT];
         size_t count;
         int workingDirectory;
-        int error = ashell_decode_exact_process_grant(descriptors, handles, slots, &count, &workingDirectory);
+        int error = ashell_decode_native_spawn_grant(descriptors, handles, slots, &count, &workingDirectory);
         if (error) return error;
-        if (count != 3 || workingDirectory < 0) return EINVAL;
-        for (int i = 0; i < 3; i++) {
-            const int flags = ASHELL_GRANT_ACCESS_EXPLICIT | (i == 0 ? ASHELL_GRANT_READ : ASHELL_GRANT_WRITE);
-            if (slots[i].descriptor.slot != i || slots[i].descriptor.flags != flags) return EINVAL;
-        }
         struct stat held, resolved;
         if (fstat(workingDirectory, &held) || stat(path, &resolved)) return errno;
         if (!S_ISDIR(held.st_mode)) return ENOTDIR;
