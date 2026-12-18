@@ -1,6 +1,7 @@
 #pragma once
 #import "PaneWire.h"
 #include "ProcessGrantWire.h"
+#include <stdint.h>
 #include <string.h>
 
 // Shared by the host and the extension. The worker passes its synchronous
@@ -32,11 +33,16 @@ static int submit_indexed_child(id<AShellSpawnBrokerWire> broker, BOOL spawn, NS
             if (!value) return EILSEQ;
             [arguments addObject:value];
         }
+        size_t entryLimit = stock ? ASHELL_NATIVE_SPAWN_ENV_ENTRY_LIMIT : 256;
+        size_t remaining = stock ? ASHELL_NATIVE_SPAWN_ENV_BYTE_LIMIT : SIZE_MAX;
         for (size_t i = 0; envp && envp[i]; i++) {
-            if (i == 256) return E2BIG;
-            NSString *value = ashell_process_string(envp[i], strlen(envp[i]));
+            if (i == entryLimit) return E2BIG;
+            size_t length = strnlen(envp[i], remaining);
+            if (length == remaining) return E2BIG;
+            NSString *value = ashell_process_string(envp[i], length);
             if (!value) return EILSEQ;
             [environment addObject:value];
+            remaining -= length + 1;
         }
         NSString *path = stock ? nil : [NSString stringWithUTF8String:cwd];
         if (!stock && !path) return EILSEQ;

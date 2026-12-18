@@ -658,11 +658,13 @@ static NSData *terminal_identity(int fd) {
 }
 - (void)prepareNativeSpawnChildV1:(NSUUID *)request command:(NSString *)command arguments:(NSArray<NSString *> *)arguments descriptors:(NSData *)descriptors handles:(NSArray<NSFileHandle *> *)handles env:(NSArray<NSString *> *)env reply:(void (^)(int, NSFileHandle *, NSFileHandle *))reply {
     if (!request || !command.length || !arguments.count || !descriptors || !handles) { reply(EINVAL, nil, nil); return; }
-    if (arguments.count > 256 || env.count > 256) { reply(E2BIG, nil, nil); return; }
+    if (arguments.count > 256) { reply(E2BIG, nil, nil); return; }
+    int error = ashell_decode_native_spawn_environment(env, NULL);
+    if (error) { reply(error, nil, nil); return; }
     ashell_process_grant_slot slots[ASHELL_PROCESS_DESCRIPTOR_LIMIT];
     size_t count = 0;
     int directory = -1;
-    int error = ashell_decode_exact_process_grant(descriptors, handles, slots, &count, &directory);
+    error = ashell_decode_exact_process_grant(descriptors, handles, slots, &count, &directory);
     if (error || count != 3 || directory < 0) { reply(error ?: EINVAL, nil, nil); return; }
     char path[PATH_MAX];
     if (fcntl(directory, F_GETPATH, path) < 0) { reply(errno, nil, nil); return; }

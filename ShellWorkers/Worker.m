@@ -121,12 +121,16 @@ static void release_native_spawn(void *state) {
 static int run_native_spawn(int argc, char **argv, void *state, const ashell_process_descriptor *records,
                             const char *const *labels, size_t count, int cwd) {
     NativeSpawnImage *image = (__bridge NativeSpawnImage *)state;
-    const char *envp[257] = {0};
-    for (NSUInteger i = 0; i < image.environment.count; i++) envp[i] = image.environment[i].UTF8String;
-    const int streams[] = {records[0].fd, records[1].fd, records[2].fd};
-    // ios_system switches to the held directory and replaces the registered
-    // root's argv, environment and streams after this entry returns.
-    int error = ashell_worker_stage_native_exec(image.command.UTF8String, argv, (char *const *)envp, streams, cwd);
+    NSArray<NSString *> *environment = image.environment;
+    const char **envp = calloc(environment.count + 1, sizeof(*envp));
+    int error = envp ? ashell_decode_native_spawn_environment(environment, envp) : ENOMEM;
+    if (!error) {
+        const int streams[] = {records[0].fd, records[1].fd, records[2].fd};
+        // ios_system switches to the held directory and replaces the registered
+        // root's argv, environment and streams after this entry returns.
+        error = ashell_worker_stage_native_exec(image.command.UTF8String, argv, (char *const *)envp, streams, cwd);
+    }
+    free(envp);
     if (error) {
         os_log_error(ashell_worker_log(), "Native spawn exec failed: %{public}@ errno=%d", image.command, error);
         return 126;
@@ -690,8 +694,7 @@ static void wait_for_debugger(NSString *command, NSArray<NSString *> *env) {
     if (!request || !arguments.count) { reply(EINVAL, nil, nil, getpid()); return; }
     NSString *name = ashell_stock_command_name(command.UTF8String);
     if (!name || ![name isEqualToString:command]) { reply(ENOENT, nil, nil, getpid()); return; }
-    const char *guestEnv[257];
-    int validation = decode_process_vector(env, YES, guestEnv);
+    int validation = ashell_decode_native_spawn_environment(env, NULL);
     if (validation) { reply(validation, nil, nil, getpid()); return; }
     [self startPane:request command:command cwd:cwd home:home documents:documents bookmarks:nil probe:probe env:@[] cols:80 rows:24 tty:NO separateStderr:NO secretInput:nil stockSSH:NO indexed:^int(const char *path, const char *const *environment, ashell_pane_options *options, int *fd, void **pane, BOOL *checkpointGuest) {
         *checkpointGuest = NO;

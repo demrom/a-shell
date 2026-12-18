@@ -13,25 +13,44 @@ static inline NSString *ashell_process_string(const char *bytes, size_t length) 
     return value;
 }
 
-static inline int decode_process_vector(NSArray<NSString *> *entries, BOOL environment, const char *vector[257]) {
-    if (entries.count > 256) return E2BIG;
-    size_t remaining = 128 * 1024;
+// Bound native spawn environments by entry count and UTF-8 bytes including C terminators.
+enum {
+    ASHELL_NATIVE_SPAWN_ENV_ENTRY_LIMIT = 4096,
+    ASHELL_NATIVE_SPAWN_ENV_BYTE_LIMIT = 256 * 1024
+};
+
+static inline int decode_bounded_process_vector(NSArray<NSString *> *entries, BOOL environment,
+                                                  NSUInteger limit, size_t remaining, const char **vector,
+                                                  BOOL precheckLength) {
+    if (entries.count > limit) return E2BIG;
     for (NSUInteger i = 0; i < entries.count; i++) {
         NSString *entry = entries[i];
         if (![entry isKindOfClass:NSString.class]) return EINVAL;
-        vector[i] = entry.UTF8String;
-        if (!vector[i]) return EILSEQ;
-        size_t length = strnlen(vector[i], remaining);
+        // UTF-16 code units are a lower bound on UTF-8 bytes.
+        if (precheckLength && entry.length >= remaining) return E2BIG;
+        const char *value = entry.UTF8String;
+        if (!value) return EILSEQ;
+        size_t length = strnlen(value, remaining);
         if (length == remaining) return E2BIG;
         if (length != [entry lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return EINVAL;
         if (environment) {
-            const char *equals = strchr(vector[i], '=');
-            if (!equals || equals == vector[i]) return EINVAL;
+            const char *equals = strchr(value, '=');
+            if (!equals || equals == value) return EINVAL;
         }
+        if (vector) vector[i] = value;
         remaining -= length + 1;
     }
-    vector[entries.count] = NULL;
+    if (vector) vector[entries.count] = NULL;
     return 0;
+}
+
+static inline int decode_process_vector(NSArray<NSString *> *entries, BOOL environment, const char *vector[257]) {
+    return decode_bounded_process_vector(entries, environment, 256, 128 * 1024, vector, NO);
+}
+
+static inline int ashell_decode_native_spawn_environment(NSArray<NSString *> *entries, const char **vector) {
+    return decode_bounded_process_vector(entries, YES, ASHELL_NATIVE_SPAWN_ENV_ENTRY_LIMIT,
+                                         ASHELL_NATIVE_SPAWN_ENV_BYTE_LIMIT, vector, YES);
 }
 
 // Same-bundle wire: signed 32-bit words, followed by optional NUL-terminated
