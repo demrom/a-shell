@@ -15,12 +15,16 @@ generate() {
 generate Resources
 generate Resources_mini
 
-for command in cc clang; do
+for command in cc clang ar ranlib; do
     full="$work/Resources"
     mini="$work/Resources_mini"
+    case "$command" in
+        ar|ranlib) expected='["@rpath/ar.framework/ar","main","","file"]' ;;
+        *) expected="[\"MAIN\",\"ashell_worker_$command\",\"\",\"file\"]" ;;
+    esac
     if ! plutil -extract "$command" json -o - "$full/commandDictionary.plist" |
-        jq -e --arg entry "ashell_worker_$command" '. == ["MAIN", $entry, "", "file"]' >/dev/null; then
-        echo "FAIL Full does not register $command as a worker executable entrypoint" >&2
+        jq -e --argjson expected "$expected" '. == $expected' >/dev/null; then
+        echo "FAIL Full does not register $command in the worker" >&2
         exit 1
     fi
     placeholder="$full/bin/$command"
@@ -39,4 +43,4 @@ for command in cc clang; do
         exit 1
     fi
 done
-printf 'PASS Full registers cc and clang and generates executable placeholders while Mini omits both\n'
+printf 'PASS Full registers cc, clang, ar and ranlib with executable placeholders while Mini omits them\n'

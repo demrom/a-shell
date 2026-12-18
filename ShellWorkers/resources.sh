@@ -15,6 +15,12 @@ if [[ "$source_dictionary" == "$SRCROOT/Resources/commandDictionary.plist" ]]; t
 		/usr/bin/plutil -replace "$command" -json "[\"MAIN\",\"ashell_worker_$command\",\"\",\"file\"]" \
 			"$resources/commandDictionary.plist"
 	done
+	# Libtool runs these in the recipe directory. Both use Full's bundled archiver.
+	for command in ar ranlib; do
+		entry=$(/usr/bin/plutil -extract "$command" xml1 -o - "$SRCROOT/Resources/llvmDictionary.plist" |
+			/usr/bin/sed -E 's|<string>([^<]*\.framework/[^<]*)</string>|<string>@rpath/\1</string>|')
+		/usr/bin/plutil -insert "$command" -xml "$entry" "$resources/commandDictionary.plist"
+	done
 fi
 # Dash discovers a command through PATH before asking ios_system to dispatch it.
 /usr/bin/sed -n 's|.*<key>\([^<]*\)</key>.*|\1|p' "$resources/commandDictionary.plist" | while IFS= read -r command; do
