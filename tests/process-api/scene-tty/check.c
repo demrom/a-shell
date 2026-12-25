@@ -147,6 +147,9 @@ int main(void) {
     assert(ticket != ashell_scene_wasm_ticket());
     assert(ashell_scene_child_tty(ticket, in, AShellTTYGetAttributes, 0, &child) == -ENOTTY);
     assert(token && ashell_scene_wasm_tty(err, AShellTTYGetAttributes, 0, attrs) == -ENOTTY);
+    // The previous guest exited with raw input and echo disabled.
+    assert(!ashell_scene_child_tty(ashell_scene_wasm_ticket(), in, AShellTTYGetAttributes, 0, &child));
+    assert((child.c_lflag & (ICANON | ECHO)) == (ICANON | ECHO));
     ashell_scene_release_wasm_input(token);
     redirected = input[0];
     assert(!ashell_scene_claim_wasm_input(input[0]));
