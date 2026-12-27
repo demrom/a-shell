@@ -45,7 +45,17 @@ fixture="$data/Documents/posix-smoke"
 mkdir -p "$data/Documents"
 mkdir "$fixture"
 ditto "$catalog" "$fixture/catalog"
-cp "$here/simulator-guest.sh" "$fixture/run.sh"
+cp "$here/../../worker-stock-exec.sh" "$fixture/check.sh"
+cat > "$fixture/run.sh" <<'GUEST'
+cd "$1" || exit 1
+mkdir receipts
+for shell in bash zsh; do
+    dash -x check.sh "$PWD/catalog/$shell.wasm" > "receipts/$shell.log" 2>&1
+    echo "$?" > "receipts/$shell.status"
+done
+echo complete > receipts/result.tmp
+mv receipts/result.tmp receipts/result
+GUEST
 
 # Only the fresh simulator owns this startup profile. URL launches can require confirmation.
 profile="$data/Documents/.profile"
@@ -63,21 +73,11 @@ done
 
 receipt="$fixture/receipts"
 printf 'complete\n' | cmp - "$receipt/result"
-printf 'posix-fds\n' | cmp - "$receipt/packages"
-test -f "$data/Documents/.pkg/posix-fds"
-test -x "$data/Documents/bin/posix-fds.wasm"
-test -f "$receipt/pkg.stderr"
-test ! -s "$receipt/pkg.stderr"
-cmp "$catalog/posix-fds.wasm" "$data/Documents/bin/posix-fds.wasm"
-shasum -a 256 < "$data/Documents/bin/posix-fds.wasm" > "$out/installed.sha256"
-test -d "$receipt/absolute-dir"
-test -d "$fixture/launch/relative-dir"
-for label in runtime-exit absolute-home fd-launches; do
-    expected=0
-    if [[ "$label" == runtime-exit ]]; then expected=23; fi
-    printf '%s\n' "$expected" | cmp - "$receipt/$label.status"
-    printf 'ok %s\n' "$label" | cmp - "$receipt/$label.stdout"
-    test -f "$receipt/$label.stderr"
-    test ! -s "$receipt/$label.stderr"
+status=0
+for shell in bash zsh; do
+    echo "$shell"
+    cat "$receipt/$shell.log"
+    grep -qx 0 "$receipt/$shell.status" || status=1
+    test "$(grep -c '^PASS ' "$receipt/$shell.log")" = 4 || status=1
 done
-printf 'PASS %s (%s)\n' "$bundle" "$runtime"
+exit "$status"
